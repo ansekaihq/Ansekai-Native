@@ -29,8 +29,11 @@ namespace anteiku::net
         // Write everything or fail, a connection the other side closed never raises a signal
         int send(const unsigned char *data, std::size_t size);
 
-        // Read what is there, waiting at most the time
+        // Read what is there, waiting at most the time, zero only looks
         int receive(unsigned char *data, std::size_t size, int timeout_ms);
+
+        // Wait until there is something to read: 1 when there is, 0 when the time ran out, -1 when the socket broke
+        int readable(int timeout_ms);
 
         void close();
 

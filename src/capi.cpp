@@ -224,6 +224,59 @@ uint64_t anteiku_me(anteiku_client *client, anteiku_callback callback, void *use
     return start(client, "auth.me", json::object(), Session::Me, callback, user);
 }
 
+uint64_t anteiku_subscribe(anteiku_client *client, const char *path, anteiku_change_callback callback, void *user)
+{
+    if (!client || !client->client || !callback)
+    {
+        return 0;
+    }
+
+    try
+    {
+        return client->client->realtime().subscribe(text(path), [callback, user](const anteiku::Change &change) {
+            anteiku_change heard{change.subscription, change.path.c_str(), change.value.c_str(), change.deleted ? 1 : 0, change.revision};
+
+            callback(user, &heard);
+        });
+    }
+    catch (...)
+    {
+        return 0;
+    }
+}
+
+void anteiku_unsubscribe(anteiku_client *client, uint64_t subscription)
+{
+    if (client && client->client)
+    {
+        try
+        {
+            client->client->realtime().unsubscribe(subscription);
+        }
+        catch (...)
+        {
+        }
+    }
+}
+
+const char *anteiku_protocol(anteiku_client *client, const char *module)
+{
+    if (!client || !client->client || !module)
+    {
+        return "http";
+    }
+
+    try
+    {
+        // A static text, the game may keep it
+        return client->client->protocol_of(module) == "websocket" ? "websocket" : "http";
+    }
+    catch (...)
+    {
+        return "http";
+    }
+}
+
 size_t anteiku_player(anteiku_client *client, char *buffer, size_t size)
 {
     if (!client || !client->client)

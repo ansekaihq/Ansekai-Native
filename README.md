@@ -41,6 +41,23 @@ Calls never block. Each one returns a request id and the network work happens on
 
 `anteiku_call` reaches every method of the protocol with its JSON parameters. Auth has its own functions too because the session belongs to the core: it is saved in `storage_path` and read back on the next run, the token goes with every call, and a session the server ended is gone from the device. Without `storage_path` the session lives in memory until the client is destroyed.
 
+### Hearing changes
+
+```c
+static void changed(void *user, const anteiku_change *change)
+{
+    printf("%s is now %s\n", change->path, change->deleted ? "gone" : change->value);
+}
+
+uint64_t rooms = anteiku_subscribe(client, "rooms", changed, NULL);
+/* ... */
+anteiku_unsubscribe(client, rooms);
+```
+
+What is at the path comes first, then every change at and under it. The client keeps a WebSocket open while anything is heard, opens it again after a drop, finds what it missed with a ping every 20 seconds and drops a change it already saw. Changes come through `anteiku_poll` like answers.
+
+A module whose settings ask for a WebSocket moves there by itself: its first call goes over HTTP, the server names the socket and the next calls take it.
+
 `anteiku_destroy` drops calls that are still waiting. A call already on the network finishes first, it waits at most `timeout_ms`.
 
 ### Where the session file goes
@@ -85,9 +102,9 @@ That gives a shared library: `libanteiku.so`, `libanteiku.dylib` or `anteiku.dll
 | --- | --- |
 | HTTP and HTTPS calls of every module | Done |
 | Session on the device, home of the game, moves with 421 | Done |
-| WebSocket for realtime changes | Next |
-| Rooms: the binary format, ticks and server time | Later |
+| WebSocket: modules that ask for it move there, realtime changes, reconnects and catching up | Done |
+| Rooms: the binary format, ticks and server time | Next |
 | TCP and UDP Self with ChaCha20-Poly1305, AES-GCM, ARIA and ML-KEM | Later |
 | WebTransport | Last |
 
-Until a connection is there, a module that asks for it still answers over HTTP and `result->protocol` names the one it wants.
+A module that asks for TCP, UDP or WebTransport still answers over HTTP until the SDK reaches those, `result->protocol` names the one it wants and `anteiku_protocol` the one in use.

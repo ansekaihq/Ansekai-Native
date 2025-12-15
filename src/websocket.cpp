@@ -1,0 +1,504 @@
+#include "websocket.hpp"
+
+#include <mbedtls/base64.h>
+#include <mbedtls/sha1.h>
+
+#include <chrono>
+
+/**
+ * Usings
+ */
+using anteiku::ws::Socket;
+using json = nlohmann::json;
+
+/**
+ * Constants
+ */
+constexpr int kText = 0x1;
+constexpr int kBinary = 0x2;
+constexpr int kClose = 0x8;
+constexpr int kPing = 0x9;
+constexpr int kPong = 0xA;
+constexpr int kContinue = 0x0;
+constexpr std::size_t kMaxMessage = 16 * 1024 * 1024;
+constexpr int kListenMs = 200; // How often the reader looks whether it should stop
+constexpr const char *kGuid = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+
+namespace
+{
+    std::string base64(const unsigned char *data, std::size_t size)
+    {
+        std::string text(((size + 2) / 3) * 4 + 1, '\0');
+        std::size_t written = 0;
+
+        mbedtls_base64_encode(reinterpret_cast<unsigned char *>(text.data()), text.size(), &written, data, size);
+        text.resize(written);
+        return text;
+    }
+
+    // What the server must answer for a key, the proof that it speaks WebSocket
+    std::string accept_for(const std::string &key)
+    {
+        std::string joined = key + kGuid;
+        unsigned char digest[20];
+
+        mbedtls_sha1(reinterpret_cast<const unsigned char *>(joined.data()), joined.size(), digest);
+        return base64(digest, sizeof(digest));
+    }
+} // namespace
+
+/**
+ * Constructor
+ */
+Socket::Socket(const tls::Config &tls, int timeout_ms) : tls_(tls), timeout_ms_(timeout_ms)
+{
+}
+
+/**
+ * Destructor
+ */
+Socket::~Socket()
+{
+    close();
+}
+
+/**
+ * Upgrade a connection to the server
+ */
+bool Socket::open(const http::Url &url, const std::string &target, std::string &error)
+{
+    if (!socket_.connect(url.host, url.port, timeout_ms_, error))
+    {
+        return false;
+    }
+
+    if (url.secure)
+    {
+        session_ = std::make_unique<tls::Session>(tls_, socket_);
+
+        if (!session_->handshake(url.host, error))
+        {
+            return false;
+        }
+    }
+
+    unsigned char nonce[16];
+
+    for (auto &byte : nonce)
+    {
+        byte = static_cast<unsigned char>(masks_());
+    }
+
+    std::string key = base64(nonce, sizeof(nonce));
+    std::string host = url.host.find(':') != std::string::npos ? "[" + url.host + "]" : url.host;
+
+    if (url.port != (url.secure ? 443 : 80))
+    {
+        host += ":" + std::to_string(url.port);
+    }
+
+    if (!send_bytes("GET " + url.base + target + " HTTP/1.1\r\nHost: " + host + "\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: " + key +
+                    "\r\nSec-WebSocket-Version: 13\r\n\r\n"))
+    {
+        error = "network_error";
+        return false;
+    }
+
+    // The answer to the upgrade, frames may follow it in the same read
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms_);
+    std::size_t end;
+
+    while ((end = buffer_.find("\r\n\r\n")) == std::string::npos)
+    {
+        unsigned char chunk[4096];
+        int read = session_ ? session_->receive(chunk, sizeof(chunk)) : socket_.receive(chunk, sizeof(chunk), timeout_ms_);
+
+        if (read <= 0 || buffer_.size() > 64 * 1024 || std::chrono::steady_clock::now() > deadline)
+        {
+            error = read == net::kTimeout ? "timeout" : "network_error";
+            return false;
+        }
+
+        buffer_.append(reinterpret_cast<const char *>(chunk), static_cast<std::size_t>(read));
+    }
+
+    std::string head = buffer_.substr(0, end);
+
+    buffer_.erase(0, end + 4);
+
+    // A refusal is an ordinary answer with an error in its body, like invalid_key
+    if (head.rfind("HTTP/1.1 101", 0) != 0)
+    {
+        auto body = buffer_.find('{');
+        json answer = body == std::string::npos ? json() : json::parse(buffer_.substr(body), nullptr, false);
+
+        error = answer.is_object() && answer.contains("error") && answer["error"].is_string() ? answer["error"].get<std::string>() : "network_error";
+        return false;
+    }
+
+    std::string lowered = head;
+
+    for (auto &letter : lowered)
+    {
+        letter = static_cast<char>(std::tolower(static_cast<unsigned char>(letter)));
+    }
+
+    auto proof = lowered.find("sec-websocket-accept:");
+
+    if (proof == std::string::npos || head.find(accept_for(key), proof) == std::string::npos)
+    {
+        error = "network_error";
+        return false;
+    }
+
+    if (session_)
+    {
+        session_->stop_waiting();
+    }
+
+    alive_ = true;
+    return true;
+}
+
+/**
+ * Start hearing the server
+ */
+void Socket::listen(Push push, Lost lost)
+{
+    push_ = std::move(push);
+    lost_ = std::move(lost);
+    reader_ = std::thread([this] { read(); });
+}
+
+/**
+ * Send a call and wait for its reply
+ */
+std::optional<json> Socket::call(const std::string &method, const json &params, const std::string &token, std::string &error)
+{
+    uint64_t id;
+
+    {
+        std::lock_guard lock(waiting_mutex_);
+
+        id = next_id_++;
+        replies_[id] = std::nullopt;
+    }
+
+    json message = {{"id", id}, {"method", method}, {"params", params.is_object() ? params : json::object()}};
+
+    if (!token.empty())
+    {
+        message["token"] = token;
+    }
+
+    if (!alive_ || !write(kText, message.dump()))
+    {
+        std::lock_guard lock(waiting_mutex_);
+
+        replies_.erase(id);
+        error = "network_error";
+        return std::nullopt;
+    }
+
+    std::unique_lock lock(waiting_mutex_);
+    bool heard = answered_.wait_for(lock, std::chrono::milliseconds(timeout_ms_), [this, id] { return replies_[id].has_value() || !alive_; });
+    auto reply = std::move(replies_[id]);
+
+    replies_.erase(id);
+
+    if (!reply)
+    {
+        error = heard ? "network_error" : "timeout";
+    }
+
+    return reply;
+}
+
+bool Socket::alive() const
+{
+    return alive_;
+}
+
+/**
+ * Say goodbye to the server
+ */
+void Socket::close()
+{
+    stopping_ = true;
+
+    if (alive_.exchange(false))
+    {
+        // A close frame with the code for a normal end
+        write(kClose, std::string("\x03\xE8", 2));
+    }
+
+    fail_waiting();
+
+    if (reader_.joinable())
+    {
+        // The reader may be the one that let the socket go, it can't wait for itself
+        if (reader_.get_id() == std::this_thread::get_id())
+        {
+            reader_.detach();
+        }
+        else
+        {
+            reader_.join();
+        }
+    }
+
+    std::lock_guard lock(io_);
+
+    session_.reset();
+    socket_.close();
+}
+
+// A frame of the client is always masked, the server refuses one that isn't
+bool Socket::write(int opcode, const std::string &payload)
+{
+    std::string frame;
+    std::size_t size = payload.size();
+
+    frame += static_cast<char>(0x80 | opcode);
+
+    if (size < 126)
+    {
+        frame += static_cast<char>(0x80 | size);
+    }
+    else if (size <= 0xFFFF)
+    {
+        frame += static_cast<char>(0x80 | 126);
+        frame += static_cast<char>((size >> 8) & 0xFF);
+        frame += static_cast<char>(size & 0xFF);
+    }
+    else
+    {
+        frame += static_cast<char>(0x80 | 127);
+
+        for (int shift = 56; shift >= 0; shift -= 8)
+        {
+            frame += static_cast<char>((static_cast<uint64_t>(size) >> shift) & 0xFF);
+        }
+    }
+
+    char mask[4];
+
+    {
+        std::lock_guard lock(io_);
+
+        for (auto &byte : mask)
+        {
+            byte = static_cast<char>(masks_());
+        }
+    }
+
+    frame.append(mask, 4);
+
+    for (std::size_t index = 0; index < size; index++)
+    {
+        frame += static_cast<char>(payload[index] ^ mask[index % 4]);
+    }
+
+    return send_bytes(frame);
+}
+
+bool Socket::send_bytes(const std::string &bytes)
+{
+    std::lock_guard lock(io_);
+    auto data = reinterpret_cast<const unsigned char *>(bytes.data());
+
+    return (session_ ? session_->send(data, bytes.size()) : socket_.send(data, bytes.size())) >= 0;
+}
+
+// The thread of the socket: it waits without the lock, so calls go out while nothing comes in
+void Socket::read()
+{
+    bool broke = false;
+
+    while (!stopping_ && !broke)
+    {
+        int ready = socket_.readable(kListenMs);
+
+        if (ready < 0)
+        {
+            broke = true;
+            break;
+        }
+
+        if (ready == 0)
+        {
+            continue;
+        }
+
+        {
+            std::lock_guard lock(io_);
+
+            // Read everything there is, TLS may hold more than the socket shows
+            while (true)
+            {
+                unsigned char chunk[16 * 1024];
+                int read = session_ ? session_->receive(chunk, sizeof(chunk)) : socket_.receive(chunk, sizeof(chunk), 0);
+
+                if (read > 0)
+                {
+                    buffer_.append(reinterpret_cast<const char *>(chunk), static_cast<std::size_t>(read));
+                    continue;
+                }
+
+                broke = read != net::kTimeout;
+                break;
+            }
+        }
+
+        if (!frames())
+        {
+            broke = true;
+        }
+    }
+
+    if (stopping_)
+    {
+        return;
+    }
+
+    alive_ = false;
+    fail_waiting();
+
+    if (lost_)
+    {
+        lost_();
+    }
+}
+
+// Take the whole frames out of the buffer, false when the server closed or broke the rules
+bool Socket::frames()
+{
+    while (buffer_.size() >= 2)
+    {
+        auto byte = [this](std::size_t index) { return static_cast<unsigned char>(buffer_[index]); };
+        bool last = byte(0) & 0x80;
+        int opcode = byte(0) & 0x0F;
+        bool masked = byte(1) & 0x80;
+        uint64_t size = byte(1) & 0x7F;
+        std::size_t head = 2;
+
+        if (size == 126)
+        {
+            if (buffer_.size() < 4)
+            {
+                return true;
+            }
+
+            size = (static_cast<uint64_t>(byte(2)) << 8) | byte(3);
+            head = 4;
+        }
+        else if (size == 127)
+        {
+            if (buffer_.size() < 10)
+            {
+                return true;
+            }
+
+            size = 0;
+
+            for (std::size_t index = 2; index < 10; index++)
+            {
+                size = (size << 8) | byte(index);
+            }
+
+            head = 10;
+        }
+
+        // The server never masks, and nothing is this big
+        if (masked || size > kMaxMessage)
+        {
+            return false;
+        }
+
+        if (buffer_.size() < head + size)
+        {
+            return true;
+        }
+
+        std::string payload = buffer_.substr(head, static_cast<std::size_t>(size));
+
+        buffer_.erase(0, head + static_cast<std::size_t>(size));
+
+        if (opcode == kClose)
+        {
+            return false;
+        }
+
+        if (opcode == kPing)
+        {
+            write(kPong, payload);
+            continue;
+        }
+
+        if (opcode == kPong)
+        {
+            continue;
+        }
+
+        if (opcode != kText && opcode != kBinary && opcode != kContinue)
+        {
+            return false;
+        }
+
+        message_ += payload;
+
+        if (message_.size() > kMaxMessage)
+        {
+            return false;
+        }
+
+        if (last)
+        {
+            take(std::exchange(message_, {}));
+        }
+    }
+
+    return true;
+}
+
+// A reply goes to the call that waits for it, anything with an event is a change
+void Socket::take(const std::string &text)
+{
+    json message = json::parse(text, nullptr, false);
+
+    if (!message.is_object())
+    {
+        return;
+    }
+
+    if (message.contains("event"))
+    {
+        if (push_)
+        {
+            push_(text);
+        }
+
+        return;
+    }
+
+    if (!message.contains("id") || !message["id"].is_number_unsigned())
+    {
+        return;
+    }
+
+    std::lock_guard lock(waiting_mutex_);
+    auto waiting = replies_.find(message["id"].get<uint64_t>());
+
+    if (waiting != replies_.end())
+    {
+        waiting->second = message.value("reply", json::object());
+        answered_.notify_all();
+    }
+}
+
+void Socket::fail_waiting()
+{
+    std::lock_guard lock(waiting_mutex_);
+
+    answered_.notify_all();
+}

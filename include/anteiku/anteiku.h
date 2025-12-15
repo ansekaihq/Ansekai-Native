@@ -97,6 +97,31 @@ ANTEIKU_API uint64_t anteiku_logout(anteiku_client *client, anteiku_callback cal
 /* Ask the server who is signed in, the body is {"player":null} when nobody is */
 ANTEIKU_API uint64_t anteiku_me(anteiku_client *client, anteiku_callback callback, void *user);
 
+/* A value of the Realtime Database that changed, value is JSON and "null" when the path was deleted */
+typedef struct anteiku_change
+{
+    uint64_t subscription; /* The id anteiku_subscribe returned */
+    const char *path;      /* Like "rooms/1" */
+    const char *value;
+    int deleted;
+    int64_t revision; /* Goes up with every change of the path */
+} anteiku_change;
+
+typedef void (*anteiku_change_callback)(void *user, const anteiku_change *change);
+
+/*
+ * Hear what is at a path now and every change at and under it, the empty path hears the whole game.
+ * The client keeps a WebSocket open while anything is heard, connects again by itself and catches up on what it missed.
+ * Changes come through anteiku_poll like answers, it returns the subscription id or 0.
+ */
+ANTEIKU_API uint64_t anteiku_subscribe(anteiku_client *client, const char *path, anteiku_change_callback callback, void *user);
+
+/* Stop hearing, a change that came before still waiting in the client isn't delivered */
+ANTEIKU_API void anteiku_unsubscribe(anteiku_client *client, uint64_t subscription);
+
+/* The connection the calls of a module use now: "http" or "websocket" */
+ANTEIKU_API const char *anteiku_protocol(anteiku_client *client, const char *module);
+
 /*
  * The signed in player of this device as JSON, without asking the server.
  * It writes at most size bytes with the closing zero and returns the size the whole text needs with its zero, 0 when nobody is signed in.

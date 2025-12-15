@@ -52,6 +52,9 @@ namespace anteiku::tls
         // Agree on keys and check that the certificate belongs to the host
         bool handshake(const std::string &host, std::string &error);
 
+        // From now on a read never waits, it gives net::kTimeout when nothing is there, for a socket another thread watches
+        void stop_waiting();
+
         int send(const unsigned char *data, std::size_t size);
 
         // A count of bytes, or one of the results of net
@@ -60,6 +63,7 @@ namespace anteiku::tls
     private:
         mbedtls_ssl_context context_;
         net::Socket &socket_;
+        bool waiting_ = true;
     };
 
     // Set up Mbed TLS for the process once: its locks and its crypto

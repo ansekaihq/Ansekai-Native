@@ -1,15 +1,20 @@
 #pragma once
 
 #include "http.hpp"
+#include "realtime.hpp"
 #include "storage.hpp"
 #include "tls.hpp"
+#include "websocket.hpp"
 
 #include <nlohmann/json.hpp>
 
+#include <atomic>
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
 #include <functional>
+#include <map>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -36,7 +41,8 @@ namespace anteiku
         std::string error; // Empty on success
         int retry_after = 0;
         std::string body = "null";
-        std::string protocol; // The connection the module asks for, empty when HTTP is right
+        std::string protocol; // The connection the module asks for, empty when the one in use is right
+        std::string lane;     // The road of its own the server named for this call, empty for the road of its module
     };
 
     using Done = std::function<void(const Result &)>;
@@ -66,14 +72,27 @@ namespace anteiku
         // Start a call, 0 when it can't start
         uint64_t call(const std::string &method, nlohmann::json params, Session session, Done done);
 
-        // Run the callbacks of the calls that ended on this thread
+        // Run the callbacks of the calls that ended and of the changes that came, on this thread
         int poll();
 
         // The signed in player as JSON, empty when nobody is
         std::string player();
 
+        // The connection the calls of a module use now: http or websocket
+        std::string protocol_of(const std::string &module);
+
+        Realtime &realtime();
+
         // Why the client can't work, empty when it can
         const std::string &problem() const;
+
+        // For the realtime module: its road stays on a WebSocket while it hears, calls on it wait for their answer
+        Result live_call(http::Pool &pool, const std::string &method, const nlohmann::json &params);
+        void release_live();
+        std::string token();
+        void later(std::function<void()> callback);
+        const tls::Config &tls() const;
+        int timeout_ms() const;
 
     private:
         struct Job
@@ -86,9 +105,25 @@ namespace anteiku
             Done done;
         };
 
+        // The road of a module or of a plugin with its own settings
+        struct Lane
+        {
+            std::string wanted = "http";
+            std::shared_ptr<ws::Socket> socket;
+            bool opening = false;
+            bool held = false; // A module that hears changes keeps its socket even when it asks for HTTP
+        };
+
         void work();
-        Result run(http::Pool &pool, const Job &job);
+        Result run(http::Pool &pool, const Job &job, std::string &move);
+        Result send(http::Pool &pool, const std::string &key, const std::string &method, const nlohmann::json &params, const std::string &token, bool again = false);
+        Result over_http(http::Pool &pool, const std::string &method, const nlohmann::json &params, const std::string &token);
         Result request(http::Pool &pool, const std::string &verb, const std::string &path, const nlohmann::json *body, const std::string &token, bool again = false);
+        Result over_socket(ws::Socket &socket, const std::string &method, const nlohmann::json &params, const std::string &token);
+        std::shared_ptr<ws::Socket> socket_of(const std::string &key);
+        std::shared_ptr<ws::Socket> open_lane(http::Pool &pool, const std::string &key);
+        void follow(const std::string &key, const std::string &protocol, std::string &move);
+        std::string lane_key(const std::string &method, const nlohmann::json &params);
         void locate(http::Pool &pool);
         bool forget_home();
         void after(const Job &job, Result &result);
@@ -105,15 +140,20 @@ namespace anteiku
         std::mutex state_;       // Guards the home and the session
         std::mutex locating_;    // One thread asks where the game lives, the others wait for its answer
 
+        std::map<std::string, Lane> lanes_;
+        std::map<std::string, std::string> plugin_lanes_; // The road the server named for a function of a plugin
+        std::mutex lanes_mutex_;
+
         std::deque<Job> jobs_;
         std::mutex jobs_mutex_;
         std::condition_variable wake_;
-        bool stopping_ = false;
+        std::atomic<bool> stopping_{false};
         uint64_t next_id_ = 1;
 
-        std::deque<std::pair<Done, Result>> finished_;
+        std::deque<std::function<void()>> finished_;
         std::mutex finished_mutex_;
 
         std::vector<std::thread> threads_;
+        std::unique_ptr<Realtime> realtime_;
     };
 } // namespace anteiku

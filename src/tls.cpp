@@ -81,6 +81,23 @@ namespace
 
         return read >= 0 ? read : MBEDTLS_ERR_NET_RECV_FAILED;
     }
+
+    int receive_now(void *context, unsigned char *data, std::size_t size)
+    {
+        int read = static_cast<anteiku::net::Socket *>(context)->receive(data, size, 0);
+
+        if (read == anteiku::net::kTimeout)
+        {
+            return MBEDTLS_ERR_SSL_WANT_READ;
+        }
+
+        if (read == anteiku::net::kClosed)
+        {
+            return 0;
+        }
+
+        return read >= 0 ? read : MBEDTLS_ERR_NET_RECV_FAILED;
+    }
 } // namespace
 
 /**
@@ -191,6 +208,12 @@ bool Session::handshake(const std::string &host, std::string &error)
     return false;
 }
 
+void Session::stop_waiting()
+{
+    waiting_ = false;
+    mbedtls_ssl_set_bio(&context_, &socket_, send_bio, receive_now, nullptr);
+}
+
 int Session::send(const unsigned char *data, std::size_t size)
 {
     std::size_t sent = 0;
@@ -220,6 +243,12 @@ int Session::receive(unsigned char *data, std::size_t size)
     while (true)
     {
         int read = mbedtls_ssl_read(&context_, data, size);
+
+        // Nothing is there yet, a session that doesn't wait says so instead of trying again
+        if (read == MBEDTLS_ERR_SSL_WANT_READ && !waiting_)
+        {
+            return net::kTimeout;
+        }
 
         // TLS 1.3 sends tickets after the handshake, they aren't data
         if (read == MBEDTLS_ERR_SSL_WANT_READ || read == MBEDTLS_ERR_SSL_WANT_WRITE || read == MBEDTLS_ERR_SSL_RECEIVED_NEW_SESSION_TICKET)

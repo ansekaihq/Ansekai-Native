@@ -33,6 +33,40 @@ typedef struct answer
     char body[4096];
 } answer;
 
+typedef struct changes
+{
+    int count;
+    char path[256];
+    char value[1024];
+} changes;
+
+static void changed(void *user, const anteiku_change *change)
+{
+    changes *out = (changes *)user;
+
+    out->count++;
+    snprintf(out->path, sizeof(out->path), "%s", change->path);
+    snprintf(out->value, sizeof(out->value), "%s", change->value);
+}
+
+/* Poll until a change with this value came, or the time ran out */
+static int wait_change(anteiku_client *client, changes *seen, const char *value, int ms)
+{
+    for (int round = 0; round < ms / 5; round++)
+    {
+        anteiku_poll(client);
+
+        if (strcmp(seen->value, value) == 0)
+        {
+            return 1;
+        }
+
+        pause_ms(5);
+    }
+
+    return 0;
+}
+
 static void heard(void *user, const anteiku_result *result)
 {
     answer *out = (answer *)user;
@@ -249,6 +283,63 @@ int main(int argc, char **argv)
     if (out.error[0] || !strstr(out.body, "\"value\":3"))
     {
         return failed("data after login", &out);
+    }
+
+    /* The data module asks for a WebSocket, its next calls move there by themselves */
+    for (int round = 0; round < 3; round++)
+    {
+        CALL("data on the way to a socket", anteiku_call(client, "data.get", "{\"key\":\"level\"}", heard, &out));
+
+        if (out.error[0] || !strstr(out.body, "\"value\":3"))
+        {
+            return failed("data on the way to a socket", &out);
+        }
+
+        pause_ms(100);
+    }
+
+    if (strcmp(anteiku_protocol(client, "data"), "websocket") != 0)
+    {
+        return failed("data moved to a socket", NULL);
+    }
+
+    /* What is at a path now comes first, then every change by itself */
+    changes seen = {0};
+
+    CALL("realtime.set", anteiku_call(client, "realtime.set", "{\"path\":\"rooms/1\",\"value\":1}", heard, &out));
+
+    if (out.error[0])
+    {
+        return failed("realtime.set", &out);
+    }
+
+    uint64_t subscription = anteiku_subscribe(client, "rooms", changed, &seen);
+
+    if (subscription == 0 || !wait_change(client, &seen, "1", 10000) || strcmp(seen.path, "rooms/1") != 0)
+    {
+        return failed("snapshot", NULL);
+    }
+
+    CALL("change", anteiku_call(client, "realtime.set", "{\"path\":\"rooms/1\",\"value\":{\"open\":true}}", heard, &out));
+
+    if (out.error[0] || !wait_change(client, &seen, "{\"open\":true}", 10000))
+    {
+        printf("seen %d %s %s\n", seen.count, seen.path, seen.value);
+        return failed("change pushed", &out);
+    }
+
+    if (strcmp(anteiku_protocol(client, "realtime"), "websocket") != 0)
+    {
+        return failed("realtime hears on a socket", NULL);
+    }
+
+    /* After unsubscribe nothing comes anymore */
+    anteiku_unsubscribe(client, subscription);
+    CALL("change unheard", anteiku_call(client, "realtime.set", "{\"path\":\"rooms/1\",\"value\":3}", heard, &out));
+
+    if (out.error[0] || wait_change(client, &seen, "3", 1500))
+    {
+        return failed("change unheard", &out);
     }
 
     CALL("wrong password", anteiku_login(client, argv[3], "not the password", heard, &out));

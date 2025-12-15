@@ -56,8 +56,10 @@ set(sources
     src/client.cpp
     src/http.cpp
     src/net.cpp
+    src/realtime.cpp
     src/storage.cpp
     src/tls.cpp
+    src/websocket.cpp
     "${CMAKE_CURRENT_BINARY_DIR}/generated/roots.cpp"
 )
 

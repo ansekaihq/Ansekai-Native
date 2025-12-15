@@ -1,0 +1,79 @@
+#pragma once
+
+#include "http.hpp"
+#include "net.hpp"
+#include "tls.hpp"
+
+#include <nlohmann/json.hpp>
+
+#include <atomic>
+#include <condition_variable>
+#include <cstdint>
+#include <functional>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <random>
+#include <string>
+#include <thread>
+
+namespace anteiku::ws
+{
+    // A WebSocket to the server: calls go out as JSON texts and wait for their reply, changes come in by themselves
+    class Socket
+    {
+    public:
+        using Push = std::function<void(const std::string &text)>; // A change the server sent
+        using Lost = std::function<void()>;                         // The connection ended without being closed
+
+        Socket(const tls::Config &tls, int timeout_ms);
+
+        // Destructor
+        ~Socket();
+
+        Socket(const Socket &) = delete;
+        Socket &operator=(const Socket &) = delete;
+
+        // Upgrade a connection to the server, target is the path with its query
+        bool open(const http::Url &url, const std::string &target, std::string &error);
+
+        // Start hearing the server, a thread of the socket reads from now on
+        void listen(Push push, Lost lost);
+
+        // Send a call and wait for its reply, which is {"status", "body", "protocol", "lane"}
+        std::optional<nlohmann::json> call(const std::string &method, const nlohmann::json &params, const std::string &token, std::string &error);
+
+        bool alive() const;
+
+        // Say goodbye to the server, waiting calls end with network_error
+        void close();
+
+    private:
+        bool write(int opcode, const std::string &payload);
+        bool send_bytes(const std::string &bytes);
+        void read();
+        bool frames();
+        void take(const std::string &text);
+        void fail_waiting();
+
+        const tls::Config &tls_;
+        int timeout_ms_;
+        net::Socket socket_;
+        std::unique_ptr<tls::Session> session_;
+        std::mutex io_; // TLS can't read and write from two threads at once
+        std::atomic<bool> alive_{false};
+        std::atomic<bool> stopping_{false};
+        std::thread reader_;
+        std::string buffer_;  // Bytes of frames not read yet
+        std::string message_; // A message that comes in several frames
+        Push push_;
+        Lost lost_;
+        std::mt19937 masks_{std::random_device{}()};
+
+        std::mutex waiting_mutex_;
+        std::condition_variable answered_;
+        std::map<uint64_t, std::optional<nlohmann::json>> replies_;
+        uint64_t next_id_ = 1;
+    };
+} // namespace anteiku::ws

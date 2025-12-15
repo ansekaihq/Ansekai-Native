@@ -295,6 +295,18 @@ int Socket::receive(unsigned char *data, std::size_t size, int timeout_ms)
     return read < 0 ? kFailed : static_cast<int>(read);
 }
 
+int Socket::readable(int timeout_ms)
+{
+    if (!open())
+    {
+        return -1;
+    }
+
+    int ready = wait(native(handle_), POLLIN, timeout_ms);
+
+    return ready > 0 ? 1 : ready == 0 ? 0 : -1;
+}
+
 void Socket::close()
 {
     if (open())
