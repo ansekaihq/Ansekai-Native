@@ -1,5 +1,6 @@
 #pragma once
 
+#include "link.hpp"
 #include "websocket.hpp"
 
 #include <nlohmann/json.hpp>
@@ -47,6 +48,12 @@ namespace anteiku
         // Reach the room through its socket and say hello, the room hears join
         bool attach(std::shared_ptr<ws::Socket> socket, const nlohmann::json &info, std::string &error);
 
+        // The same over TCP or UDP, for a template that asks for one
+        bool attach(std::shared_ptr<link::Link> link, const nlohmann::json &info, std::string &error);
+
+        // websocket, tcp or udp
+        std::string protocol();
+
         // A call the room answers, like a message that waits for the room to take it
         Result say(const std::string &type, const nlohmann::json &data);
 
@@ -75,14 +82,20 @@ namespace anteiku
         void change(const nlohmann::json &set, const nlohmann::json &removed, bool full, double time);
         void event(const std::string &name, const nlohmann::json &data);
         void end();
+        bool hello(const nlohmann::json &info, std::string &error);
+
+        // Send without waiting for anything: the packet in the binary format, the type and its data in JSON
+        bool post(const std::string &type, const nlohmann::json &data, const std::string &packet);
 
         Client &client_;
         uint64_t handle_;
         bool binary_;
         RoomListener listener_;
         std::shared_ptr<ws::Socket> socket_;
+        std::shared_ptr<link::Link> link_;
         std::mutex mutex_;
         bool ended_ = false;
+        bool joined_ = false; // Before the hello worked a drop is a failure to join, not a lost room
         std::optional<double> offset_; // The clock of the room minus the one here
         std::optional<double> rtt_;
         nlohmann::json state_ = nlohmann::json::object();

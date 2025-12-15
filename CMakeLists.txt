@@ -55,6 +55,7 @@ set(sources
     src/capi.cpp
     src/client.cpp
     src/http.cpp
+    src/link.cpp
     src/net.cpp
     src/realtime.cpp
     src/rooms.cpp
@@ -106,7 +107,7 @@ endif()
 
 # Programs the end to end tests of the backend run against a real server
 if(ANTEIKU_EXAMPLES)
-    foreach(example smoke rooms live)
+    foreach(example smoke rooms live links)
         add_executable(anteiku_${example} examples/${example}.c)
         target_link_libraries(anteiku_${example} PRIVATE anteiku)
 

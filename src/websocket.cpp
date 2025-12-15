@@ -225,6 +225,11 @@ std::optional<json> Socket::request(json message, std::string &error)
     return reply;
 }
 
+std::string Socket::protocol() const
+{
+    return "websocket";
+}
+
 bool Socket::alive() const
 {
     return alive_;

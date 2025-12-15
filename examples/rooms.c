@@ -1,9 +1,10 @@
 /*
  * Rooms through the C API against a real server, the end to end tests run it.
  *
- * anteiku_rooms <url> <game key> <email> <password> [ca pem file or -]
+ * anteiku_rooms <url> <game key> <email> <password> [ca pem file or -] [protocol] [template]
  *
  * The game needs the templates the tests make: native_duel opens a room for one player at once, native_pair waits for two.
+ * The protocol is the one the room must use, websocket by default, the template one like native_duel that asks for it.
  * It prints "ok" and returns 0, or prints the step that failed and returns 1.
  */
 #include <anteiku/anteiku.h>
@@ -196,6 +197,9 @@ int main(int argc, char **argv)
     }
 
     char *ca = argc > 5 && strcmp(argv[5], "-") != 0 ? read_file(argv[5]) : NULL;
+    const char *protocol = argc > 6 ? argv[6] : "websocket";
+    const char *duel_template = argc > 7 ? argv[7] : "native_duel";
+    char create[128];
     anteiku_options options;
     answer out;
     char id[64];
@@ -225,7 +229,7 @@ int main(int argc, char **argv)
     /* Matching opens a room for one player at once, the closest region is the only one */
     memset(&out, 0, sizeof(out));
 
-    if (!anteiku_match(client, "native_duel", NULL, heard, &out) || !wait_answer(&out, 20000) || out.error[0] || !room_id_of(out.body, id, sizeof(id)))
+    if (!anteiku_match(client, duel_template, NULL, heard, &out) || !wait_answer(&out, 20000) || out.error[0] || !room_id_of(out.body, id, sizeof(id)))
     {
         return failed("match", out.error[0] ? out.error : out.body);
     }
@@ -239,9 +243,14 @@ int main(int argc, char **argv)
         return failed("join", duel.error);
     }
 
-    if (!strstr(duel.joined_data, "\"players\"") || !strstr(duel.joined_data, "native_duel"))
+    if (!strstr(duel.joined_data, "\"players\"") || !strstr(duel.joined_data, duel_template))
     {
         return failed("joined says who is there", duel.joined_data);
+    }
+
+    if (strcmp(anteiku_room_protocol(client, room), protocol) != 0)
+    {
+        return failed("the room uses its protocol", anteiku_room_protocol(client, room));
     }
 
     if (!wait_state(room, "\"hp\":100", 10000) || !wait_state(room, "\"$v\":[1.0,2.0,3.0]", 1000))
@@ -309,7 +318,9 @@ int main(int argc, char **argv)
     /* The JSON format, in a room the player opens itself */
     memset(&out, 0, sizeof(out));
 
-    if (!anteiku_call(client, "rooms.create", "{\"template\":\"native_duel\"}", heard, &out) || !wait_answer(&out, 10000) || out.error[0] || !room_id_of(out.body, id, sizeof(id)))
+    snprintf(create, sizeof(create), "{\"template\":\"%s\"}", duel_template);
+
+    if (!anteiku_call(client, "rooms.create", create, heard, &out) || !wait_answer(&out, 10000) || out.error[0] || !room_id_of(out.body, id, sizeof(id)))
     {
         return failed("create a room", out.error[0] ? out.error : out.body);
     }
@@ -320,6 +331,11 @@ int main(int argc, char **argv)
     if (!second || !wait_flag(&open.joined, 10000) || !wait_state(second, "\"hp\":100", 10000))
     {
         return failed("join in JSON", open.error);
+    }
+
+    if (strcmp(anteiku_room_protocol(client, second), protocol) != 0)
+    {
+        return failed("the JSON room uses its protocol", anteiku_room_protocol(client, second));
     }
 
     memset(&out, 0, sizeof(out));

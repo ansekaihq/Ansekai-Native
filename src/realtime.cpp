@@ -16,6 +16,7 @@ using json = nlohmann::json;
  * Constants
  */
 constexpr std::chrono::seconds kPing(20);
+constexpr std::chrono::seconds kUdpPing(5); // A lost change has no other way to show up, and a router forgets a quiet road
 constexpr int kFirstRetryMs = 1000;
 constexpr int kLastRetryMs = 30000;
 
@@ -269,11 +270,12 @@ bool Realtime::connect(http::Pool &pool)
         return false;
     }
 
+    auto every = client_.protocol_of("realtime") == "udp" ? kUdpPing : kPing;
     std::lock_guard lock(mutex_);
 
     connected_ = true;
     retry_ms_ = kFirstRetryMs;
-    next_ping_ = Clock::now() + kPing;
+    next_ping_ = Clock::now() + every;
 
     for (const auto &[id, entry] : listeners_)
     {
@@ -362,10 +364,12 @@ bool Realtime::watch(http::Pool &pool, const std::string &path)
 // Keeps the player fresh on the server, and finds changes that never came
 bool Realtime::ping(http::Pool &pool)
 {
+    auto every = client_.protocol_of("realtime") == "udp" ? kUdpPing : kPing;
+
     {
         std::lock_guard lock(mutex_);
 
-        next_ping_ = Clock::now() + kPing;
+        next_ping_ = Clock::now() + every;
     }
 
     auto answer = client_.live_call(pool, "realtime.ping", json::object());

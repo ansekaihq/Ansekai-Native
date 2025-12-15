@@ -307,6 +307,117 @@ int Socket::readable(int timeout_ms)
     return ready > 0 ? 1 : ready == 0 ? 0 : -1;
 }
 
+/**
+ * Destructor
+ */
+anteiku::net::Datagram::~Datagram()
+{
+    close();
+}
+
+/**
+ * Pick the address of the server
+ */
+bool anteiku::net::Datagram::connect(const std::string &host, int port, std::string &error)
+{
+    close();
+    start();
+
+    addrinfo hints{};
+    addrinfo *found = nullptr;
+
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_DGRAM;
+    hints.ai_protocol = IPPROTO_UDP;
+
+    if (getaddrinfo(host.c_str(), std::to_string(port).c_str(), &hints, &found) != 0 || !found)
+    {
+        error = "network_error";
+        return false;
+    }
+
+    // UDP never says whether the other side listens, so the family most servers use goes first
+    addrinfo *chosen = found;
+
+    for (addrinfo *address = found; address; address = address->ai_next)
+    {
+        if (address->ai_family == AF_INET)
+        {
+            chosen = address;
+            break;
+        }
+    }
+
+    Native handle = ::socket(chosen->ai_family, chosen->ai_socktype, chosen->ai_protocol);
+
+    if (handle == kInvalid || ::connect(handle, chosen->ai_addr, static_cast<int>(chosen->ai_addrlen)) != 0)
+    {
+        if (handle != kInvalid)
+        {
+            close_native(handle);
+        }
+
+        freeaddrinfo(found);
+        error = "network_error";
+        return false;
+    }
+
+    freeaddrinfo(found);
+    handle_ = static_cast<std::intptr_t>(handle);
+    return true;
+}
+
+int anteiku::net::Datagram::send(const unsigned char *data, std::size_t size)
+{
+    if (!open())
+    {
+        return kClosed;
+    }
+
+    auto sent = ::send(native(handle_), reinterpret_cast<const char *>(data), static_cast<int>(size), kSendFlags);
+
+    return sent < 0 ? kFailed : static_cast<int>(sent);
+}
+
+int anteiku::net::Datagram::receive(unsigned char *data, std::size_t size, int timeout_ms)
+{
+    if (!open())
+    {
+        return kClosed;
+    }
+
+    int ready = wait(native(handle_), POLLIN, timeout_ms);
+
+    if (ready == 0)
+    {
+        return kTimeout;
+    }
+
+    if (ready < 0)
+    {
+        return kFailed;
+    }
+
+    auto read = ::recv(native(handle_), reinterpret_cast<char *>(data), static_cast<int>(size), 0);
+
+    // A refused packet of an earlier send shows up here on some systems, it is no data and no reason to stop
+    return read < 0 ? kTimeout : static_cast<int>(read);
+}
+
+void anteiku::net::Datagram::close()
+{
+    if (open())
+    {
+        close_native(native(handle_));
+        handle_ = -1;
+    }
+}
+
+bool anteiku::net::Datagram::open() const
+{
+    return handle_ != -1;
+}
+
 void Socket::close()
 {
     if (open())

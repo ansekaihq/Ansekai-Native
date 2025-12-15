@@ -2,6 +2,7 @@
 
 #include "http.hpp"
 #include "net.hpp"
+#include "road.hpp"
 #include "tls.hpp"
 
 #include <nlohmann/json.hpp>
@@ -21,7 +22,7 @@
 namespace anteiku::ws
 {
     // A WebSocket to the server: calls go out as JSON texts and wait for their reply, changes come in by themselves
-    class Socket
+    class Socket : public Road
     {
     public:
         using Push = std::function<void(const std::string &text)>; // A change the server sent
@@ -42,8 +43,10 @@ namespace anteiku::ws
         // Start hearing the server, a thread of the socket reads from now on
         void listen(Push push, Lost lost, Bytes bytes = {});
 
+        std::string protocol() const override;
+
         // Send a call and wait for its reply, which is {"status", "body", "protocol", "lane"}
-        std::optional<nlohmann::json> call(const std::string &method, const nlohmann::json &params, const std::string &token, std::string &error);
+        std::optional<nlohmann::json> call(const std::string &method, const nlohmann::json &params, const std::string &token, std::string &error) override;
 
         // Send any JSON message with an id of its own and wait for the reply that names it
         std::optional<nlohmann::json> request(nlohmann::json message, std::string &error);
@@ -51,10 +54,10 @@ namespace anteiku::ws
         // Send a message without waiting for anything, binary or text
         bool send(const std::string &payload, bool binary);
 
-        bool alive() const;
+        bool alive() const override;
 
         // Say goodbye to the server, waiting calls end with network_error
-        void close();
+        void close() override;
 
         // Say goodbye without waiting for the reader, safe from the thread of the socket itself, close() still frees it later
         void shutdown();

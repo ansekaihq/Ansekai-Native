@@ -43,6 +43,35 @@ namespace anteiku::net
         std::intptr_t handle_ = -1;
     };
 
+    // A UDP socket bound to one server, every send goes there and only its packets come back
+    class Datagram
+    {
+    public:
+        Datagram() = default;
+
+        // Destructor
+        ~Datagram();
+
+        Datagram(const Datagram &) = delete;
+        Datagram &operator=(const Datagram &) = delete;
+
+        // Pick the address of the server, IPv4 first because a game server listens there almost always
+        bool connect(const std::string &host, int port, std::string &error);
+
+        // One packet, it may get lost on the way
+        int send(const unsigned char *data, std::size_t size);
+
+        // One packet, waiting at most the time
+        int receive(unsigned char *data, std::size_t size, int timeout_ms);
+
+        void close();
+
+        bool open() const;
+
+    private:
+        std::intptr_t handle_ = -1;
+    };
+
     // Prepare the sockets of the platform once for the process, only Windows needs it
     void start();
 } // namespace anteiku::net

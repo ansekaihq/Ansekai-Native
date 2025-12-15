@@ -47,6 +47,11 @@ Room::~Room()
     {
         socket_->close();
     }
+
+    if (link_)
+    {
+        link_->close();
+    }
 }
 
 /**
@@ -57,15 +62,54 @@ bool Room::attach(std::shared_ptr<ws::Socket> socket, const json &info, std::str
     socket_ = std::move(socket);
     socket_->listen([this](const std::string &message) { text(message); }, [this] { lost(); }, [this](const std::string &packet) { bytes(packet); });
 
-    Result hello = say("hello", nullptr);
+    return hello(info, error);
+}
 
-    if (!hello.error.empty())
+// A link pushes both formats in one kind of packet, the binary one starts with a byte from 0x80
+bool Room::attach(std::shared_ptr<link::Link> link, const json &info, std::string &error)
+{
+    link_ = std::move(link);
+    link_->listen(
+        [this](const std::string &body) {
+            if (!body.empty() && static_cast<unsigned char>(body[0]) >= 0x80)
+            {
+                bytes(body);
+            }
+            else
+            {
+                text(body);
+            }
+        },
+        [this] { lost(); });
+
+    return hello(info, error);
+}
+
+std::string Room::protocol()
+{
+    std::lock_guard lock(mutex_);
+
+    return link_ ? link_->protocol() : "websocket";
+}
+
+// The first message, from then on the room can reach this player
+bool Room::hello(const json &info, std::string &error)
+{
+    Result greeting = say("hello", nullptr);
+
+    if (!greeting.error.empty())
     {
-        error = hello.error;
+        error = greeting.error;
         return false;
     }
 
-    json body = json::parse(hello.body, nullptr, false);
+    json body = json::parse(greeting.body, nullptr, false);
+
+    {
+        std::lock_guard lock(mutex_);
+
+        joined_ = true;
+    }
 
     emit(RoomEvent::Joined, json{{"info", info}, {"players", body.is_object() ? body.value("players", json::array()) : json::array()}}.dump());
     return true;
@@ -78,22 +122,79 @@ anteiku::Result Room::say(const std::string &type, const json &data)
 {
     Result result;
     std::shared_ptr<ws::Socket> socket;
+    std::shared_ptr<link::Link> link;
 
     {
         std::lock_guard lock(mutex_);
 
         socket = ended_ ? nullptr : socket_;
+        link = ended_ ? nullptr : link_;
     }
 
-    if (!socket || !socket->alive())
+    if ((!socket || !socket->alive()) && (!link || !link->alive()))
     {
         result.error = "room_not_found";
         return result;
     }
 
     json reply;
+    std::string error;
 
-    if (binary_)
+    // A link answers a call itself: the reply packet in the binary format, the answer of HTTP in JSON
+    if (link)
+    {
+        std::optional<std::string> answer;
+
+        if (binary_)
+        {
+            wire::Writer writer;
+
+            writer.byte(wire::kCall).varint(0).text(type).value(data);
+            answer = link->request(writer.bytes(), error);
+        }
+        else
+        {
+            answer = link->request(json{{"method", type}, {"params", data.is_null() ? json::object() : json{{"data", data}}}}.dump(), error);
+        }
+
+        if (!answer)
+        {
+            result.error = error;
+            return result;
+        }
+
+        if (binary_)
+        {
+            try
+            {
+                wire::Reader reader(*answer);
+
+                if (reader.byte() != wire::kReply)
+                {
+                    throw wire::Broken();
+                }
+
+                reader.varint();
+                reply = {{"status", reader.varint()}, {"body", reader.value()}};
+            }
+            catch (const wire::Broken &)
+            {
+                result.error = "network_error";
+                return result;
+            }
+        }
+        else
+        {
+            reply = json::parse(*answer, nullptr, false);
+
+            if (!reply.is_object())
+            {
+                result.error = "network_error";
+                return result;
+            }
+        }
+    }
+    else if (binary_)
     {
         uint64_t id;
         std::string error;
@@ -139,7 +240,6 @@ anteiku::Result Room::say(const std::string &type, const json &data)
     else
     {
         json message = {{"type", type}};
-        std::string error;
 
         if (!data.is_null())
         {
@@ -175,12 +275,29 @@ anteiku::Result Room::say(const std::string &type, const json &data)
  */
 bool Room::input(const json &data)
 {
+    wire::Writer writer;
+
+    writer.byte(wire::kInput).value(data);
+
+    // The JSON format has no input packet, a message whose reply nobody waits for does the same
+    return post("message", data, writer.bytes());
+}
+
+bool Room::post(const std::string &type, const json &data, const std::string &packet)
+{
     std::shared_ptr<ws::Socket> socket;
+    std::shared_ptr<link::Link> link;
 
     {
         std::lock_guard lock(mutex_);
 
         socket = ended_ ? nullptr : socket_;
+        link = ended_ ? nullptr : link_;
+    }
+
+    if (link)
+    {
+        return binary_ ? link->post(packet) : link->post(json{{"method", type}, {"params", data.is_null() ? json::object() : json{{"data", data}}}}.dump());
     }
 
     if (!socket)
@@ -188,16 +305,7 @@ bool Room::input(const json &data)
         return false;
     }
 
-    if (binary_)
-    {
-        wire::Writer writer;
-
-        writer.byte(wire::kInput).value(data);
-        return socket->send(writer.bytes(), true);
-    }
-
-    // The JSON format has no input packet, a message whose reply nobody waits for does the same
-    return socket->send(json{{"id", 0}, {"type", "message"}, {"data", data}}.dump(), false);
+    return binary_ ? socket->send(packet, true) : socket->send(json{{"id", 0}, {"type", type}, {"data", data}}.dump(), false);
 }
 
 void Room::leave()
@@ -368,7 +476,7 @@ void Room::lost()
     {
         std::lock_guard lock(mutex_);
 
-        was = !ended_;
+        was = !ended_ && joined_;
         ended_ = true;
         answered_.notify_all();
     }
@@ -382,33 +490,18 @@ void Room::lost()
 // A ping carries the clock of the room, it was sent half a ping ago, the answer goes at once so the room measures the next one
 void Room::clock(double time, std::optional<double> rtt)
 {
-    std::shared_ptr<ws::Socket> socket;
-
     {
         std::lock_guard lock(mutex_);
         double sample = time + rtt.value_or(0.0) / 2 - local_seconds();
 
         rtt_ = rtt;
         offset_ = offset_ ? *offset_ + (sample - *offset_) * kClockSmoothing : sample;
-        socket = ended_ ? nullptr : socket_;
     }
 
-    if (!socket)
-    {
-        return;
-    }
+    wire::Writer writer;
 
-    if (binary_)
-    {
-        wire::Writer writer;
-
-        writer.byte(wire::kPong).f64(time);
-        socket->send(writer.bytes(), true);
-    }
-    else
-    {
-        socket->send(json{{"id", 0}, {"type", "pong"}, {"data", {{"time", time}}}}.dump(), false);
-    }
+    writer.byte(wire::kPong).f64(time);
+    post("pong", {{"time", time}}, writer.bytes());
 }
 
 void Room::change(const json &set, const json &removed, bool full, double time)
@@ -462,17 +555,24 @@ void Room::event(const std::string &name, const json &data)
 void Room::end()
 {
     std::shared_ptr<ws::Socket> socket;
+    std::shared_ptr<link::Link> link;
 
     {
         std::lock_guard lock(mutex_);
 
         ended_ = true;
         socket = socket_;
+        link = link_;
         answered_.notify_all();
     }
 
     if (socket)
     {
         socket->shutdown();
+    }
+
+    if (link)
+    {
+        link->shutdown();
     }
 }

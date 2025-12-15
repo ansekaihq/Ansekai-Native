@@ -1,6 +1,7 @@
 #pragma once
 
 #include "http.hpp"
+#include "link.hpp"
 #include "realtime.hpp"
 #include "rooms.hpp"
 #include "storage.hpp"
@@ -79,7 +80,7 @@ namespace anteiku
         // The signed in player as JSON, empty when nobody is
         std::string player();
 
-        // The connection the calls of a module use now: http or websocket
+        // The connection the calls of a module use now: http, websocket, tcp or udp
         std::string protocol_of(const std::string &module);
 
         Realtime &realtime();
@@ -133,9 +134,9 @@ namespace anteiku
         struct Lane
         {
             std::string wanted = "http";
-            std::shared_ptr<ws::Socket> socket;
+            std::shared_ptr<Road> road; // A WebSocket, TCP or UDP, none means HTTP
             bool opening = false;
-            bool held = false; // A module that hears changes keeps its socket even when it asks for HTTP
+            bool held = false; // A module that hears changes keeps its road even when it asks for HTTP
         };
 
         void work();
@@ -143,9 +144,10 @@ namespace anteiku
         Result send(http::Pool &pool, const std::string &key, const std::string &method, const nlohmann::json &params, const std::string &token, bool again = false);
         Result over_http(http::Pool &pool, const std::string &method, const nlohmann::json &params, const std::string &token);
         Result request(http::Pool &pool, const std::string &verb, const std::string &path, const nlohmann::json *body, const std::string &token, bool again = false);
-        Result over_socket(ws::Socket &socket, const std::string &method, const nlohmann::json &params, const std::string &token);
-        std::shared_ptr<ws::Socket> socket_of(const std::string &key);
-        std::shared_ptr<ws::Socket> open_lane(http::Pool &pool, const std::string &key);
+        Result over_road(Road &road, const std::string &method, const nlohmann::json &params, const std::string &token);
+        std::shared_ptr<Road> road_of(const std::string &key);
+        std::shared_ptr<Road> open_lane(http::Pool &pool, const std::string &key, const std::string &protocol);
+        std::shared_ptr<link::Link> open_link(http::Pool &pool, const http::Url &url, const std::string &path, const nlohmann::json &body, bool udp, std::string &error);
         void follow(const std::string &key, const std::string &protocol, std::string &move);
         std::string lane_key(const std::string &method, const nlohmann::json &params);
         void locate(http::Pool &pool);

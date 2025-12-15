@@ -166,6 +166,9 @@ ANTEIKU_API int anteiku_room_input(anteiku_client *client, uint64_t room, const 
 /* Leave the room, its code hears leave and the handle stops working */
 ANTEIKU_API void anteiku_room_leave(anteiku_client *client, uint64_t room);
 
+/* The connection the room uses: "websocket", "tcp" or "udp", NULL for a room that is gone */
+ANTEIKU_API const char *anteiku_room_protocol(anteiku_client *client, uint64_t room);
+
 /* The clock of the room in seconds since 1970, the same as anteiku.room.time() in its code, 0 for a room that is gone */
 ANTEIKU_API double anteiku_room_time(anteiku_client *client, uint64_t room);
 
@@ -175,7 +178,7 @@ ANTEIKU_API double anteiku_room_ping(anteiku_client *client, uint64_t room);
 /* Everything the code wrote with anteiku.room.state, as one JSON object, written like anteiku_player */
 ANTEIKU_API size_t anteiku_room_state(anteiku_client *client, uint64_t room, char *buffer, size_t size);
 
-/* The connection the calls of a module use now: "http" or "websocket" */
+/* The connection the calls of a module use now: "http", "websocket", "tcp" or "udp" */
 ANTEIKU_API const char *anteiku_protocol(anteiku_client *client, const char *module);
 
 /*

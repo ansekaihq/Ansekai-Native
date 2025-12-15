@@ -85,7 +85,7 @@ double now = anteiku_room_time(client, room);
 
 The binary format is smaller and carries vectors, the JSON one is easier to read. A vector is `{"$v": [x, y, z]}` in every JSON the SDK takes and gives. `anteiku_room_time` is the clock of the room, the same as `anteiku.room.time()` in its code, learned from its pings: draw others a little behind it and send that moment with a shot, the room rewinds to it. `anteiku_room_ping` is the round trip in seconds.
 
-A room whose template asks for TCP, UDP or WebTransport is joined over the WebSocket every room has, until the SDK reaches those.
+A room whose template asks for TCP or UDP is joined over it when the server is `https`, a network that blocks it falls back to the WebSocket every room has. `anteiku_room_protocol` says which one a room uses. A room that asks for WebTransport takes the WebSocket for now.
 
 `anteiku_destroy` drops calls that are still waiting. A call already on the network finishes first, it waits at most `timeout_ms`.
 
@@ -123,7 +123,7 @@ That gives a shared library: `libanteiku.so`, `libanteiku.dylib` or `anteiku.dll
 | Android | `cmake -S . -B build -G Ninja -DCMAKE_TOOLCHAIN_FILE=$ANDROID_NDK/build/cmake/android.toolchain.cmake -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=24` |
 | iOS | `cmake -S . -B build -G Xcode -DCMAKE_SYSTEM_NAME=iOS -DANTEIKU_SHARED=OFF -DANTEIKU_EXAMPLES=OFF` |
 
-`examples/` holds the programs the end to end tests of the backend run when they are built: `anteiku_smoke` for a whole session over HTTP and TLS, `anteiku_rooms` for rooms in both formats, and `anteiku_live` for a subscription that comes back after the server cut its socket.
+`examples/` holds the programs the end to end tests of the backend run when they are built: `anteiku_smoke` for a whole session over HTTP and TLS, `anteiku_links` for modules over TCP and UDP with every cipher, `anteiku_rooms` for rooms in both formats and on every connection, and `anteiku_live` for a subscription that comes back after the server cut its socket.
 
 ## What it does now
 
@@ -133,7 +133,8 @@ That gives a shared library: `libanteiku.so`, `libanteiku.dylib` or `anteiku.dll
 | Session on the device, home of the game, moves with 421 | Done |
 | WebSocket: modules that ask for it move there, realtime changes, reconnects and catching up | Done |
 | Rooms over the WebSocket: matching, both formats, state, messages, inputs, server time | Done |
-| TCP and UDP Self with ChaCha20-Poly1305, AES-GCM, ARIA and ML-KEM, for modules and rooms | Next |
+| TCP and UDP Self for modules and rooms, with ChaCha20-Poly1305, AES-128/256-GCM and ARIA-256-GCM | Done |
+| AES-GCM-SIV and ML-KEM key exchange | Next, a module that asks for them stays on the WebSocket until then |
 | WebTransport | Last |
 
-A module that asks for TCP, UDP or WebTransport still answers over HTTP until the SDK reaches those, `result->protocol` names the one it wants and `anteiku_protocol` the one in use.
+A module that asks for WebTransport, AES-GCM-SIV or ML-KEM takes the WebSocket until the SDK reaches those, so does one whose TCP or UDP can't be reached. `result->protocol` names the connection a module wants and `anteiku_protocol` the one in use.

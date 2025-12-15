@@ -193,23 +193,23 @@ Client::~Client()
 
     rooms.clear();
 
-    std::vector<std::shared_ptr<ws::Socket>> sockets;
+    std::vector<std::shared_ptr<Road>> roads;
 
     {
         std::lock_guard lock(lanes_mutex_);
 
         for (auto &[key, lane] : lanes_)
         {
-            if (lane.socket)
+            if (lane.road)
             {
-                sockets.push_back(std::move(lane.socket));
+                roads.push_back(std::move(lane.road));
             }
         }
     }
 
-    for (auto &socket : sockets)
+    for (auto &road : roads)
     {
-        socket->close();
+        road->close();
     }
 
     if (realtime_)
@@ -323,7 +323,7 @@ std::string Client::protocol_of(const std::string &module)
     std::lock_guard lock(lanes_mutex_);
     auto lane = lanes_.find(module);
 
-    return lane != lanes_.end() && lane->second.socket && lane->second.socket->alive() ? "websocket" : "http";
+    return lane != lanes_.end() && lane->second.road && lane->second.road->alive() ? lane->second.road->protocol() : "http";
 }
 
 anteiku::Realtime &Client::realtime()
@@ -360,10 +360,11 @@ int Client::timeout_ms() const
     return std::max(options_.timeout_ms, 1);
 }
 
-// The realtime module keeps its road on a WebSocket while it hears, whatever the module asks for
+// The realtime module keeps a road open while it hears: the one it asks for, or a WebSocket when that is HTTP
 Result Client::live_call(http::Pool &pool, const std::string &method, const json &params)
 {
-    std::shared_ptr<ws::Socket> socket;
+    std::shared_ptr<Road> road;
+    std::string wanted;
     auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms());
 
     while (true)
@@ -373,14 +374,15 @@ Result Client::live_call(http::Pool &pool, const std::string &method, const json
             auto &lane = lanes_["realtime"];
 
             lane.held = true;
+            wanted = lane.wanted == "tcp" || lane.wanted == "udp" ? lane.wanted : "websocket";
 
-            if (lane.socket && lane.socket->alive())
+            if (lane.road && lane.road->alive())
             {
-                socket = lane.socket;
+                road = lane.road;
             }
 
-            // Another thread moves the road right now, its socket is soon there
-            if (socket || !lane.opening || std::chrono::steady_clock::now() > deadline)
+            // Another thread moves the road right now, it is soon there
+            if (road || !lane.opening || std::chrono::steady_clock::now() > deadline)
             {
                 break;
             }
@@ -389,17 +391,17 @@ Result Client::live_call(http::Pool &pool, const std::string &method, const json
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
 
-    if (!socket && !(socket = open_lane(pool, "realtime")))
+    if (!road && !(road = open_lane(pool, "realtime", wanted)))
     {
         return failed("network_error");
     }
 
-    return over_socket(*socket, method, params, token());
+    return over_road(*road, method, params, token());
 }
 
 void Client::release_live()
 {
-    std::shared_ptr<ws::Socket> closing;
+    std::shared_ptr<Road> closing;
 
     {
         std::lock_guard lock(lanes_mutex_);
@@ -407,9 +409,10 @@ void Client::release_live()
 
         lane.held = false;
 
-        if (lane.wanted != "websocket")
+        // Nothing is heard anymore, a module that asks for HTTP has no road open
+        if (lane.wanted == "http")
         {
-            closing = std::move(lane.socket);
+            closing = std::move(lane.road);
         }
     }
 
@@ -448,10 +451,18 @@ void Client::work()
         after(job, result);
         finish(job, std::move(result));
 
-        // The server asked for a WebSocket, the next calls of that road take it once it is open
+        // The server asked for another road, the next calls take it once it is open
         if (!move.empty())
         {
-            open_lane(pool, move);
+            std::string wanted;
+
+            {
+                std::lock_guard lock(lanes_mutex_);
+
+                wanted = lanes_[move].wanted;
+            }
+
+            open_lane(pool, move, wanted);
         }
     }
 }
@@ -489,24 +500,31 @@ Result Client::run(http::Pool &pool, const Job &job, std::string &move)
     return result;
 }
 
-// A call takes the WebSocket of its road when there is one, HTTP otherwise
+// A call takes the open road of its module when there is one, HTTP otherwise
 Result Client::send(http::Pool &pool, const std::string &key, const std::string &method, const json &params, const std::string &token, bool again)
 {
-    auto socket = socket_of(key);
-    Result result = socket ? over_socket(*socket, method, params, token) : over_http(pool, method, params, token);
+    auto road = road_of(key);
 
-    // The socket broke under the call, the road is HTTP again and the call goes there once
-    if (socket && !socket->alive() && result.status == 0 && !again)
+    // UDP carries one packet, a call that doesn't fit goes over HTTP this once
+    if (road && !road->fits(method.size() + params.dump().size() + token.size() + 64))
+    {
+        road = nullptr;
+    }
+
+    Result result = road ? over_road(*road, method, params, token) : over_http(pool, method, params, token);
+
+    // The road broke under the call, it is HTTP again and the call goes there once
+    if (road && !road->alive() && result.status == 0 && !again)
     {
         return send(pool, key, method, params, token, true);
     }
 
     // A module that only takes its own connection refused this one, the same call goes once more on the right one
-    if (result.error == "wrong_connection" && result.protocol == "websocket" && !again)
+    if (result.error == "wrong_connection" && !again && (result.protocol == "websocket" || result.protocol == "tcp" || result.protocol == "udp"))
     {
         std::string target = result.lane.empty() ? key : result.lane;
 
-        if (open_lane(pool, target))
+        if (auto opened = open_lane(pool, target, result.protocol); opened && opened->protocol() == result.protocol)
         {
             return send(pool, target, method, params, token, true);
         }
@@ -612,11 +630,11 @@ Result Client::request(http::Pool &pool, const std::string &verb, const std::str
     return result;
 }
 
-// The reply on a socket is the same answer as over HTTP, with the wishes of the module inside it
-Result Client::over_socket(ws::Socket &socket, const std::string &method, const json &params, const std::string &token)
+// The reply on a road is the same answer as over HTTP, with the wishes of the module inside it
+Result Client::over_road(Road &road, const std::string &method, const json &params, const std::string &token)
 {
     std::string error;
-    auto reply = socket.call(method, params, token, error);
+    auto reply = road.call(method, params, token, error);
 
     if (!reply)
     {
@@ -644,36 +662,68 @@ Result Client::over_socket(ws::Socket &socket, const std::string &method, const 
     return result;
 }
 
-std::shared_ptr<anteiku::ws::Socket> Client::socket_of(const std::string &key)
+std::shared_ptr<anteiku::Road> Client::road_of(const std::string &key)
 {
-    std::shared_ptr<ws::Socket> dead;
-    std::shared_ptr<ws::Socket> socket;
+    std::shared_ptr<Road> dead;
+    std::shared_ptr<Road> road;
 
     {
         std::lock_guard lock(lanes_mutex_);
         auto lane = lanes_.find(key);
 
-        if (lane == lanes_.end() || !lane->second.socket)
+        if (lane == lanes_.end() || !lane->second.road)
         {
             return nullptr;
         }
 
-        // A socket that broke is let go here, never on its own thread
-        if (!lane->second.socket->alive())
+        auto link = std::dynamic_pointer_cast<link::Link>(lane->second.road);
+
+        // A road that broke, or a link the server forgot while it was quiet, is let go here and never on its own thread
+        if (!lane->second.road->alive() || (link && link->stale()))
         {
-            dead = std::move(lane->second.socket);
+            dead = std::move(lane->second.road);
         }
         else
         {
-            socket = lane->second.socket;
+            road = lane->second.road;
         }
     }
 
-    return socket;
+    if (dead)
+    {
+        dead->close();
+    }
+
+    return road;
 }
 
-// Open the WebSocket of a road at the home of the game, the address carries the key because a browser can't add headers
-std::shared_ptr<anteiku::ws::Socket> Client::open_lane(http::Pool &pool, const std::string &key)
+// A key over TLS for a TCP or UDP link, then the link itself to the same host
+std::shared_ptr<anteiku::link::Link> Client::open_link(http::Pool &pool, const http::Url &url, const std::string &path, const json &body, bool udp, std::string &error)
+{
+    http::Request request{"POST", path, {{"X-Anteiku-Key", options_.game_key}, {"Content-Type", "application/json"}}, body.dump()};
+    auto response = pool.send(url, request, error);
+    json answer = response ? json::parse(response->body, nullptr, false) : json();
+
+    if (!response || response->status >= 400)
+    {
+        error = response && answer.is_object() && answer.contains("error") && answer["error"].is_string() ? answer["error"].get<std::string>() : error.empty() ? "server_error" : error;
+        return nullptr;
+    }
+
+    auto session = link::session_of(answer, error);
+
+    if (!session)
+    {
+        return nullptr;
+    }
+
+    auto link = std::make_shared<link::Link>(udp, std::move(*session), timeout_ms());
+
+    return link->open(url.host, error) ? link : nullptr;
+}
+
+// Open the road a module asks for at the home of the game: TCP or UDP with a key over TLS, a WebSocket otherwise or when those fail
+std::shared_ptr<anteiku::Road> Client::open_lane(http::Pool &pool, const std::string &key, const std::string &protocol)
 {
     {
         std::lock_guard lock(lanes_mutex_);
@@ -684,9 +734,9 @@ std::shared_ptr<anteiku::ws::Socket> Client::open_lane(http::Pool &pool, const s
             return nullptr;
         }
 
-        if (lane.socket && lane.socket->alive())
+        if (lane.road && lane.road->alive() && lane.road->protocol() == protocol)
         {
-            return lane.socket;
+            return lane.road;
         }
 
         lane.opening = true;
@@ -702,30 +752,56 @@ std::shared_ptr<anteiku::ws::Socket> Client::open_lane(http::Pool &pool, const s
         url = home_;
     }
 
-    auto socket = std::make_shared<ws::Socket>(tls_, timeout_ms());
+    bool live = key == "realtime";
+    std::shared_ptr<Road> road;
     std::string error;
-    bool opened = socket->open(url, "/api/socket?key=" + encode(options_.game_key) + "&module=" + encode(key), error);
 
-    if (opened)
+    if (protocol == "tcp" || protocol == "udp")
     {
-        bool live = key == "realtime";
-
-        socket->listen(
-            [this, live](const std::string &text) {
-                if (live)
-                {
-                    realtime_->push(text);
-                }
-            },
-            [this, live] {
-                if (live)
-                {
-                    realtime_->lost();
-                }
-            });
+        if (auto link = open_link(pool, url, "/api/link/session", {{"module", key}}, protocol == "udp", error))
+        {
+            link->listen(
+                [this, live](const std::string &body) {
+                    if (live && !body.empty() && static_cast<unsigned char>(body[0]) < 0x80)
+                    {
+                        realtime_->push(body);
+                    }
+                },
+                [this, live] {
+                    if (live)
+                    {
+                        realtime_->lost();
+                    }
+                });
+            road = link;
+        }
     }
 
-    std::shared_ptr<ws::Socket> old;
+    // A network that blocks UDP, a cipher this client can't speak or a server without TLS: the WebSocket every module has
+    if (!road)
+    {
+        auto socket = std::make_shared<ws::Socket>(tls_, timeout_ms());
+
+        if (socket->open(url, "/api/socket?key=" + encode(options_.game_key) + "&module=" + encode(key), error))
+        {
+            socket->listen(
+                [this, live](const std::string &text) {
+                    if (live)
+                    {
+                        realtime_->push(text);
+                    }
+                },
+                [this, live] {
+                    if (live)
+                    {
+                        realtime_->lost();
+                    }
+                });
+            road = socket;
+        }
+    }
+
+    std::shared_ptr<Road> old;
 
     {
         std::lock_guard lock(lanes_mutex_);
@@ -733,9 +809,9 @@ std::shared_ptr<anteiku::ws::Socket> Client::open_lane(http::Pool &pool, const s
 
         lane.opening = false;
 
-        if (opened)
+        if (road)
         {
-            old = std::exchange(lane.socket, socket);
+            old = std::exchange(lane.road, road);
         }
     }
 
@@ -744,10 +820,10 @@ std::shared_ptr<anteiku::ws::Socket> Client::open_lane(http::Pool &pool, const s
         old->close();
     }
 
-    return opened ? socket : nullptr;
+    return road;
 }
 
-// A module said which connection it wants, a WebSocket is opened after the answer reached the game
+// A module said which connection it wants, the road opens after the answer reached the game
 void Client::follow(const std::string &key, const std::string &protocol, std::string &move)
 {
     if (protocol.empty())
@@ -755,24 +831,26 @@ void Client::follow(const std::string &key, const std::string &protocol, std::st
         return;
     }
 
-    std::shared_ptr<ws::Socket> closing;
+    // WebTransport isn't here yet, the WebSocket stands in for it like it does in a browser that lacks it
+    std::string reachable = protocol == "webtransport" ? "websocket" : protocol;
+    std::shared_ptr<Road> closing;
 
     {
         std::lock_guard lock(lanes_mutex_);
         auto &lane = lanes_[key];
-        bool open = lane.socket && lane.socket->alive();
+        bool there = lane.road && lane.road->alive() && lane.road->protocol() == reachable;
 
-        lane.wanted = protocol;
+        lane.wanted = reachable;
 
-        if (protocol == "websocket" && !open && !lane.opening)
+        if (reachable != "http" && !there && !lane.opening)
         {
             move = key;
         }
 
-        // HTTP can't hear changes, a road that hears keeps its socket
-        if (protocol == "http" && lane.socket && !lane.held)
+        // HTTP can't hear changes, a road that hears keeps what it has
+        if (reachable == "http" && lane.road && !lane.held)
         {
-            closing = std::move(lane.socket);
+            closing = std::move(lane.road);
         }
     }
 
@@ -1117,12 +1195,12 @@ uint64_t Client::join(const std::string &room_id, bool binary, RoomListener list
         std::lock_guard lock(rooms_mutex_);
 
         handle = next_room_++;
-        room = std::make_shared<Room>(*this, handle, binary, std::move(listener));
+        room = std::make_shared<Room>(*this, handle, binary, listener);
         rooms_[handle] = room;
     }
 
     uint64_t started = start(
-        [this, room, room_id](http::Pool &pool) {
+        [this, room, room_id, handle, binary, listener](http::Pool &pool) {
             auto fail = [&room](const std::string &error) {
                 room->emit(RoomEvent::Failed, "null", error);
                 return failed(error);
@@ -1150,10 +1228,44 @@ uint64_t Client::join(const std::string &room_id, bool binary, RoomListener list
                 target = *there;
             }
 
-            auto socket = std::make_shared<ws::Socket>(tls_, timeout_ms());
+            json info = entry.value("room", json());
+            json connection = info.is_object() ? info.value("connection", json::object()) : json::object();
+            std::string mode = text_of(connection, "mode");
             std::string error;
 
-            if (!socket->open(target, "/api/socket?ticket=" + encode(text_of(entry, "ticket")), error) || !room->attach(socket, entry.value("room", json()), error))
+            // A template that asks for TCP or UDP gets it when the keys come over TLS and the cipher is one this client speaks
+            if ((mode == "tcp" || mode == "udp") && text_of(connection, "keyExchange") == "tls" && link::supported(text_of(connection, "encryption")))
+            {
+                // The attempt is a room of its own, a failure on the way tells the game nothing
+                auto attempt = std::make_shared<Room>(*this, handle, binary, listener);
+                auto link = open_link(pool, target, "/api/rooms/link", {{"ticket", text_of(entry, "ticket")}}, mode == "udp", error);
+
+                if (link && attempt->attach(link, info, error))
+                {
+                    std::lock_guard lock(rooms_mutex_);
+
+                    if (rooms_.contains(handle))
+                    {
+                        rooms_[handle] = attempt;
+                    }
+
+                    return Result{};
+                }
+
+                // A network that blocks it falls back to the WebSocket every room has, with a new ticket
+                Result again = rooms_call(pool, "join", {{"room", room_id}});
+
+                entry = json::parse(again.body, nullptr, false);
+
+                if (!again.error.empty() || !entry.is_object())
+                {
+                    return fail(again.error.empty() ? "server_error" : again.error);
+                }
+            }
+
+            auto socket = std::make_shared<ws::Socket>(tls_, timeout_ms());
+
+            if (!socket->open(target, "/api/socket?ticket=" + encode(text_of(entry, "ticket")), error) || !room->attach(socket, info, error))
             {
                 return fail(error.empty() ? "network_error" : error);
             }

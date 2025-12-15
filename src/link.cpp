@@ -1,0 +1,578 @@
+#include "link.hpp"
+
+#include <mbedtls/cipher.h>
+
+/**
+ * Usings
+ */
+using anteiku::link::Link;
+using anteiku::link::Sealer;
+using json = nlohmann::json;
+using Clock = std::chrono::steady_clock;
+
+/**
+ * Constants
+ */
+constexpr unsigned char kVersion = 1;
+constexpr std::size_t kIdSize = 16;
+constexpr std::size_t kHeaderSize = 1 + kIdSize + 8;
+constexpr std::size_t kTagSize = 16;
+constexpr std::size_t kMessageHead = 1 + 4;
+constexpr unsigned char kRequest = 1;
+constexpr unsigned char kResponse = 2;
+constexpr unsigned char kPush = 3;
+constexpr unsigned char kFromServer = 1;
+constexpr std::size_t kMaxDatagram = 1400;    // One packet that crosses any network without being cut
+constexpr std::size_t kMaxFrame = 16 * 1024;  // The server takes no bigger frame over TCP
+constexpr std::size_t kMaxIncoming = 1 << 20; // What the server sends is never this big
+constexpr int kResendMs = 250;
+constexpr int kListenMs = 200;
+constexpr std::chrono::minutes kStale(4); // The server forgets a quiet session after five minutes
+
+namespace
+{
+    struct Cipher
+    {
+        const char *name;
+        std::size_t key_size;
+    };
+
+    // The ciphers Mbed TLS has, the SIV ones of the server wait for their own code
+    constexpr Cipher kCiphers[] = {
+        {"chacha20_poly1305", 32},
+        {"aes_256_gcm", 32},
+        {"aes_128_gcm", 16},
+        {"aria_256_gcm", 32},
+    };
+
+    const Cipher *cipher_named(const std::string &name)
+    {
+        for (const auto &cipher : kCiphers)
+        {
+            if (name == cipher.name)
+            {
+                return &cipher;
+            }
+        }
+
+        return nullptr;
+    }
+
+    std::optional<std::string> from_hex(const std::string &text)
+    {
+        if (text.size() % 2 != 0)
+        {
+            return std::nullopt;
+        }
+
+        std::string bytes;
+
+        for (std::size_t index = 0; index < text.size(); index += 2)
+        {
+            auto digit = [](char letter) {
+                return letter >= '0' && letter <= '9' ? letter - '0' : letter >= 'a' && letter <= 'f' ? letter - 'a' + 10 : letter >= 'A' && letter <= 'F' ? letter - 'A' + 10 : -1;
+            };
+            int high = digit(text[index]);
+            int low = digit(text[index + 1]);
+
+            if (high < 0 || low < 0)
+            {
+                return std::nullopt;
+            }
+
+            bytes += static_cast<char>(high * 16 + low);
+        }
+
+        return bytes;
+    }
+
+    void put_u32(std::string &out, uint32_t value)
+    {
+        for (int shift = 24; shift >= 0; shift -= 8)
+        {
+            out += static_cast<char>((value >> shift) & 0xFF);
+        }
+    }
+
+    uint32_t get_u32(const std::string &bytes, std::size_t at)
+    {
+        uint32_t value = 0;
+
+        for (std::size_t index = 0; index < 4; index++)
+        {
+            value = (value << 8) | static_cast<unsigned char>(bytes[at + index]);
+        }
+
+        return value;
+    }
+
+    int64_t now_ms()
+    {
+        return std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now().time_since_epoch()).count();
+    }
+
+    auto bytes_of(const std::string &text)
+    {
+        return reinterpret_cast<const unsigned char *>(text.data());
+    }
+} // namespace
+
+bool anteiku::link::supported(const std::string &cipher)
+{
+    return cipher_named(cipher) != nullptr;
+}
+
+std::optional<anteiku::link::Session> anteiku::link::session_of(const json &answer, std::string &error)
+{
+    if (!answer.is_object())
+    {
+        error = "server_error";
+        return std::nullopt;
+    }
+
+    auto text = [&answer](const char *name) { return answer.contains(name) && answer[name].is_string() ? answer[name].get<std::string>() : std::string(); };
+    const Cipher *cipher = cipher_named(text("encryption"));
+    auto id = from_hex(text("sessionId"));
+    auto key = from_hex(text("key"));
+
+    if (!cipher)
+    {
+        error = "unsupported_encryption";
+        return std::nullopt;
+    }
+
+    if (!id || id->size() != kIdSize || !key || key->size() < cipher->key_size)
+    {
+        error = "server_error";
+        return std::nullopt;
+    }
+
+    return Session{*id, key->substr(0, cipher->key_size), cipher->name, answer.value("tcpPort", 0), answer.value("udpPort", 0)};
+}
+
+/**
+ * Constructor
+ */
+Sealer::Sealer(const std::string &cipher, const std::string &key) : chacha_(cipher == "chacha20_poly1305")
+{
+    mbedtls_chachapoly_init(&chachapoly_);
+    mbedtls_gcm_init(&gcm_);
+
+    if (chacha_)
+    {
+        mbedtls_chachapoly_setkey(&chachapoly_, bytes_of(key));
+    }
+    else
+    {
+        mbedtls_gcm_setkey(&gcm_, cipher == "aria_256_gcm" ? MBEDTLS_CIPHER_ID_ARIA : MBEDTLS_CIPHER_ID_AES, bytes_of(key), static_cast<unsigned int>(key.size() * 8));
+    }
+}
+
+/**
+ * Destructor
+ */
+Sealer::~Sealer()
+{
+    mbedtls_chachapoly_free(&chachapoly_);
+    mbedtls_gcm_free(&gcm_);
+}
+
+bool Sealer::seal(const std::string &nonce, const std::string &header, const std::string &text, std::string &out)
+{
+    std::lock_guard lock(mutex_);
+    std::string sealed(text.size(), '\0');
+    unsigned char tag[kTagSize];
+    auto into = reinterpret_cast<unsigned char *>(sealed.data());
+    int result = chacha_ ? mbedtls_chachapoly_encrypt_and_tag(&chachapoly_, text.size(), bytes_of(nonce), bytes_of(header), header.size(), bytes_of(text), into, tag)
+                         : mbedtls_gcm_crypt_and_tag(&gcm_, MBEDTLS_GCM_ENCRYPT, text.size(), bytes_of(nonce), nonce.size(), bytes_of(header), header.size(), bytes_of(text), into, kTagSize, tag);
+
+    if (result != 0)
+    {
+        return false;
+    }
+
+    out = sealed + std::string(reinterpret_cast<const char *>(tag), kTagSize);
+    return true;
+}
+
+bool Sealer::open(const std::string &nonce, const std::string &header, const std::string &sealed, const std::string &tag, std::string &out)
+{
+    std::lock_guard lock(mutex_);
+
+    out.assign(sealed.size(), '\0');
+
+    auto into = reinterpret_cast<unsigned char *>(out.data());
+    int result = chacha_ ? mbedtls_chachapoly_auth_decrypt(&chachapoly_, sealed.size(), bytes_of(nonce), bytes_of(header), header.size(), bytes_of(tag), bytes_of(sealed), into)
+                         : mbedtls_gcm_auth_decrypt(&gcm_, sealed.size(), bytes_of(nonce), nonce.size(), bytes_of(header), header.size(), bytes_of(tag), kTagSize, bytes_of(sealed), into);
+
+    return result == 0;
+}
+
+/**
+ * Constructor
+ */
+Link::Link(bool udp, Session session, int timeout_ms)
+    : udp_(udp), session_(std::move(session)), timeout_ms_(timeout_ms), sending_(session_.cipher, session_.key), receiving_(session_.cipher, session_.key), last_used_(now_ms())
+{
+}
+
+/**
+ * Destructor
+ */
+Link::~Link()
+{
+    close();
+}
+
+bool Link::open(const std::string &host, std::string &error)
+{
+    bool opened = udp_ ? datagram_.connect(host, session_.udp_port, error) : tcp_.connect(host, session_.tcp_port, timeout_ms_, error);
+
+    alive_ = opened;
+    return opened;
+}
+
+void Link::listen(Push push, Lost lost)
+{
+    push_ = std::move(push);
+    lost_ = std::move(lost);
+    reader_ = std::thread([this] { read(); });
+}
+
+std::string Link::protocol() const
+{
+    return udp_ ? "udp" : "tcp";
+}
+
+bool Link::alive() const
+{
+    return alive_;
+}
+
+bool Link::fits(std::size_t size) const
+{
+    return kHeaderSize + kMessageHead + size + kTagSize <= (udp_ ? kMaxDatagram : kMaxFrame);
+}
+
+bool Link::stale() const
+{
+    return now_ms() - last_used_ > std::chrono::duration_cast<std::chrono::milliseconds>(kStale).count();
+}
+
+// A call is the same JSON as on a WebSocket, its answer is what HTTP would say
+std::optional<json> Link::call(const std::string &method, const json &params, const std::string &token, std::string &error)
+{
+    json message = {{"method", method}, {"params", params.is_object() ? params : json::object()}};
+
+    if (!token.empty())
+    {
+        message["token"] = token;
+    }
+
+    auto body = request(message.dump(), error);
+
+    if (!body)
+    {
+        return std::nullopt;
+    }
+
+    json answer = json::parse(*body, nullptr, false);
+
+    if (!answer.is_object())
+    {
+        error = "server_error";
+        return std::nullopt;
+    }
+
+    return answer;
+}
+
+// Every packet counts up, a counter the server saw before is refused, so a packet sent again is sealed again
+std::string Link::seal(uint32_t id, const std::string &body)
+{
+    std::string header;
+    uint64_t counter = ++counter_;
+
+    header += static_cast<char>(kVersion);
+    header += session_.id;
+
+    for (int shift = 56; shift >= 0; shift -= 8)
+    {
+        header += static_cast<char>((counter >> shift) & 0xFF);
+    }
+
+    std::string nonce = std::string(4, '\0') + header.substr(1 + kIdSize);
+    std::string message;
+    std::string sealed;
+
+    message += static_cast<char>(kRequest);
+    put_u32(message, id);
+    message += body;
+
+    if (!sending_.seal(nonce, header, message, sealed))
+    {
+        return "";
+    }
+
+    return header + sealed;
+}
+
+bool Link::write(const std::string &packet)
+{
+    if (packet.empty() || !alive_)
+    {
+        return false;
+    }
+
+    std::lock_guard lock(write_mutex_);
+
+    last_used_ = now_ms();
+
+    if (udp_)
+    {
+        return datagram_.send(bytes_of(packet), packet.size()) >= 0;
+    }
+
+    // TCP carries a length before every packet
+    std::string frame;
+
+    put_u32(frame, static_cast<uint32_t>(packet.size()));
+    frame += packet;
+    return tcp_.send(bytes_of(frame), frame.size()) >= 0;
+}
+
+std::optional<std::string> Link::request(const std::string &body, std::string &error)
+{
+    if (!fits(body.size()))
+    {
+        error = "too_large";
+        return std::nullopt;
+    }
+
+    uint32_t id;
+
+    {
+        std::lock_guard lock(waiting_mutex_);
+
+        id = next_id_++;
+        replies_[id] = std::nullopt;
+    }
+
+    auto deadline = Clock::now() + std::chrono::milliseconds(timeout_ms_);
+    bool sent = write(seal(id, body));
+    std::unique_lock lock(waiting_mutex_);
+
+    while (sent && alive_ && !replies_[id] && Clock::now() < deadline)
+    {
+        auto next = udp_ ? std::min(deadline, Clock::now() + std::chrono::milliseconds(kResendMs)) : deadline;
+
+        answered_.wait_until(lock, next, [this, id] { return replies_[id].has_value() || !alive_; });
+
+        // UDP may have lost the call or its answer, the server answers the same id once more without running it again
+        if (udp_ && !replies_[id] && alive_ && Clock::now() < deadline)
+        {
+            lock.unlock();
+            write(seal(id, body));
+            lock.lock();
+        }
+    }
+
+    auto reply = std::move(replies_[id]);
+
+    replies_.erase(id);
+
+    if (!reply)
+    {
+        error = sent && alive_ ? "timeout" : "network_error";
+
+        // A UDP road that stays silent is gone, a NAT that forgot it or a server that forgot the session
+        if (udp_ && sent && alive_)
+        {
+            alive_ = false;
+        }
+    }
+
+    return reply;
+}
+
+bool Link::post(const std::string &body)
+{
+    if (!fits(body.size()))
+    {
+        return false;
+    }
+
+    uint32_t id;
+
+    {
+        std::lock_guard lock(waiting_mutex_);
+
+        id = next_id_++;
+    }
+
+    return write(seal(id, body));
+}
+
+void Link::shutdown()
+{
+    stopping_ = true;
+    alive_ = false;
+
+    std::lock_guard lock(waiting_mutex_);
+
+    answered_.notify_all();
+}
+
+void Link::close()
+{
+    shutdown();
+
+    if (reader_.joinable())
+    {
+        if (reader_.get_id() == std::this_thread::get_id())
+        {
+            reader_.detach();
+        }
+        else
+        {
+            reader_.join();
+        }
+    }
+
+    tcp_.close();
+    datagram_.close();
+}
+
+// The thread of the link: TCP comes as frames with a length, UDP as packets
+void Link::read()
+{
+    std::string buffer;
+    std::string chunk(udp_ ? 65536 : 16384, '\0');
+    auto into = reinterpret_cast<unsigned char *>(chunk.data());
+
+    while (!stopping_)
+    {
+        if (udp_)
+        {
+            int read = datagram_.receive(into, chunk.size(), kListenMs);
+
+            if (read > 0)
+            {
+                take(chunk.substr(0, static_cast<std::size_t>(read)));
+            }
+            else if (read == net::kFailed || read == net::kClosed)
+            {
+                break;
+            }
+
+            continue;
+        }
+
+        int ready = tcp_.readable(kListenMs);
+
+        if (ready < 0)
+        {
+            break;
+        }
+
+        if (ready == 0)
+        {
+            continue;
+        }
+
+        int read = tcp_.receive(into, chunk.size(), 0);
+
+        if (read <= 0)
+        {
+            if (read == net::kTimeout)
+            {
+                continue;
+            }
+
+            break;
+        }
+
+        buffer.append(chunk, 0, static_cast<std::size_t>(read));
+
+        while (buffer.size() >= 4)
+        {
+            uint32_t size = get_u32(buffer, 0);
+
+            if (size > kMaxIncoming)
+            {
+                stopping_ = true;
+                break;
+            }
+
+            if (buffer.size() < 4 + size)
+            {
+                break;
+            }
+
+            take(buffer.substr(4, size));
+            buffer.erase(0, 4 + size);
+        }
+    }
+
+    bool was = alive_.exchange(false);
+
+    {
+        std::lock_guard lock(waiting_mutex_);
+
+        answered_.notify_all();
+    }
+
+    // Only a link that broke by itself is lost, one the client closed isn't
+    if (was && !stopping_ && lost_)
+    {
+        lost_();
+    }
+}
+
+// A packet that fails its tag is dropped without a word, anyone can send a UDP packet
+void Link::take(const std::string &packet)
+{
+    if (packet.size() < kHeaderSize + kMessageHead + kTagSize || static_cast<unsigned char>(packet[0]) != kVersion)
+    {
+        return;
+    }
+
+    std::string header = packet.substr(0, kHeaderSize);
+    std::string nonce = std::string(1, static_cast<char>(kFromServer)) + std::string(3, '\0') + header.substr(1 + kIdSize);
+    std::string message;
+
+    if (!receiving_.open(nonce, header, packet.substr(kHeaderSize, packet.size() - kHeaderSize - kTagSize), packet.substr(packet.size() - kTagSize), message))
+    {
+        return;
+    }
+
+    last_used_ = now_ms();
+
+    unsigned char kind = static_cast<unsigned char>(message[0]);
+    uint32_t id = get_u32(message, 1);
+    std::string body = message.substr(kMessageHead);
+
+    if (kind == kPush)
+    {
+        if (push_)
+        {
+            push_(body);
+        }
+
+        return;
+    }
+
+    if (kind != kResponse)
+    {
+        return;
+    }
+
+    std::lock_guard lock(waiting_mutex_);
+    auto waiting = replies_.find(id);
+
+    if (waiting != replies_.end())
+    {
+        waiting->second = std::move(body);
+        answered_.notify_all();
+    }
+}

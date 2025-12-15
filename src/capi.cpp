@@ -269,7 +269,9 @@ const char *anteiku_protocol(anteiku_client *client, const char *module)
     try
     {
         // A static text, the game may keep it
-        return client->client->protocol_of(module) == "websocket" ? "websocket" : "http";
+        std::string protocol = client->client->protocol_of(module);
+
+        return protocol == "websocket" ? "websocket" : protocol == "tcp" ? "tcp" : protocol == "udp" ? "udp" : "http";
     }
     catch (...)
     {
@@ -403,6 +405,28 @@ void anteiku_room_leave(anteiku_client *client, uint64_t room)
         catch (...)
         {
         }
+    }
+}
+
+const char *anteiku_room_protocol(anteiku_client *client, uint64_t room)
+{
+    try
+    {
+        auto target = client && client->client ? client->client->room(room) : nullptr;
+
+        if (!target)
+        {
+            return nullptr;
+        }
+
+        // A static text, the game may keep it
+        std::string protocol = target->protocol();
+
+        return protocol == "tcp" ? "tcp" : protocol == "udp" ? "udp" : "websocket";
+    }
+    catch (...)
+    {
+        return nullptr;
     }
 }
 
