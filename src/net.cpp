@@ -58,6 +58,21 @@ namespace
 
         return WSAPoll(&entry, 1, timeout_ms);
     }
+
+    // WSAPoll before Windows 10 2004 never reports a refused connect, it waits for the whole timeout, select reports it at once
+    int wait_connected(Native handle, int timeout_ms)
+    {
+        fd_set writable;
+        fd_set failed;
+        timeval time{timeout_ms / 1000, (timeout_ms % 1000) * 1000};
+
+        FD_ZERO(&writable);
+        FD_ZERO(&failed);
+        FD_SET(handle, &writable);
+        FD_SET(handle, &failed);
+
+        return select(0, nullptr, &writable, &failed, &time);
+    }
 #else
     using Native = int;
     constexpr Native kInvalid = -1;
@@ -95,6 +110,11 @@ namespace
         } while (ready < 0 && errno == EINTR);
 
         return ready;
+    }
+
+    int wait_connected(Native handle, int timeout_ms)
+    {
+        return wait(handle, POLLOUT, timeout_ms);
     }
 #endif
 
@@ -197,7 +217,8 @@ bool Socket::connect(const std::string &host, int port, int timeout_ms, std::str
 
         if (!connected && would_block(last_error()))
         {
-            int ready = wait(handle, POLLOUT, remaining(deadline));
+            // A connect that failed shows up too, its error is read below
+            int ready = wait_connected(handle, remaining(deadline));
             int failure = 0;
             socklen_t length = sizeof(failure);
 
