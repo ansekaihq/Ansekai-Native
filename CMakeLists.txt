@@ -57,9 +57,11 @@ set(sources
     src/http.cpp
     src/net.cpp
     src/realtime.cpp
+    src/rooms.cpp
     src/storage.cpp
     src/tls.cpp
     src/websocket.cpp
+    src/wire.cpp
     "${CMAKE_CURRENT_BINARY_DIR}/generated/roots.cpp"
 )
 
@@ -102,7 +104,14 @@ else()
     target_compile_options(anteiku PRIVATE -Wall -Wextra -Wpedantic)
 endif()
 
+# Programs the end to end tests of the backend run against a real server
 if(ANTEIKU_EXAMPLES)
-    add_executable(anteiku_smoke examples/smoke.c)
-    target_link_libraries(anteiku_smoke PRIVATE anteiku)
+    foreach(example smoke rooms live)
+        add_executable(anteiku_${example} examples/${example}.c)
+        target_link_libraries(anteiku_${example} PRIVATE anteiku)
+
+        if(NOT WIN32)
+            target_link_libraries(anteiku_${example} PRIVATE m)
+        endif()
+    endforeach()
 endif()

@@ -55,7 +55,17 @@ namespace
         {"cache.set", {"POST", "/api/cache/set"}},
         {"cache.delete", {"POST", "/api/cache/delete"}},
         {"cache.increment", {"POST", "/api/cache/increment"}},
+        {"rooms.current", {"POST", "/api/rooms/current"}},
+        {"rooms.match", {"POST", "/api/rooms/match"}},
+        {"rooms.cancel", {"POST", "/api/rooms/cancel"}},
+        {"rooms.create", {"POST", "/api/rooms/create"}},
+        {"rooms.list", {"POST", "/api/rooms/list"}},
+        {"rooms.regions", {"POST", "/api/rooms/regions"}},
+        {"rooms.join", {"POST", "/api/rooms/join"}},
     };
+
+    constexpr int kMatchPollMs = 1000;
+    constexpr int kPingRounds = 3;
 
     // Methods only a connection that stays open carries
     const std::set<std::string> kLiveOnly = {"realtime.subscribe", "realtime.unsubscribe", "realtime.ping"};
@@ -170,7 +180,19 @@ Client::~Client()
         jobs_.clear();
     }
 
-    // The sockets close first, so calls that wait on them end at once instead of at their timeout
+    // Waits in line end, rooms let go, then the sockets close, so nothing waits for its timeout
+    match_round_++;
+
+    std::map<uint64_t, std::shared_ptr<Room>> rooms;
+
+    {
+        std::lock_guard lock(rooms_mutex_);
+
+        rooms.swap(rooms_);
+    }
+
+    rooms.clear();
+
     std::vector<std::shared_ptr<ws::Socket>> sockets;
 
     {
@@ -213,7 +235,7 @@ uint64_t Client::call(const std::string &method, json params, Session session, D
         return 0;
     }
 
-    Job job{0, method, std::move(params), session, "", std::move(done)};
+    Job job{0, method, std::move(params), session, "", std::move(done), nullptr};
     bool signed_out = false;
 
     {
@@ -421,7 +443,7 @@ void Client::work()
         }
 
         std::string move;
-        Result result = run(pool, job, move);
+        Result result = job.task ? job.task(pool) : run(pool, job, move);
 
         after(job, result);
         finish(job, std::move(result));
@@ -458,7 +480,8 @@ Result Client::run(http::Pool &pool, const Job &job, std::string &move)
         }
     }
 
-    if (result.status != 0)
+    // Rooms speak HTTP and the sockets of their rooms, they never move
+    if (result.status != 0 && module_of(job.method) != "rooms")
     {
         follow(result.lane.empty() ? module_of(job.method) : result.lane, result.protocol, move);
     }
@@ -890,4 +913,309 @@ void Client::finish(Job &job, Result result)
             done(result);
         }
     });
+}
+
+// Work of its own goes in line with the calls, its answer comes back the same way
+uint64_t Client::start(std::function<Result(http::Pool &)> task, Done done)
+{
+    if (!problem_.empty())
+    {
+        return 0;
+    }
+
+    uint64_t id;
+
+    {
+        std::lock_guard lock(jobs_mutex_);
+
+        if (stopping_)
+        {
+            return 0;
+        }
+
+        id = next_id_++;
+        jobs_.push_back(Job{id, "", nullptr, Session::None, "", std::move(done), std::move(task)});
+    }
+
+    wake_.notify_one();
+    return id;
+}
+
+// The calls of rooms always need a player and always go over HTTP
+Result Client::rooms_call(http::Pool &pool, const std::string &action, const json &body)
+{
+    std::string token = this->token();
+
+    if (token.empty())
+    {
+        return failed("not_signed_in");
+    }
+
+    locate(pool);
+    return over_http(pool, "rooms." + action, body, token);
+}
+
+// The region whose server answers this device the fastest, the default of the game when nothing answers
+std::string Client::nearest_region(http::Pool &pool)
+{
+    Result answer = rooms_call(pool, "regions", json::object());
+    json body = json::parse(answer.body, nullptr, false);
+
+    if (!answer.error.empty() || !body.is_object())
+    {
+        return "";
+    }
+
+    json regions = body.value("regions", json::array());
+    std::string fallback = text_of(body, "default");
+
+    if (regions.size() < 2)
+    {
+        return regions.empty() ? fallback : text_of(regions[0], "name");
+    }
+
+    std::string best = fallback;
+    double fastest = 1e9;
+
+    for (const auto &region : regions)
+    {
+        // A region without a server to ping can't be measured, an empty probe is the home of the game
+        if (!region.contains("probe") || !region["probe"].is_string())
+        {
+            continue;
+        }
+
+        http::Url url;
+
+        {
+            std::lock_guard lock(state_);
+
+            url = home_;
+        }
+
+        if (!region["probe"].get<std::string>().empty())
+        {
+            auto probe = http::Url::parse(region["probe"].get<std::string>());
+
+            if (!probe)
+            {
+                continue;
+            }
+
+            url = *probe;
+        }
+
+        // The first round opens the connection, the best of the others counts
+        std::string error;
+        http::Request ping{"GET", "/api/network/ping", {}, ""};
+
+        if (!pool.send(url, ping, error))
+        {
+            continue;
+        }
+
+        for (int round = 0; round < kPingRounds; round++)
+        {
+            auto began = std::chrono::steady_clock::now();
+            auto response = pool.send(url, ping, error);
+            double took = std::chrono::duration<double>(std::chrono::steady_clock::now() - began).count();
+
+            if (response && response->status < 400 && took < fastest)
+            {
+                fastest = took;
+                best = text_of(region, "name");
+            }
+        }
+    }
+
+    return best;
+}
+
+// Waiting in line holds one thread of the client, it looks every second whether matching opened a room
+uint64_t Client::match(const std::string &template_name, const std::string &region, Done done)
+{
+    uint64_t round = match_round_;
+
+    return start(
+        [this, template_name, region, round](http::Pool &pool) {
+            auto stopped = [this, round] { return stopping_ || match_round_ != round; };
+            std::string where = region.empty() ? nearest_region(pool) : region;
+            json body = {{"template", template_name}};
+
+            if (!where.empty())
+            {
+                body["region"] = where;
+            }
+
+            Result before = rooms_call(pool, "current", json::object());
+            json known = json::parse(before.body, nullptr, false);
+            std::string earlier = known.is_object() && known.contains("room") && known["room"].is_object() ? text_of(known["room"], "id") : "";
+            Result waiting = rooms_call(pool, "match", body);
+
+            if (!waiting.error.empty())
+            {
+                return waiting;
+            }
+
+            while (true)
+            {
+                for (int slept = 0; slept < kMatchPollMs; slept += 50)
+                {
+                    if (stopped())
+                    {
+                        rooms_call(pool, "cancel", json::object());
+                        return failed("aborted");
+                    }
+
+                    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                }
+
+                Result now = rooms_call(pool, "current", json::object());
+                json state = json::parse(now.body, nullptr, false);
+
+                if (!now.error.empty() || !state.is_object())
+                {
+                    continue;
+                }
+
+                if (state.contains("room") && state["room"].is_object() && text_of(state["room"], "id") != earlier)
+                {
+                    Result found;
+
+                    found.status = now.status;
+                    found.body = state["room"].dump();
+                    return found;
+                }
+
+                // A line that forgot the player, after a restart of the server or a long wait, takes it again
+                if (!state.value("waiting", false))
+                {
+                    rooms_call(pool, "match", body);
+                }
+            }
+        },
+        std::move(done));
+}
+
+void Client::cancel_matches()
+{
+    match_round_++;
+}
+
+// The join gives a ticket, the socket of the room opens with it on the server the room runs on
+uint64_t Client::join(const std::string &room_id, bool binary, RoomListener listener)
+{
+    if (!problem_.empty() || room_id.empty())
+    {
+        return 0;
+    }
+
+    uint64_t handle;
+    std::shared_ptr<Room> room;
+
+    {
+        std::lock_guard lock(rooms_mutex_);
+
+        handle = next_room_++;
+        room = std::make_shared<Room>(*this, handle, binary, std::move(listener));
+        rooms_[handle] = room;
+    }
+
+    uint64_t started = start(
+        [this, room, room_id](http::Pool &pool) {
+            auto fail = [&room](const std::string &error) {
+                room->emit(RoomEvent::Failed, "null", error);
+                return failed(error);
+            };
+
+            Result answer = rooms_call(pool, "join", {{"room", room_id}});
+            json entry = json::parse(answer.body, nullptr, false);
+
+            if (!answer.error.empty() || !entry.is_object())
+            {
+                return fail(answer.error.empty() ? "server_error" : answer.error);
+            }
+
+            // A room on another server is reached there, with the same key and session
+            http::Url target;
+
+            {
+                std::lock_guard lock(state_);
+
+                target = home_;
+            }
+
+            if (auto there = http::Url::parse(text_of(entry, "url")))
+            {
+                target = *there;
+            }
+
+            auto socket = std::make_shared<ws::Socket>(tls_, timeout_ms());
+            std::string error;
+
+            if (!socket->open(target, "/api/socket?ticket=" + encode(text_of(entry, "ticket")), error) || !room->attach(socket, entry.value("room", json()), error))
+            {
+                return fail(error.empty() ? "network_error" : error);
+            }
+
+            return Result{};
+        },
+        nullptr);
+
+    if (started == 0)
+    {
+        std::lock_guard lock(rooms_mutex_);
+
+        rooms_.erase(handle);
+        return 0;
+    }
+
+    return handle;
+}
+
+std::shared_ptr<anteiku::Room> Client::room(uint64_t handle)
+{
+    std::lock_guard lock(rooms_mutex_);
+    auto found = rooms_.find(handle);
+
+    return found == rooms_.end() ? nullptr : found->second;
+}
+
+// Saying leave waits for the room, so it runs on a thread of the client
+uint64_t Client::leave(uint64_t handle)
+{
+    std::shared_ptr<Room> room;
+
+    {
+        std::lock_guard lock(rooms_mutex_);
+        auto found = rooms_.find(handle);
+
+        if (found == rooms_.end())
+        {
+            return 0;
+        }
+
+        room = std::move(found->second);
+        rooms_.erase(found);
+    }
+
+    return start(
+        [room](http::Pool &) mutable {
+            room->leave();
+            room.reset();
+            return Result{};
+        },
+        nullptr);
+}
+
+uint64_t Client::room_send(uint64_t handle, json message, Done done)
+{
+    auto target = room(handle);
+
+    if (!target)
+    {
+        return 0;
+    }
+
+    return start([target, message = std::move(message)](http::Pool &) { return target->say("message", message); }, std::move(done));
 }

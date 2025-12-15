@@ -2,6 +2,7 @@
 
 #include "http.hpp"
 #include "realtime.hpp"
+#include "rooms.hpp"
 #include "storage.hpp"
 #include "tls.hpp"
 #include "websocket.hpp"
@@ -83,6 +84,24 @@ namespace anteiku
 
         Realtime &realtime();
 
+        // Wait in line for a room of a template, the answer is the room matching opened, an empty region takes the closest one
+        uint64_t match(const std::string &template_name, const std::string &region, Done done);
+
+        // Stop every wait in line, those calls end with "aborted"
+        void cancel_matches();
+
+        // Join an open room, its events come through poll, 0 when it can't start
+        uint64_t join(const std::string &room_id, bool binary, RoomListener listener);
+
+        // A room this client joined, null after it was let go
+        std::shared_ptr<Room> room(uint64_t handle);
+
+        // Let a room go: it says leave, its socket closes and no more events come
+        uint64_t leave(uint64_t handle);
+
+        // A message to a room that waits for the room to take it
+        uint64_t room_send(uint64_t handle, nlohmann::json message, Done done);
+
         // Why the client can't work, empty when it can
         const std::string &problem() const;
 
@@ -103,7 +122,12 @@ namespace anteiku
             Session session;
             std::string token;
             Done done;
+            std::function<Result(http::Pool &)> task; // Work of its own instead of a call, like waiting in line
         };
+
+        uint64_t start(std::function<Result(http::Pool &)> task, Done done);
+        Result rooms_call(http::Pool &pool, const std::string &action, const nlohmann::json &body);
+        std::string nearest_region(http::Pool &pool);
 
         // The road of a module or of a plugin with its own settings
         struct Lane
@@ -155,5 +179,10 @@ namespace anteiku
 
         std::vector<std::thread> threads_;
         std::unique_ptr<Realtime> realtime_;
+
+        std::map<uint64_t, std::shared_ptr<Room>> rooms_;
+        uint64_t next_room_ = 1;
+        std::mutex rooms_mutex_;
+        std::atomic<uint64_t> match_round_{0}; // Goes up when the game stops every wait in line
     };
 } // namespace anteiku

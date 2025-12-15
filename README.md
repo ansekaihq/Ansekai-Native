@@ -58,6 +58,35 @@ What is at the path comes first, then every change at and under it. The client k
 
 A module whose settings ask for a WebSocket moves there by itself: its first call goes over HTTP, the server names the socket and the next calls take it.
 
+### Rooms
+
+```c
+static void in_room(void *user, const anteiku_room_event *event)
+{
+    if (event->type == ANTEIKU_ROOM_STATE) {
+        /* event->data is what changed, anteiku_room_state gives everything */
+    }
+}
+
+static void matched(void *user, const anteiku_result *result)
+{
+    /* result->body is the room, its "id" goes to anteiku_join */
+    *(uint64_t *)user = anteiku_join(client, "<id of the room>", 1, in_room, NULL);
+}
+
+anteiku_match(client, "duel", NULL, matched, &room);
+
+/* Every frame */
+anteiku_room_input(client, room, "{\"move\":{\"$v\":[0,0,1]},\"at\":12.5}");
+double now = anteiku_room_time(client, room);
+```
+
+`anteiku_match` waits in line until matching opens a room, a NULL region takes the closest one, `anteiku_cancel_match` stops waiting. A match holds one of the threads of the client while it waits. `anteiku_join` returns a handle at once, the room says `ANTEIKU_ROOM_JOINED` or `ANTEIKU_ROOM_FAILED` through `anteiku_poll`, then its messages, state changes and how it ended.
+
+The binary format is smaller and carries vectors, the JSON one is easier to read. A vector is `{"$v": [x, y, z]}` in every JSON the SDK takes and gives. `anteiku_room_time` is the clock of the room, the same as `anteiku.room.time()` in its code, learned from its pings: draw others a little behind it and send that moment with a shot, the room rewinds to it. `anteiku_room_ping` is the round trip in seconds.
+
+A room whose template asks for TCP, UDP or WebTransport is joined over the WebSocket every room has, until the SDK reaches those.
+
 `anteiku_destroy` drops calls that are still waiting. A call already on the network finishes first, it waits at most `timeout_ms`.
 
 ### Where the session file goes
@@ -94,7 +123,7 @@ That gives a shared library: `libanteiku.so`, `libanteiku.dylib` or `anteiku.dll
 | Android | `cmake -S . -B build -G Ninja -DCMAKE_TOOLCHAIN_FILE=$ANDROID_NDK/build/cmake/android.toolchain.cmake -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=24` |
 | iOS | `cmake -S . -B build -G Xcode -DCMAKE_SYSTEM_NAME=iOS -DANTEIKU_SHARED=OFF -DANTEIKU_EXAMPLES=OFF` |
 
-`anteiku_smoke` in `examples/` runs a whole session against a server, the end to end tests of the backend run it over HTTP and TLS when it is built.
+`examples/` holds the programs the end to end tests of the backend run when they are built: `anteiku_smoke` for a whole session over HTTP and TLS, `anteiku_rooms` for rooms in both formats, and `anteiku_live` for a subscription that comes back after the server cut its socket.
 
 ## What it does now
 
@@ -103,8 +132,8 @@ That gives a shared library: `libanteiku.so`, `libanteiku.dylib` or `anteiku.dll
 | HTTP and HTTPS calls of every module | Done |
 | Session on the device, home of the game, moves with 421 | Done |
 | WebSocket: modules that ask for it move there, realtime changes, reconnects and catching up | Done |
-| Rooms: the binary format, ticks and server time | Next |
-| TCP and UDP Self with ChaCha20-Poly1305, AES-GCM, ARIA and ML-KEM | Later |
+| Rooms over the WebSocket: matching, both formats, state, messages, inputs, server time | Done |
+| TCP and UDP Self with ChaCha20-Poly1305, AES-GCM, ARIA and ML-KEM, for modules and rooms | Next |
 | WebTransport | Last |
 
 A module that asks for TCP, UDP or WebTransport still answers over HTTP until the SDK reaches those, `result->protocol` names the one it wants and `anteiku_protocol` the one in use.

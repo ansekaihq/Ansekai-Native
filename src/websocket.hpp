@@ -26,6 +26,7 @@ namespace anteiku::ws
     public:
         using Push = std::function<void(const std::string &text)>; // A change the server sent
         using Lost = std::function<void()>;                         // The connection ended without being closed
+        using Bytes = std::function<void(const std::string &bytes)>; // A binary message, rooms speak their binary format in them
 
         Socket(const tls::Config &tls, int timeout_ms);
 
@@ -39,15 +40,24 @@ namespace anteiku::ws
         bool open(const http::Url &url, const std::string &target, std::string &error);
 
         // Start hearing the server, a thread of the socket reads from now on
-        void listen(Push push, Lost lost);
+        void listen(Push push, Lost lost, Bytes bytes = {});
 
         // Send a call and wait for its reply, which is {"status", "body", "protocol", "lane"}
         std::optional<nlohmann::json> call(const std::string &method, const nlohmann::json &params, const std::string &token, std::string &error);
+
+        // Send any JSON message with an id of its own and wait for the reply that names it
+        std::optional<nlohmann::json> request(nlohmann::json message, std::string &error);
+
+        // Send a message without waiting for anything, binary or text
+        bool send(const std::string &payload, bool binary);
 
         bool alive() const;
 
         // Say goodbye to the server, waiting calls end with network_error
         void close();
+
+        // Say goodbye without waiting for the reader, safe from the thread of the socket itself, close() still frees it later
+        void shutdown();
 
     private:
         bool write(int opcode, const std::string &payload);
@@ -67,8 +77,10 @@ namespace anteiku::ws
         std::thread reader_;
         std::string buffer_;  // Bytes of frames not read yet
         std::string message_; // A message that comes in several frames
+        bool binary_ = false; // What the message in parts is
         Push push_;
         Lost lost_;
+        Bytes bytes_;
         std::mt19937 masks_{std::random_device{}()};
 
         std::mutex waiting_mutex_;

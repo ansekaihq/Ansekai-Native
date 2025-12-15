@@ -163,10 +163,11 @@ bool Socket::open(const http::Url &url, const std::string &target, std::string &
 /**
  * Start hearing the server
  */
-void Socket::listen(Push push, Lost lost)
+void Socket::listen(Push push, Lost lost, Bytes bytes)
 {
     push_ = std::move(push);
     lost_ = std::move(lost);
+    bytes_ = std::move(bytes);
     reader_ = std::thread([this] { read(); });
 }
 
@@ -174,6 +175,21 @@ void Socket::listen(Push push, Lost lost)
  * Send a call and wait for its reply
  */
 std::optional<json> Socket::call(const std::string &method, const json &params, const std::string &token, std::string &error)
+{
+    json message = {{"method", method}, {"params", params.is_object() ? params : json::object()}};
+
+    if (!token.empty())
+    {
+        message["token"] = token;
+    }
+
+    return request(std::move(message), error);
+}
+
+/**
+ * Send a message and wait for the reply that names it
+ */
+std::optional<json> Socket::request(json message, std::string &error)
 {
     uint64_t id;
 
@@ -184,12 +200,7 @@ std::optional<json> Socket::call(const std::string &method, const json &params, 
         replies_[id] = std::nullopt;
     }
 
-    json message = {{"id", id}, {"method", method}, {"params", params.is_object() ? params : json::object()}};
-
-    if (!token.empty())
-    {
-        message["token"] = token;
-    }
+    message["id"] = id;
 
     if (!alive_ || !write(kText, message.dump()))
     {
@@ -217,6 +228,11 @@ std::optional<json> Socket::call(const std::string &method, const json &params, 
 bool Socket::alive() const
 {
     return alive_;
+}
+
+bool Socket::send(const std::string &payload, bool binary)
+{
+    return alive_ && write(binary ? kBinary : kText, payload);
 }
 
 /**
@@ -251,6 +267,18 @@ void Socket::close()
 
     session_.reset();
     socket_.close();
+}
+
+void Socket::shutdown()
+{
+    stopping_ = true;
+
+    if (alive_.exchange(false))
+    {
+        write(kClose, std::string("\x03\xE8", 2));
+    }
+
+    fail_waiting();
 }
 
 // A frame of the client is always masked, the server refuses one that isn't
@@ -445,6 +473,11 @@ bool Socket::frames()
             return false;
         }
 
+        if (opcode != kContinue)
+        {
+            binary_ = opcode == kBinary;
+        }
+
         message_ += payload;
 
         if (message_.size() > kMaxMessage)
@@ -452,7 +485,16 @@ bool Socket::frames()
             return false;
         }
 
-        if (last)
+        if (last && binary_)
+        {
+            if (bytes_)
+            {
+                bytes_(std::exchange(message_, {}));
+            }
+
+            message_.clear();
+        }
+        else if (last)
         {
             take(std::exchange(message_, {}));
         }

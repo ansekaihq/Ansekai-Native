@@ -119,6 +119,62 @@ ANTEIKU_API uint64_t anteiku_subscribe(anteiku_client *client, const char *path,
 /* Stop hearing, a change that came before still waiting in the client isn't delivered */
 ANTEIKU_API void anteiku_unsubscribe(anteiku_client *client, uint64_t subscription);
 
+/* What happened to a room, its data is JSON */
+typedef enum anteiku_room_event_type
+{
+    ANTEIKU_ROOM_JOINED = 1,  /* {"info", "players"}: the socket is open and the room heard join */
+    ANTEIKU_ROOM_MESSAGE = 2, /* What the code of the room sent with send or broadcast */
+    ANTEIKU_ROOM_STATE = 3,   /* {"set", "removed", "full", "time"}: anteiku_room_state has it already */
+    ANTEIKU_ROOM_CLOSED = 4,  /* {"reason", "result"}: the room ended */
+    ANTEIKU_ROOM_KICKED = 5,  /* The code sent this player out, it can join again */
+    ANTEIKU_ROOM_LOST = 6,    /* The connection dropped without the room ending */
+    ANTEIKU_ROOM_FAILED = 7   /* Joining didn't work, error says why */
+} anteiku_room_event_type;
+
+typedef struct anteiku_room_event
+{
+    uint64_t room; /* The handle anteiku_join returned */
+    int type;      /* An anteiku_room_event_type */
+    const char *data;
+    const char *error; /* Only with ANTEIKU_ROOM_FAILED */
+} anteiku_room_event;
+
+typedef void (*anteiku_room_callback)(void *user, const anteiku_room_event *event);
+
+/*
+ * Wait in line for a room of a template. The answer comes when matching opened one, its body is the room, join it then.
+ * A NULL or empty region takes the region whose server answers this device the fastest. A wait holds one thread of the client.
+ */
+ANTEIKU_API uint64_t anteiku_match(anteiku_client *client, const char *template_name, const char *region, anteiku_callback callback, void *user);
+
+/* Stop every wait in line of this client, those calls end with "aborted" */
+ANTEIKU_API void anteiku_cancel_match(anteiku_client *client);
+
+/*
+ * Join an open room by its id, it returns a handle for the room or 0. Every event of the room goes to the callback through anteiku_poll.
+ * binary 1 speaks the binary format of rooms, smaller and with vectors, 0 speaks JSON.
+ * A vector is {"$v": [x, y, z]} in every JSON the SDK takes and gives, the code of the room sees a vector.
+ */
+ANTEIKU_API uint64_t anteiku_join(anteiku_client *client, const char *room_id, int binary, anteiku_room_callback callback, void *user);
+
+/* Send JSON to the code of the room, it hears it in anteiku.on("message"), the answer says when the room took it */
+ANTEIKU_API uint64_t anteiku_room_send(anteiku_client *client, uint64_t room, const char *message, anteiku_callback callback, void *user);
+
+/* The same without waiting for anything, for inputs of every frame, 0 when the room is gone */
+ANTEIKU_API int anteiku_room_input(anteiku_client *client, uint64_t room, const char *message);
+
+/* Leave the room, its code hears leave and the handle stops working */
+ANTEIKU_API void anteiku_room_leave(anteiku_client *client, uint64_t room);
+
+/* The clock of the room in seconds since 1970, the same as anteiku.room.time() in its code, 0 for a room that is gone */
+ANTEIKU_API double anteiku_room_time(anteiku_client *client, uint64_t room);
+
+/* Seconds a message takes to the room and back, negative before the room measured it */
+ANTEIKU_API double anteiku_room_ping(anteiku_client *client, uint64_t room);
+
+/* Everything the code wrote with anteiku.room.state, as one JSON object, written like anteiku_player */
+ANTEIKU_API size_t anteiku_room_state(anteiku_client *client, uint64_t room, char *buffer, size_t size);
+
 /* The connection the calls of a module use now: "http" or "websocket" */
 ANTEIKU_API const char *anteiku_protocol(anteiku_client *client, const char *module);
 

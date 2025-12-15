@@ -277,6 +277,163 @@ const char *anteiku_protocol(anteiku_client *client, const char *module)
     }
 }
 
+namespace
+{
+    // JSON from the game, a broken one is refused before anything goes out
+    std::optional<json> parsed(const char *text)
+    {
+        json value = json::parse(text ? text : "null", nullptr, false);
+
+        return value.is_discarded() ? std::nullopt : std::optional<json>(std::move(value));
+    }
+
+    size_t copy_out(const std::string &text, char *buffer, size_t size)
+    {
+        if (buffer && size > 0)
+        {
+            std::size_t copied = std::min(size - 1, text.size());
+
+            std::memcpy(buffer, text.data(), copied);
+            buffer[copied] = '\0';
+        }
+
+        return text.size() + 1;
+    }
+} // namespace
+
+uint64_t anteiku_match(anteiku_client *client, const char *template_name, const char *region, anteiku_callback callback, void *user)
+{
+    if (!client || !client->client || !template_name)
+    {
+        return 0;
+    }
+
+    try
+    {
+        return client->client->match(template_name, text(region), adapt(callback, user));
+    }
+    catch (...)
+    {
+        return 0;
+    }
+}
+
+void anteiku_cancel_match(anteiku_client *client)
+{
+    if (client && client->client)
+    {
+        client->client->cancel_matches();
+    }
+}
+
+uint64_t anteiku_join(anteiku_client *client, const char *room_id, int binary, anteiku_room_callback callback, void *user)
+{
+    if (!client || !client->client || !room_id)
+    {
+        return 0;
+    }
+
+    try
+    {
+        return client->client->join(room_id, binary != 0, [callback, user](uint64_t room, anteiku::RoomEvent type, const std::string &data, const std::string &error) {
+            if (!callback)
+            {
+                return;
+            }
+
+            anteiku_room_event event{room, static_cast<int>(type), data.c_str(), error.empty() ? nullptr : error.c_str()};
+
+            callback(user, &event);
+        });
+    }
+    catch (...)
+    {
+        return 0;
+    }
+}
+
+uint64_t anteiku_room_send(anteiku_client *client, uint64_t room, const char *message, anteiku_callback callback, void *user)
+{
+    auto value = parsed(message);
+
+    if (!client || !client->client || !value)
+    {
+        return 0;
+    }
+
+    try
+    {
+        return client->client->room_send(room, std::move(*value), adapt(callback, user));
+    }
+    catch (...)
+    {
+        return 0;
+    }
+}
+
+int anteiku_room_input(anteiku_client *client, uint64_t room, const char *message)
+{
+    auto value = parsed(message);
+
+    if (!client || !client->client || !value)
+    {
+        return 0;
+    }
+
+    try
+    {
+        auto target = client->client->room(room);
+
+        return target && target->input(*value) ? 1 : 0;
+    }
+    catch (...)
+    {
+        return 0;
+    }
+}
+
+void anteiku_room_leave(anteiku_client *client, uint64_t room)
+{
+    if (client && client->client)
+    {
+        try
+        {
+            client->client->leave(room);
+        }
+        catch (...)
+        {
+        }
+    }
+}
+
+double anteiku_room_time(anteiku_client *client, uint64_t room)
+{
+    auto target = client && client->client ? client->client->room(room) : nullptr;
+
+    return target ? target->server_time() : 0.0;
+}
+
+double anteiku_room_ping(anteiku_client *client, uint64_t room)
+{
+    auto target = client && client->client ? client->client->room(room) : nullptr;
+
+    return target ? target->ping() : -1.0;
+}
+
+size_t anteiku_room_state(anteiku_client *client, uint64_t room, char *buffer, size_t size)
+{
+    try
+    {
+        auto target = client && client->client ? client->client->room(room) : nullptr;
+
+        return target ? copy_out(target->state_json(), buffer, size) : 0;
+    }
+    catch (...)
+    {
+        return 0;
+    }
+}
+
 size_t anteiku_player(anteiku_client *client, char *buffer, size_t size)
 {
     if (!client || !client->client)

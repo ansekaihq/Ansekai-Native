@@ -1,0 +1,100 @@
+#pragma once
+
+#include "websocket.hpp"
+
+#include <nlohmann/json.hpp>
+
+#include <condition_variable>
+#include <cstdint>
+#include <functional>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <string>
+
+namespace anteiku
+{
+    class Client;
+    struct Result;
+
+    // What happened to a room, in the order the game hears it
+    enum class RoomEvent
+    {
+        Joined = 1,  // {"info", "players"}
+        Message = 2, // What the code of the room sent
+        State = 3,   // {"set", "removed", "full", "time"}, the whole state is there already
+        Closed = 4,  // {"reason", "result"}
+        Kicked = 5,
+        Lost = 6,   // The connection dropped without the room ending
+        Failed = 7, // Joining didn't work, the error says why
+    };
+
+    using RoomListener = std::function<void(uint64_t room, RoomEvent event, const std::string &data, const std::string &error)>;
+
+    // One room this player is in, its socket stays open until the room or the player leaves
+    class Room
+    {
+    public:
+        Room(Client &client, uint64_t handle, bool binary, RoomListener listener);
+
+        // Destructor
+        ~Room();
+
+        Room(const Room &) = delete;
+        Room &operator=(const Room &) = delete;
+
+        // Reach the room through its socket and say hello, the room hears join
+        bool attach(std::shared_ptr<ws::Socket> socket, const nlohmann::json &info, std::string &error);
+
+        // A call the room answers, like a message that waits for the room to take it
+        Result say(const std::string &type, const nlohmann::json &data);
+
+        // A message without waiting for anything, for inputs of every frame
+        bool input(const nlohmann::json &data);
+
+        // Tell the room and close the socket, no more events come
+        void leave();
+
+        // The clock of the room in seconds since 1970, learned from its pings
+        double server_time();
+
+        // Seconds a message takes to the room and back, negative before the room measured it
+        double ping();
+
+        std::string state_json();
+
+        // Tell the game something happened
+        void emit(RoomEvent event, const std::string &data, const std::string &error = "");
+
+    private:
+        void text(const std::string &text);
+        void bytes(const std::string &bytes);
+        void lost();
+        void clock(double time, std::optional<double> rtt);
+        void change(const nlohmann::json &set, const nlohmann::json &removed, bool full, double time);
+        void event(const std::string &name, const nlohmann::json &data);
+        void end();
+
+        Client &client_;
+        uint64_t handle_;
+        bool binary_;
+        RoomListener listener_;
+        std::shared_ptr<ws::Socket> socket_;
+        std::mutex mutex_;
+        bool ended_ = false;
+        std::optional<double> offset_; // The clock of the room minus the one here
+        std::optional<double> rtt_;
+        nlohmann::json state_ = nlohmann::json::object();
+        std::map<uint64_t, std::string> names_; // Keys of the state by their number, the binary format names a key once
+        uint64_t state_seq_ = 0;
+
+        // Replies of the binary format, a call has an id and the reply names it
+        std::condition_variable answered_;
+        std::map<uint64_t, std::optional<std::string>> replies_;
+        uint64_t next_id_ = 1;
+    };
+
+    // A clock here that never jumps back, in seconds since 1970 when the process started
+    double local_seconds();
+} // namespace anteiku
