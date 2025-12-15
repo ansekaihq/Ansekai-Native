@@ -1,5 +1,7 @@
 #include "client.hpp"
 
+#include "kem.hpp"
+
 #include <algorithm>
 #include <cctype>
 #include <chrono>
@@ -102,6 +104,34 @@ namespace
                 out += hex[letter >> 4];
                 out += hex[letter & 0x0F];
             }
+        }
+
+        return out;
+    }
+
+    std::string hex_of(const std::string &bytes)
+    {
+        static const char *digits = "0123456789abcdef";
+        std::string out;
+
+        for (unsigned char byte : bytes)
+        {
+            out += digits[byte >> 4];
+            out += digits[byte & 0x0F];
+        }
+
+        return out;
+    }
+
+    std::string bytes_of_hex(const std::string &hex)
+    {
+        std::string out;
+
+        for (std::size_t at = 0; at + 1 < hex.size(); at += 2)
+        {
+            auto digit = [](char letter) { return letter <= '9' ? letter - '0' : (letter | 0x20) - 'a' + 10; };
+
+            out += static_cast<char>(digit(hex[at]) * 16 + digit(hex[at + 1]));
         }
 
         return out;
@@ -698,16 +728,61 @@ std::shared_ptr<anteiku::Road> Client::road_of(const std::string &key)
 }
 
 // A key over TLS for a TCP or UDP link, then the link itself to the same host
-std::shared_ptr<anteiku::link::Link> Client::open_link(http::Pool &pool, const http::Url &url, const std::string &path, const json &body, bool udp, std::string &error)
+// With ML-KEM the public key of a fresh pair goes along, a server that wants one the client didn't know about says which, once
+std::shared_ptr<anteiku::link::Link> Client::open_link(http::Pool &pool, const http::Url &url, const std::string &path, json body, bool udp, std::string &exchange, std::string &error)
 {
-    http::Request request{"POST", path, {{"X-Anteiku-Key", options_.game_key}, {"Content-Type", "application/json"}}, body.dump()};
-    auto response = pool.send(url, request, error);
-    json answer = response ? json::parse(response->body, nullptr, false) : json();
+    std::optional<kem::Pair> pair;
+    json answer;
 
-    if (!response || response->status >= 400)
+    for (int attempt = 0; attempt < 2; attempt++)
     {
+        if (exchange.starts_with("ml_kem") && !(pair = kem::generate(exchange)))
+        {
+            error = "unsupported_key_exchange";
+            return nullptr;
+        }
+
+        if (pair)
+        {
+            body["publicKey"] = hex_of(pair->public_key);
+        }
+
+        http::Request request{"POST", path, {{"X-Anteiku-Key", options_.game_key}, {"Content-Type", "application/json"}}, body.dump()};
+        auto response = pool.send(url, request, error);
+
+        answer = response ? json::parse(response->body, nullptr, false) : json();
+
+        if (response && response->status < 400)
+        {
+            break;
+        }
+
         error = response && answer.is_object() && answer.contains("error") && answer["error"].is_string() ? answer["error"].get<std::string>() : error.empty() ? "server_error" : error;
-        return nullptr;
+
+        std::string wanted = answer.is_object() ? text_of(answer, "keyExchange") : "";
+
+        // The module wants a key exchange this client didn't send, the answer named it
+        if (error != "invalid_public_key" || attempt > 0 || pair || !kem::supported(wanted) || wanted == "tls")
+        {
+            return nullptr;
+        }
+
+        exchange = wanted;
+    }
+
+    // The secret the server hid for this pair joins the key of TLS, the link is sealed with what comes out
+    if (answer.is_object() && answer.contains("ciphertext"))
+    {
+        auto secret = pair ? kem::decapsulate(*pair, bytes_of_hex(text_of(answer, "ciphertext"))) : std::nullopt;
+        auto derived = secret ? kem::derive(*secret, bytes_of_hex(text_of(answer, "key"))) : std::nullopt;
+
+        if (!derived)
+        {
+            error = "key_exchange_failed";
+            return nullptr;
+        }
+
+        answer["key"] = hex_of(*derived);
     }
 
     auto session = link::session_of(answer, error);
@@ -758,7 +833,23 @@ std::shared_ptr<anteiku::Road> Client::open_lane(http::Pool &pool, const std::st
 
     if (protocol == "tcp" || protocol == "udp")
     {
-        if (auto link = open_link(pool, url, "/api/link/session", {{"module", key}}, protocol == "udp", error))
+        std::string exchange;
+
+        {
+            std::lock_guard lock(lanes_mutex_);
+
+            exchange = lanes_[key].exchange;
+        }
+
+        auto link = open_link(pool, url, "/api/link/session", {{"module", key}}, protocol == "udp", exchange, error);
+
+        {
+            std::lock_guard lock(lanes_mutex_);
+
+            lanes_[key].exchange = exchange;
+        }
+
+        if (link)
         {
             link->listen(
                 [this, live](const std::string &body) {
@@ -1233,12 +1324,14 @@ uint64_t Client::join(const std::string &room_id, bool binary, RoomListener list
             std::string mode = text_of(connection, "mode");
             std::string error;
 
-            // A template that asks for TCP or UDP gets it when the keys come over TLS and the cipher is one this client speaks
-            if ((mode == "tcp" || mode == "udp") && text_of(connection, "keyExchange") == "tls" && link::supported(text_of(connection, "encryption")))
+            std::string exchange = text_of(connection, "keyExchange");
+
+            // A template that asks for TCP or UDP gets it with any key exchange and cipher of the server
+            if ((mode == "tcp" || mode == "udp") && kem::supported(exchange) && link::supported(text_of(connection, "encryption")))
             {
                 // The attempt is a room of its own, a failure on the way tells the game nothing
                 auto attempt = std::make_shared<Room>(*this, handle, binary, listener);
-                auto link = open_link(pool, target, "/api/rooms/link", {{"ticket", text_of(entry, "ticket")}}, mode == "udp", error);
+                auto link = open_link(pool, target, "/api/rooms/link", {{"ticket", text_of(entry, "ticket")}}, mode == "udp", exchange, error);
 
                 if (link && attempt->attach(link, info, error))
                 {

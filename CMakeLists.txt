@@ -35,7 +35,21 @@ FetchContent_Declare(
     DOWNLOAD_EXTRACT_TIMESTAMP TRUE
 )
 
-FetchContent_MakeAvailable(mbedtls nlohmann_json)
+# ML-KEM for the key exchanges that don't trust TLS alone, built below from its sources
+FetchContent_Declare(
+    mlkem_native
+    URL https://github.com/pq-code-package/mlkem-native/archive/refs/tags/v2.0.0.tar.gz
+    URL_HASH SHA256=76bf71771f09a25f30463218974ae10752d72bca34bbc470c7f6f8655f51d622
+    DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+)
+
+FetchContent_MakeAvailable(mbedtls nlohmann_json mlkem_native)
+
+# The three levels in one static part, its functions stay inside the SDK
+add_library(anteiku_mlkem STATIC src/mlkem/all.c)
+target_include_directories(anteiku_mlkem PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src/mlkem" "${mlkem_native_SOURCE_DIR}/mlkem")
+target_compile_definitions(anteiku_mlkem PUBLIC MLK_CONFIG_FILE="mlkem_config.h")
+set_target_properties(anteiku_mlkem PROPERTIES C_STANDARD 99 C_VISIBILITY_PRESET hidden)
 
 # Its threads lock through our mutexes, the same code runs where there is no pthread
 foreach(part mbedcrypto mbedx509 mbedtls)
@@ -55,6 +69,7 @@ set(sources
     src/capi.cpp
     src/client.cpp
     src/http.cpp
+    src/kem.cpp
     src/link.cpp
     src/net.cpp
     src/realtime.cpp
@@ -94,7 +109,7 @@ elseif(ANTEIKU_SHARED AND NOT WIN32)
 endif()
 
 find_package(Threads REQUIRED)
-target_link_libraries(anteiku PRIVATE mbedtls mbedx509 mbedcrypto nlohmann_json::nlohmann_json Threads::Threads)
+target_link_libraries(anteiku PRIVATE mbedtls mbedx509 mbedcrypto anteiku_mlkem nlohmann_json::nlohmann_json Threads::Threads)
 
 if(WIN32)
     target_link_libraries(anteiku PRIVATE ws2_32 bcrypt)

@@ -107,7 +107,7 @@ A server with a certificate it made itself is trusted with `ca_pem`, the certifi
 
 ## Build
 
-CMake 3.24 or newer and a C++20 compiler. Mbed TLS 3.6 and nlohmann/json come by themselves.
+CMake 3.24 or newer and a C++20 compiler. Mbed TLS 3.6, mlkem-native 2.0 and nlohmann/json come by themselves. The three levels of ML-KEM are built in one file under the prefix `anteiku_mlkem` and never leave the library, their randomness comes from Mbed TLS.
 
 ```sh
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
@@ -136,7 +136,7 @@ Mbed TLS has no AES-GCM-SIV, `src/siv.cpp` builds it from AES of Mbed TLS as RFC
 | WebSocket: modules that ask for it move there, realtime changes, reconnects and catching up | Done |
 | Rooms over the WebSocket: matching, both formats, state, messages, inputs, server time | Done |
 | TCP and UDP Self for modules and rooms, with every cipher of the server: ChaCha20-Poly1305, AES-128/256-GCM, ARIA-256-GCM and AES-128/256-GCM-SIV | Done |
-| ML-KEM key exchange | Next, a module that asks for it stays on the WebSocket until then |
+| ML-KEM 512, 768 and 1024 key exchange on top of TLS | Done |
 | WebTransport | Last |
 
-A module that asks for WebTransport or ML-KEM takes the WebSocket until the SDK reaches those, so does one whose TCP or UDP can't be reached. `result->protocol` names the connection a module wants and `anteiku_protocol` the one in use.
+A module that asks for WebTransport takes the WebSocket until the SDK reaches it, so does one whose TCP or UDP can't be reached. `result->protocol` names the connection a module wants and `anteiku_protocol` the one in use.

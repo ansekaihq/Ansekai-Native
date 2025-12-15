@@ -137,6 +137,7 @@ namespace anteiku
             std::shared_ptr<Road> road; // A WebSocket, TCP or UDP, none means HTTP
             bool opening = false;
             bool held = false; // A module that hears changes keeps its road even when it asks for HTTP
+            std::string exchange; // The key exchange of its TCP or UDP, learned from the server the first time
         };
 
         void work();
@@ -147,7 +148,7 @@ namespace anteiku
         Result over_road(Road &road, const std::string &method, const nlohmann::json &params, const std::string &token);
         std::shared_ptr<Road> road_of(const std::string &key);
         std::shared_ptr<Road> open_lane(http::Pool &pool, const std::string &key, const std::string &protocol);
-        std::shared_ptr<link::Link> open_link(http::Pool &pool, const http::Url &url, const std::string &path, const nlohmann::json &body, bool udp, std::string &error);
+        std::shared_ptr<link::Link> open_link(http::Pool &pool, const http::Url &url, const std::string &path, nlohmann::json body, bool udp, std::string &exchange, std::string &error);
         void follow(const std::string &key, const std::string &protocol, std::string &move);
         std::string lane_key(const std::string &method, const nlohmann::json &params);
         void locate(http::Pool &pool);
