@@ -52,6 +52,11 @@ Room::~Room()
     {
         link_->close();
     }
+
+    if (transport_)
+    {
+        transport_->close();
+    }
 }
 
 /**
@@ -85,11 +90,19 @@ bool Room::attach(std::shared_ptr<link::Link> link, const json &info, std::strin
     return hello(info, error);
 }
 
+bool Room::attach(std::shared_ptr<wt::Transport> transport, const json &info, std::string &error)
+{
+    transport_ = std::move(transport);
+    transport_->listen([this](const std::string &message) { text(message); }, [this] { lost(); }, [this](const std::string &packet) { bytes(packet); });
+
+    return hello(info, error);
+}
+
 std::string Room::protocol()
 {
     std::lock_guard lock(mutex_);
 
-    return link_ ? link_->protocol() : "websocket";
+    return link_ ? link_->protocol() : transport_ ? transport_->protocol() : "websocket";
 }
 
 // The first message, from then on the room can reach this player
@@ -123,15 +136,17 @@ anteiku::Result Room::say(const std::string &type, const json &data)
     Result result;
     std::shared_ptr<ws::Socket> socket;
     std::shared_ptr<link::Link> link;
+    std::shared_ptr<wt::Transport> transport;
 
     {
         std::lock_guard lock(mutex_);
 
         socket = ended_ ? nullptr : socket_;
         link = ended_ ? nullptr : link_;
+        transport = ended_ ? nullptr : transport_;
     }
 
-    if ((!socket || !socket->alive()) && (!link || !link->alive()))
+    if ((!socket || !socket->alive()) && (!link || !link->alive()) && (!transport || !transport->alive()))
     {
         result.error = "room_not_found";
         return result;
@@ -210,7 +225,7 @@ anteiku::Result Room::say(const std::string &type, const json &data)
 
         writer.byte(wire::kCall).varint(id).text(type).value(data);
 
-        bool sent = socket->send(writer.bytes(), true);
+        bool sent = transport ? transport->send(writer.bytes()) : socket->send(writer.bytes(), true);
         std::unique_lock lock(mutex_);
         bool heard = sent && answered_.wait_for(lock, std::chrono::milliseconds(client_.timeout_ms()), [this, id] { return replies_[id].has_value() || ended_; });
         auto packet = std::move(replies_[id]);
@@ -287,12 +302,20 @@ bool Room::post(const std::string &type, const json &data, const std::string &pa
 {
     std::shared_ptr<ws::Socket> socket;
     std::shared_ptr<link::Link> link;
+    std::shared_ptr<wt::Transport> transport;
 
     {
         std::lock_guard lock(mutex_);
 
         socket = ended_ ? nullptr : socket_;
         link = ended_ ? nullptr : link_;
+        transport = ended_ ? nullptr : transport_;
+    }
+
+    // What doesn't wait for an answer may get lost on WebTransport, the next one says the same or more
+    if (transport)
+    {
+        return transport->send_datagram(packet);
     }
 
     if (link)
@@ -461,6 +484,25 @@ void Room::bytes(const std::string &packet)
             }
 
             change(set, removed, full, time);
+
+            // A state in a datagram may get lost, the room sends what changed since the newest one this player has
+            std::shared_ptr<wt::Transport> transport;
+            uint64_t seq;
+
+            {
+                std::lock_guard lock(mutex_);
+
+                transport = ended_ ? nullptr : transport_;
+                seq = state_seq_;
+            }
+
+            if (transport)
+            {
+                wire::Writer ack;
+
+                ack.byte(wire::kAck).varint(seq);
+                transport->send_datagram(ack.bytes());
+            }
         }
     }
     catch (const wire::Broken &)
@@ -556,6 +598,7 @@ void Room::end()
 {
     std::shared_ptr<ws::Socket> socket;
     std::shared_ptr<link::Link> link;
+    std::shared_ptr<wt::Transport> transport;
 
     {
         std::lock_guard lock(mutex_);
@@ -563,6 +606,7 @@ void Room::end()
         ended_ = true;
         socket = socket_;
         link = link_;
+        transport = transport_;
         answered_.notify_all();
     }
 
@@ -574,5 +618,10 @@ void Room::end()
     if (link)
     {
         link->shutdown();
+    }
+
+    if (transport)
+    {
+        transport->shutdown();
     }
 }

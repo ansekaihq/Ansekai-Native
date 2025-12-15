@@ -7,3 +7,7 @@
 
 // The self tests are never run by the SDK, and their counter in the curve code is written by every thread without a lock
 #undef MBEDTLS_SELF_TEST
+
+// The crypto runs inside the game, no other process shares its buffers, so PSA works on them in place
+// picotls gives SIZE_MAX as the room of an output, a copy of the buffer that size can't be made
+#define MBEDTLS_PSA_ASSUME_EXCLUSIVE_BUFFERS

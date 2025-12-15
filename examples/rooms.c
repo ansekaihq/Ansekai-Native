@@ -333,7 +333,8 @@ int main(int argc, char **argv)
         return failed("join in JSON", open.error);
     }
 
-    if (strcmp(anteiku_room_protocol(client, second), protocol) != 0)
+    /* WebTransport carries only the binary format, a JSON room of its template takes the WebSocket */
+    if (strcmp(anteiku_room_protocol(client, second), strcmp(protocol, "webtransport") == 0 ? "websocket" : protocol) != 0)
     {
         return failed("the JSON room uses its protocol", anteiku_room_protocol(client, second));
     }

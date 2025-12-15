@@ -85,7 +85,7 @@ double now = anteiku_room_time(client, room);
 
 The binary format is smaller and carries vectors, the JSON one is easier to read. A vector is `{"$v": [x, y, z]}` in every JSON the SDK takes and gives. `anteiku_room_time` is the clock of the room, the same as `anteiku.room.time()` in its code, learned from its pings: draw others a little behind it and send that moment with a shot, the room rewinds to it. `anteiku_room_ping` is the round trip in seconds.
 
-A room whose template asks for TCP or UDP is joined over it when the server is `https`, a network that blocks it falls back to the WebSocket every room has. `anteiku_room_protocol` says which one a room uses. A room that asks for WebTransport takes the WebSocket for now.
+A room whose template asks for TCP, UDP or WebTransport is joined over it when the server is `https`, a network that blocks it falls back to the WebSocket every room has. WebTransport carries only the binary format, a room joined in JSON takes the WebSocket. `anteiku_room_protocol` says which one a room uses.
 
 `anteiku_destroy` drops calls that are still waiting. A call already on the network finishes first, it waits at most `timeout_ms`.
 
@@ -107,7 +107,9 @@ A server with a certificate it made itself is trusted with `ca_pem`, the certifi
 
 ## Build
 
-CMake 3.24 or newer and a C++20 compiler. Mbed TLS 3.6, mlkem-native 2.0 and nlohmann/json come by themselves. The three levels of ML-KEM are built in one file under the prefix `anteiku_mlkem` and never leave the library, their randomness comes from Mbed TLS.
+CMake 3.24 or newer and a C++20 compiler. Mbed TLS 3.6, mlkem-native 2.0, ngtcp2, nghttp3, picotls and nlohmann/json come by themselves. The three levels of ML-KEM are built in one file under the prefix `anteiku_mlkem` and never leave the library, their randomness comes from Mbed TLS.
+
+WebTransport is QUIC from ngtcp2 and HTTP/3 from nghttp3, both plain C that never touch a socket, the SDK hands them its UDP packets. The TLS 1.3 of QUIC is picotls with its Mbed TLS backend, so there is one crypto library inside and no OpenSSL. The QUIC glue of ngtcp2 for picotls names its OpenSSL backend, CMake writes a copy with the names of the Mbed TLS one. The certificate is checked by Mbed TLS against the same roots as HTTPS.
 
 ```sh
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
@@ -123,7 +125,7 @@ That gives a shared library: `libanteiku.so`, `libanteiku.dylib` or `anteiku.dll
 | Android | `cmake -S . -B build -G Ninja -DCMAKE_TOOLCHAIN_FILE=$ANDROID_NDK/build/cmake/android.toolchain.cmake -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=24` |
 | iOS | `cmake -S . -B build -G Xcode -DCMAKE_SYSTEM_NAME=iOS -DANTEIKU_SHARED=OFF -DANTEIKU_EXAMPLES=OFF` |
 
-`examples/` holds the programs the end to end tests of the backend run when they are built: `anteiku_smoke` for a whole session over HTTP and TLS, `anteiku_links` for modules over TCP and UDP with every cipher, `anteiku_rooms` for rooms in both formats and on every connection, and `anteiku_live` for a subscription that comes back after the server cut its socket, and `anteiku_siv` for AES-GCM-SIV against vectors of another implementation.
+`examples/` holds the programs the end to end tests of the backend run when they are built: `anteiku_smoke` for a whole session over HTTP and TLS, `anteiku_links` for modules over TCP and UDP with every cipher and over WebTransport, `anteiku_rooms` for rooms in both formats and on every connection, and `anteiku_live` for a subscription that comes back after the server cut its socket, and `anteiku_siv` for AES-GCM-SIV against vectors of another implementation.
 
 Mbed TLS has no AES-GCM-SIV, `src/siv.cpp` builds it from AES of Mbed TLS as RFC 8452 says, with POLYVAL through the GHASH field like its appendix A. Its multiplication takes the same time for every bit.
 
@@ -137,6 +139,6 @@ Mbed TLS has no AES-GCM-SIV, `src/siv.cpp` builds it from AES of Mbed TLS as RFC
 | Rooms over the WebSocket: matching, both formats, state, messages, inputs, server time | Done |
 | TCP and UDP Self for modules and rooms, with every cipher of the server: ChaCha20-Poly1305, AES-128/256-GCM, ARIA-256-GCM and AES-128/256-GCM-SIV | Done |
 | ML-KEM 512, 768 and 1024 key exchange on top of TLS | Done |
-| WebTransport | Last |
+| WebTransport for modules and rooms, over HTTP/3 and QUIC | Done |
 
-A module that asks for WebTransport takes the WebSocket until the SDK reaches it, so does one whose TCP or UDP can't be reached. `result->protocol` names the connection a module wants and `anteiku_protocol` the one in use.
+A module whose TCP, UDP or WebTransport can't be reached takes the WebSocket. `result->protocol` names the connection a module wants and `anteiku_protocol` the one in use.

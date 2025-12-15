@@ -7,6 +7,7 @@
 #include "storage.hpp"
 #include "tls.hpp"
 #include "websocket.hpp"
+#include "webtransport.hpp"
 
 #include <nlohmann/json.hpp>
 
@@ -80,7 +81,7 @@ namespace anteiku
         // The signed in player as JSON, empty when nobody is
         std::string player();
 
-        // The connection the calls of a module use now: http, websocket, tcp or udp
+        // The connection the calls of a module use now: http, websocket, webtransport, tcp or udp
         std::string protocol_of(const std::string &module);
 
         Realtime &realtime();
@@ -149,6 +150,8 @@ namespace anteiku
         std::shared_ptr<Road> road_of(const std::string &key);
         std::shared_ptr<Road> open_lane(http::Pool &pool, const std::string &key, const std::string &protocol);
         std::shared_ptr<link::Link> open_link(http::Pool &pool, const http::Url &url, const std::string &path, nlohmann::json body, bool udp, std::string &exchange, std::string &error);
+        std::shared_ptr<wt::Transport> open_webtransport(const http::Url &url, int port, const std::string &target);
+        int webtransport_port(http::Pool &pool, const http::Url &url);
         void follow(const std::string &key, const std::string &protocol, std::string &move);
         std::string lane_key(const std::string &method, const nlohmann::json &params);
         void locate(http::Pool &pool);
@@ -169,6 +172,8 @@ namespace anteiku
 
         std::map<std::string, Lane> lanes_;
         std::map<std::string, std::string> plugin_lanes_; // The road the server named for a function of a plugin
+        std::map<std::string, int> webtransport_ports_;   // By server, 0 where it has none
+        std::atomic<bool> webtransport_blocked_{false};   // The network let no QUIC through, the WebSocket stands in from then on
         std::mutex lanes_mutex_;
 
         std::deque<Job> jobs_;

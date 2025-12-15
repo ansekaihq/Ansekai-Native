@@ -2,6 +2,7 @@
 
 #include "link.hpp"
 #include "websocket.hpp"
+#include "webtransport.hpp"
 
 #include <nlohmann/json.hpp>
 
@@ -51,7 +52,10 @@ namespace anteiku
         // The same over TCP or UDP, for a template that asks for one
         bool attach(std::shared_ptr<link::Link> link, const nlohmann::json &info, std::string &error);
 
-        // websocket, tcp or udp
+        // The same over WebTransport, only the binary format: calls on its stream, inputs and the state as datagrams
+        bool attach(std::shared_ptr<wt::Transport> transport, const nlohmann::json &info, std::string &error);
+
+        // websocket, webtransport, tcp or udp
         std::string protocol();
 
         // A call the room answers, like a message that waits for the room to take it
@@ -93,6 +97,7 @@ namespace anteiku
         RoomListener listener_;
         std::shared_ptr<ws::Socket> socket_;
         std::shared_ptr<link::Link> link_;
+        std::shared_ptr<wt::Transport> transport_;
         std::mutex mutex_;
         bool ended_ = false;
         bool joined_ = false; // Before the hello worked a drop is a failure to join, not a lost room

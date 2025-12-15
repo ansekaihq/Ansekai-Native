@@ -29,12 +29,17 @@ namespace anteiku::tls
         // Why the roots couldn't be read, empty when they could
         const std::string &error() const;
 
+        // For checks of certificates outside a TLS connection of Mbed TLS, like the TLS of QUIC
+        mbedtls_x509_crt *roots() const;
+        bool insecure() const;
+
     private:
         mbedtls_entropy_context entropy_;
         mbedtls_ctr_drbg_context random_;
         mbedtls_x509_crt roots_;
         mbedtls_ssl_config config_;
         std::string error_;
+        bool insecure_;
     };
 
     // One TLS connection over a socket

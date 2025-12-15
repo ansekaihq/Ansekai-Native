@@ -404,7 +404,7 @@ Result Client::live_call(http::Pool &pool, const std::string &method, const json
             auto &lane = lanes_["realtime"];
 
             lane.held = true;
-            wanted = lane.wanted == "tcp" || lane.wanted == "udp" ? lane.wanted : "websocket";
+            wanted = lane.wanted == "tcp" || lane.wanted == "udp" || lane.wanted == "webtransport" ? lane.wanted : "websocket";
 
             if (lane.road && lane.road->alive())
             {
@@ -550,7 +550,8 @@ Result Client::send(http::Pool &pool, const std::string &key, const std::string 
     }
 
     // A module that only takes its own connection refused this one, the same call goes once more on the right one
-    if (result.error == "wrong_connection" && !again && (result.protocol == "websocket" || result.protocol == "tcp" || result.protocol == "udp"))
+    if (result.error == "wrong_connection" && !again &&
+        (result.protocol == "websocket" || result.protocol == "webtransport" || result.protocol == "tcp" || result.protocol == "udp"))
     {
         std::string target = result.lane.empty() ? key : result.lane;
 
@@ -797,6 +798,54 @@ std::shared_ptr<anteiku::link::Link> Client::open_link(http::Pool &pool, const h
     return link->open(url.host, error) ? link : nullptr;
 }
 
+// Where a server takes WebTransport, asked once for each server
+int Client::webtransport_port(http::Pool &pool, const http::Url &url)
+{
+    {
+        std::lock_guard lock(lanes_mutex_);
+
+        if (auto known = webtransport_ports_.find(url.text()); known != webtransport_ports_.end())
+        {
+            return known->second;
+        }
+    }
+
+    std::string error;
+    auto response = pool.send(url, http::Request{"GET", "/api/link/webtransport", {{"X-Anteiku-Key", options_.game_key}}, ""}, error);
+
+    if (!response)
+    {
+        return 0;
+    }
+
+    json answer = json::parse(response->body, nullptr, false);
+    json info = answer.is_object() ? answer.value("webtransport", json()) : json();
+    int port = info.is_object() && info.contains("port") && info["port"].is_number_integer() ? info["port"].get<int>() : 0;
+    std::lock_guard lock(lanes_mutex_);
+
+    webtransport_ports_[url.text()] = port;
+    return port;
+}
+
+// A session over QUIC, a network that lets none through moves this client to the WebSocket for good like a browser without WebTransport
+std::shared_ptr<anteiku::wt::Transport> Client::open_webtransport(const http::Url &url, int port, const std::string &target)
+{
+    auto transport = std::make_shared<wt::Transport>(tls_, timeout_ms());
+    std::string error;
+
+    if (transport->open(url.host, port, target, error))
+    {
+        return transport;
+    }
+
+    if (error == "timeout" || error == "network_error")
+    {
+        webtransport_blocked_ = true;
+    }
+
+    return nullptr;
+}
+
 // Open the road a module asks for at the home of the game: TCP or UDP with a key over TLS, a WebSocket otherwise or when those fail
 std::shared_ptr<anteiku::Road> Client::open_lane(http::Pool &pool, const std::string &key, const std::string &protocol)
 {
@@ -868,6 +917,31 @@ std::shared_ptr<anteiku::Road> Client::open_lane(http::Pool &pool, const std::st
         }
     }
 
+    // WebTransport needs TLS, the key of the game goes in the address like on the WebSocket
+    if (protocol == "webtransport" && url.secure && !webtransport_blocked_)
+    {
+        int port = webtransport_port(pool, url);
+        auto transport = port > 0 ? open_webtransport(url, port, "/api/webtransport?key=" + encode(options_.game_key) + "&module=" + encode(key)) : nullptr;
+
+        if (transport)
+        {
+            transport->listen(
+                [this, live](const std::string &text) {
+                    if (live)
+                    {
+                        realtime_->push(text);
+                    }
+                },
+                [this, live] {
+                    if (live)
+                    {
+                        realtime_->lost();
+                    }
+                });
+            road = transport;
+        }
+    }
+
     // A network that blocks UDP, a cipher this client can't speak or a server without TLS: the WebSocket every module has
     if (!road)
     {
@@ -922,8 +996,8 @@ void Client::follow(const std::string &key, const std::string &protocol, std::st
         return;
     }
 
-    // WebTransport isn't here yet, the WebSocket stands in for it like it does in a browser that lacks it
-    std::string reachable = protocol == "webtransport" ? "websocket" : protocol;
+    // Where QUIC never got through the WebSocket stands in for WebTransport, like it does in a browser that lacks it
+    std::string reachable = protocol == "webtransport" && webtransport_blocked_ ? "websocket" : protocol;
     std::shared_ptr<Road> closing;
 
     {
@@ -1326,26 +1400,72 @@ uint64_t Client::join(const std::string &room_id, bool binary, RoomListener list
 
             std::string exchange = text_of(connection, "keyExchange");
 
-            // A template that asks for TCP or UDP gets it with any key exchange and cipher of the server
-            if ((mode == "tcp" || mode == "udp") && kem::supported(exchange) && link::supported(text_of(connection, "encryption")))
-            {
-                // The attempt is a room of its own, a failure on the way tells the game nothing
-                auto attempt = std::make_shared<Room>(*this, handle, binary, listener);
-                auto link = open_link(pool, target, "/api/rooms/link", {{"ticket", text_of(entry, "ticket")}}, mode == "udp", exchange, error);
+            // An attempt on another connection is a room of its own, it holds the handle from before its hello because the game asks about it once it heard joined
+            // A failure on the way tells the game nothing, the room that waits for the WebSocket gets the handle back
+            auto attempt = [&](const std::function<bool(Room &)> &attach) {
+                auto trying = std::make_shared<Room>(*this, handle, binary, listener);
 
-                if (link && attempt->attach(link, info, error))
                 {
                     std::lock_guard lock(rooms_mutex_);
 
-                    if (rooms_.contains(handle))
+                    // The game let the room go already
+                    if (!rooms_.contains(handle))
                     {
-                        rooms_[handle] = attempt;
+                        return true;
                     }
 
+                    rooms_[handle] = trying;
+                }
+
+                if (attach(*trying))
+                {
+                    return true;
+                }
+
+                std::lock_guard lock(rooms_mutex_);
+
+                if (auto found = rooms_.find(handle); found != rooms_.end() && found->second == trying)
+                {
+                    found->second = room;
+                }
+
+                return false;
+            };
+
+            // A template that asks for TCP or UDP gets it with any key exchange and cipher of the server
+            if ((mode == "tcp" || mode == "udp") && kem::supported(exchange) && link::supported(text_of(connection, "encryption")))
+            {
+                auto link = open_link(pool, target, "/api/rooms/link", {{"ticket", text_of(entry, "ticket")}}, mode == "udp", exchange, error);
+
+                if (link && attempt([&](Room &trying) { return trying.attach(link, info, error); }))
+                {
                     return Result{};
                 }
 
                 // A network that blocks it falls back to the WebSocket every room has, with a new ticket
+                Result again = rooms_call(pool, "join", {{"room", room_id}});
+
+                entry = json::parse(again.body, nullptr, false);
+
+                if (!again.error.empty() || !entry.is_object())
+                {
+                    return fail(again.error.empty() ? "server_error" : again.error);
+                }
+            }
+
+            json webtransport = entry.value("webtransport", json());
+
+            // WebTransport carries the binary format, its port comes with the join
+            if (mode == "webtransport" && binary && target.secure && !webtransport_blocked_ && webtransport.is_object() && webtransport.contains("port") &&
+                webtransport["port"].is_number_integer())
+            {
+                auto transport = open_webtransport(target, webtransport["port"].get<int>(), "/api/rooms/webtransport?ticket=" + encode(text_of(entry, "ticket")));
+
+                if (transport && attempt([&](Room &trying) { return trying.attach(transport, info, error); }))
+                {
+                    return Result{};
+                }
+
                 Result again = rooms_call(pool, "join", {{"room", room_id}});
 
                 entry = json::parse(again.body, nullptr, false);

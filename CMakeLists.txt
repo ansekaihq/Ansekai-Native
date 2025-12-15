@@ -43,7 +43,64 @@ FetchContent_Declare(
     DOWNLOAD_EXTRACT_TIMESTAMP TRUE
 )
 
-FetchContent_MakeAvailable(mbedtls nlohmann_json mlkem_native)
+# WebTransport: QUIC from ngtcp2, HTTP/3 from nghttp3, the TLS 1.3 of QUIC from picotls on top of the same Mbed TLS
+set(ENABLE_LIB_ONLY ON CACHE BOOL "" FORCE)
+set(ENABLE_STATIC_LIB ON CACHE BOOL "" FORCE)
+set(ENABLE_SHARED_LIB OFF CACHE BOOL "" FORCE)
+set(ENABLE_OPENSSL OFF CACHE BOOL "" FORCE)
+set(BUILD_TESTING OFF CACHE BOOL "" FORCE)
+
+FetchContent_Declare(
+    ngtcp2
+    URL https://github.com/ngtcp2/ngtcp2/releases/download/v1.25.0/ngtcp2-1.25.0.tar.xz
+    URL_HASH SHA256=2a34d2484ba17847a5d11965704e9dd0fac4c6d8efc75ffe1ec7de66d8c6b6fb
+    DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+)
+
+FetchContent_Declare(
+    nghttp3
+    URL https://github.com/ngtcp2/nghttp3/releases/download/v1.18.0/nghttp3-1.18.0.tar.xz
+    URL_HASH SHA256=aad782c23d3f01bd4bb52c8bac7a553b631ef8115fd1612703df6183449fef19
+    DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+    PATCH_COMMAND ${CMAKE_COMMAND} -DFILE=<SOURCE_DIR>/CMakeLists.txt -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/no_check.cmake"
+)
+
+# picotls has no releases, a commit of its main branch
+FetchContent_Declare(
+    picotls
+    URL https://github.com/h2o/picotls/archive/1ecbc754fc0a7064b321177175fa0c79e4edcc5e.tar.gz
+    URL_HASH SHA256=bf3124ec6e1247983839e1b78839b36f7cea803c6d66e3653926c2dcd65765f5
+    DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+    SOURCE_SUBDIR none # Only its sources are used, its build wants OpenSSL
+)
+
+FetchContent_MakeAvailable(mbedtls nlohmann_json mlkem_native ngtcp2 nghttp3 picotls)
+
+# The picotls glue of ngtcp2 names the OpenSSL backend of picotls, the Mbed TLS one has the same algorithms under other names
+file(READ "${ngtcp2_SOURCE_DIR}/crypto/picotls/picotls.c" glue)
+string(REPLACE "#include <picotls/openssl.h>" "#include <picotls/mbedtls.h>\n#define PTLS_OPENSSL_HAVE_CHACHA20_POLY1305 1" glue "${glue}")
+string(REPLACE "ptls_openssl_" "ptls_mbedtls_" glue "${glue}")
+file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/generated/ngtcp2_crypto_mbedtls.c" "${glue}")
+
+add_library(anteiku_quic STATIC
+    "${CMAKE_CURRENT_BINARY_DIR}/generated/ngtcp2_crypto_mbedtls.c"
+    "${ngtcp2_SOURCE_DIR}/crypto/shared.c"
+    "${picotls_SOURCE_DIR}/lib/picotls.c"
+    "${picotls_SOURCE_DIR}/lib/hpke.c"
+    "${picotls_SOURCE_DIR}/lib/pembase64.c"
+    "${picotls_SOURCE_DIR}/lib/mbedtls.c"
+)
+target_include_directories(anteiku_quic SYSTEM PUBLIC "${ngtcp2_SOURCE_DIR}/crypto/includes" "${picotls_SOURCE_DIR}/include")
+target_include_directories(anteiku_quic
+    PRIVATE "${ngtcp2_SOURCE_DIR}/crypto" "${ngtcp2_SOURCE_DIR}/lib" "${ngtcp2_BINARY_DIR}"
+)
+target_compile_definitions(anteiku_quic PRIVATE HAVE_CONFIG_H)
+target_link_libraries(anteiku_quic PUBLIC ngtcp2_static nghttp3_static mbedtls mbedx509 mbedcrypto)
+set_target_properties(anteiku_quic PROPERTIES C_VISIBILITY_PRESET hidden)
+
+foreach(part ngtcp2_static nghttp3_static)
+    set_target_properties(${part} PROPERTIES C_VISIBILITY_PRESET hidden)
+endforeach()
 
 # The three levels in one static part, its functions stay inside the SDK
 add_library(anteiku_mlkem STATIC src/mlkem/all.c)
@@ -77,6 +134,7 @@ set(sources
     src/siv.cpp
     src/storage.cpp
     src/tls.cpp
+    src/webtransport.cpp
     src/websocket.cpp
     src/wire.cpp
     "${CMAKE_CURRENT_BINARY_DIR}/generated/roots.cpp"
@@ -109,7 +167,7 @@ elseif(ANTEIKU_SHARED AND NOT WIN32)
 endif()
 
 find_package(Threads REQUIRED)
-target_link_libraries(anteiku PRIVATE mbedtls mbedx509 mbedcrypto anteiku_mlkem nlohmann_json::nlohmann_json Threads::Threads)
+target_link_libraries(anteiku PRIVATE anteiku_quic mbedtls mbedx509 mbedcrypto anteiku_mlkem nlohmann_json::nlohmann_json Threads::Threads)
 
 if(WIN32)
     target_link_libraries(anteiku PRIVATE ws2_32 bcrypt)

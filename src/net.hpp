@@ -64,6 +64,10 @@ namespace anteiku::net
         // One packet, waiting at most the time
         int receive(unsigned char *data, std::size_t size, int timeout_ms);
 
+        // The addresses of both ends as raw sockaddr bytes, QUIC names its path with them
+        std::string local_address() const;
+        std::string remote_address() const;
+
         void close();
 
         bool open() const;

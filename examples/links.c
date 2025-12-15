@@ -3,7 +3,7 @@
  *
  * anteiku_links <url> <game key> <email> <password> <ca pem file or -> <protocol>
  *
- * The data and realtime modules of the game ask for the protocol, rooms is a shared path.
+ * The data and realtime modules of the game ask for the protocol, tcp, udp or webtransport, rooms is a shared path.
  * It prints "ok" and returns 0, or prints the step that failed and returns 1.
  */
 #include <anteiku/anteiku.h>

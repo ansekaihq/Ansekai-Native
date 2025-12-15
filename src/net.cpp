@@ -425,6 +425,32 @@ int anteiku::net::Datagram::receive(unsigned char *data, std::size_t size, int t
     return read < 0 ? kTimeout : static_cast<int>(read);
 }
 
+std::string anteiku::net::Datagram::local_address() const
+{
+    sockaddr_storage address{};
+    socklen_t size = sizeof(address);
+
+    if (!open() || getsockname(native(handle_), reinterpret_cast<sockaddr *>(&address), &size) != 0)
+    {
+        return {};
+    }
+
+    return {reinterpret_cast<const char *>(&address), static_cast<std::size_t>(size)};
+}
+
+std::string anteiku::net::Datagram::remote_address() const
+{
+    sockaddr_storage address{};
+    socklen_t size = sizeof(address);
+
+    if (!open() || getpeername(native(handle_), reinterpret_cast<sockaddr *>(&address), &size) != 0)
+    {
+        return {};
+    }
+
+    return {reinterpret_cast<const char *>(&address), static_cast<std::size_t>(size)};
+}
+
 void anteiku::net::Datagram::close()
 {
     if (open())

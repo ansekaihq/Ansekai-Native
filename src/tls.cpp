@@ -116,7 +116,7 @@ void anteiku::tls::start()
 /**
  * Constructor
  */
-Config::Config(const std::string &extra_pem, bool insecure, int timeout_ms)
+Config::Config(const std::string &extra_pem, bool insecure, int timeout_ms) : insecure_(insecure)
 {
     start();
     mbedtls_entropy_init(&entropy_);
@@ -164,6 +164,17 @@ const mbedtls_ssl_config *Config::get() const
 const std::string &Config::error() const
 {
     return error_;
+}
+
+// Mbed TLS takes the roots without const, it never changes them while it checks
+mbedtls_x509_crt *Config::roots() const
+{
+    return const_cast<mbedtls_x509_crt *>(&roots_);
+}
+
+bool Config::insecure() const
+{
+    return insecure_;
 }
 
 /**
