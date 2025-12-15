@@ -123,7 +123,9 @@ That gives a shared library: `libanteiku.so`, `libanteiku.dylib` or `anteiku.dll
 | Android | `cmake -S . -B build -G Ninja -DCMAKE_TOOLCHAIN_FILE=$ANDROID_NDK/build/cmake/android.toolchain.cmake -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=24` |
 | iOS | `cmake -S . -B build -G Xcode -DCMAKE_SYSTEM_NAME=iOS -DANTEIKU_SHARED=OFF -DANTEIKU_EXAMPLES=OFF` |
 
-`examples/` holds the programs the end to end tests of the backend run when they are built: `anteiku_smoke` for a whole session over HTTP and TLS, `anteiku_links` for modules over TCP and UDP with every cipher, `anteiku_rooms` for rooms in both formats and on every connection, and `anteiku_live` for a subscription that comes back after the server cut its socket.
+`examples/` holds the programs the end to end tests of the backend run when they are built: `anteiku_smoke` for a whole session over HTTP and TLS, `anteiku_links` for modules over TCP and UDP with every cipher, `anteiku_rooms` for rooms in both formats and on every connection, and `anteiku_live` for a subscription that comes back after the server cut its socket, and `anteiku_siv` for AES-GCM-SIV against vectors of another implementation.
+
+Mbed TLS has no AES-GCM-SIV, `src/siv.cpp` builds it from AES of Mbed TLS as RFC 8452 says, with POLYVAL through the GHASH field like its appendix A. Its multiplication takes the same time for every bit.
 
 ## What it does now
 
@@ -133,8 +135,8 @@ That gives a shared library: `libanteiku.so`, `libanteiku.dylib` or `anteiku.dll
 | Session on the device, home of the game, moves with 421 | Done |
 | WebSocket: modules that ask for it move there, realtime changes, reconnects and catching up | Done |
 | Rooms over the WebSocket: matching, both formats, state, messages, inputs, server time | Done |
-| TCP and UDP Self for modules and rooms, with ChaCha20-Poly1305, AES-128/256-GCM and ARIA-256-GCM | Done |
-| AES-GCM-SIV and ML-KEM key exchange | Next, a module that asks for them stays on the WebSocket until then |
+| TCP and UDP Self for modules and rooms, with every cipher of the server: ChaCha20-Poly1305, AES-128/256-GCM, ARIA-256-GCM and AES-128/256-GCM-SIV | Done |
+| ML-KEM key exchange | Next, a module that asks for it stays on the WebSocket until then |
 | WebTransport | Last |
 
-A module that asks for WebTransport, AES-GCM-SIV or ML-KEM takes the WebSocket until the SDK reaches those, so does one whose TCP or UDP can't be reached. `result->protocol` names the connection a module wants and `anteiku_protocol` the one in use.
+A module that asks for WebTransport or ML-KEM takes the WebSocket until the SDK reaches those, so does one whose TCP or UDP can't be reached. `result->protocol` names the connection a module wants and `anteiku_protocol` the one in use.

@@ -59,6 +59,7 @@ set(sources
     src/net.cpp
     src/realtime.cpp
     src/rooms.cpp
+    src/siv.cpp
     src/storage.cpp
     src/tls.cpp
     src/websocket.cpp
@@ -115,4 +116,9 @@ if(ANTEIKU_EXAMPLES)
             target_link_libraries(anteiku_${example} PRIVATE m)
         endif()
     endforeach()
+
+    # The mode of RFC 8452 against vectors of another implementation, it reaches inside the library
+    add_executable(anteiku_siv tests/siv.cpp src/siv.cpp)
+    target_include_directories(anteiku_siv PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    target_link_libraries(anteiku_siv PRIVATE mbedcrypto)
 endif()

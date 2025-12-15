@@ -1,5 +1,7 @@
 #include "link.hpp"
 
+#include "siv.hpp"
+
 #include <mbedtls/cipher.h>
 
 /**
@@ -37,12 +39,14 @@ namespace
         std::size_t key_size;
     };
 
-    // The ciphers Mbed TLS has, the SIV ones of the server wait for their own code
+    // Every cipher of the server: Mbed TLS has the first four, AES-GCM-SIV has its own code
     constexpr Cipher kCiphers[] = {
         {"chacha20_poly1305", 32},
         {"aes_256_gcm", 32},
         {"aes_128_gcm", 16},
         {"aria_256_gcm", 32},
+        {"aes_256_gcm_siv", 32},
+        {"aes_128_gcm_siv", 16},
     };
 
     const Cipher *cipher_named(const std::string &name)
@@ -153,16 +157,17 @@ std::optional<anteiku::link::Session> anteiku::link::session_of(const json &answ
 /**
  * Constructor
  */
-Sealer::Sealer(const std::string &cipher, const std::string &key) : chacha_(cipher == "chacha20_poly1305")
+Sealer::Sealer(const std::string &cipher, const std::string &key)
+    : mode_(cipher == "chacha20_poly1305" ? Mode::Chacha : cipher.ends_with("_siv") ? Mode::Siv : Mode::Gcm), key_(mode_ == Mode::Siv ? key : "")
 {
     mbedtls_chachapoly_init(&chachapoly_);
     mbedtls_gcm_init(&gcm_);
 
-    if (chacha_)
+    if (mode_ == Mode::Chacha)
     {
         mbedtls_chachapoly_setkey(&chachapoly_, bytes_of(key));
     }
-    else
+    else if (mode_ == Mode::Gcm)
     {
         mbedtls_gcm_setkey(&gcm_, cipher == "aria_256_gcm" ? MBEDTLS_CIPHER_ID_ARIA : MBEDTLS_CIPHER_ID_AES, bytes_of(key), static_cast<unsigned int>(key.size() * 8));
     }
@@ -175,15 +180,21 @@ Sealer::~Sealer()
 {
     mbedtls_chachapoly_free(&chachapoly_);
     mbedtls_gcm_free(&gcm_);
+    mbedtls_platform_zeroize(key_.data(), key_.size());
 }
 
 bool Sealer::seal(const std::string &nonce, const std::string &header, const std::string &text, std::string &out)
 {
+    if (mode_ == Mode::Siv)
+    {
+        return siv::seal(key_, nonce, header, text, out);
+    }
+
     std::lock_guard lock(mutex_);
     std::string sealed(text.size(), '\0');
     unsigned char tag[kTagSize];
     auto into = reinterpret_cast<unsigned char *>(sealed.data());
-    int result = chacha_ ? mbedtls_chachapoly_encrypt_and_tag(&chachapoly_, text.size(), bytes_of(nonce), bytes_of(header), header.size(), bytes_of(text), into, tag)
+    int result = mode_ == Mode::Chacha ? mbedtls_chachapoly_encrypt_and_tag(&chachapoly_, text.size(), bytes_of(nonce), bytes_of(header), header.size(), bytes_of(text), into, tag)
                          : mbedtls_gcm_crypt_and_tag(&gcm_, MBEDTLS_GCM_ENCRYPT, text.size(), bytes_of(nonce), nonce.size(), bytes_of(header), header.size(), bytes_of(text), into, kTagSize, tag);
 
     if (result != 0)
@@ -197,12 +208,17 @@ bool Sealer::seal(const std::string &nonce, const std::string &header, const std
 
 bool Sealer::open(const std::string &nonce, const std::string &header, const std::string &sealed, const std::string &tag, std::string &out)
 {
+    if (mode_ == Mode::Siv)
+    {
+        return siv::open(key_, nonce, header, sealed, tag, out);
+    }
+
     std::lock_guard lock(mutex_);
 
     out.assign(sealed.size(), '\0');
 
     auto into = reinterpret_cast<unsigned char *>(out.data());
-    int result = chacha_ ? mbedtls_chachapoly_auth_decrypt(&chachapoly_, sealed.size(), bytes_of(nonce), bytes_of(header), header.size(), bytes_of(tag), bytes_of(sealed), into)
+    int result = mode_ == Mode::Chacha ? mbedtls_chachapoly_auth_decrypt(&chachapoly_, sealed.size(), bytes_of(nonce), bytes_of(header), header.size(), bytes_of(tag), bytes_of(sealed), into)
                          : mbedtls_gcm_auth_decrypt(&gcm_, sealed.size(), bytes_of(nonce), nonce.size(), bytes_of(header), header.size(), bytes_of(tag), kTagSize, bytes_of(sealed), into);
 
     return result == 0;

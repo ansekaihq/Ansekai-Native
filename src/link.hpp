@@ -5,6 +5,7 @@
 
 #include <mbedtls/chachapoly.h>
 #include <mbedtls/gcm.h>
+#include <mbedtls/platform_util.h>
 #include <nlohmann/json.hpp>
 
 #include <atomic>
@@ -35,7 +36,7 @@ namespace anteiku::link
     // Read the answer of /api/link/session or /api/rooms/link, the error says why it can't be used
     std::optional<Session> session_of(const nlohmann::json &answer, std::string &error);
 
-    // Can this client seal packets with a cipher, AES-GCM-SIV isn't there yet
+    // Can this client seal packets with a cipher
     bool supported(const std::string &cipher);
 
     // One direction of sealing, each side counts its own packets
@@ -55,7 +56,15 @@ namespace anteiku::link
         bool open(const std::string &nonce, const std::string &header, const std::string &sealed, const std::string &tag, std::string &out);
 
     private:
-        bool chacha_;
+        enum class Mode
+        {
+            Chacha,
+            Gcm,
+            Siv,
+        };
+
+        Mode mode_;
+        std::string key_; // AES-GCM-SIV derives keys for every message from it
         mbedtls_chachapoly_context chachapoly_;
         mbedtls_gcm_context gcm_;
         std::mutex mutex_;
