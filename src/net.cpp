@@ -1,0 +1,310 @@
+#include "net.hpp"
+
+#include <chrono>
+#include <cstring>
+#include <mutex>
+
+#if defined(_WIN32)
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#else
+#include <cerrno>
+#include <fcntl.h>
+#include <netdb.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <poll.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#endif
+
+/**
+ * Usings
+ */
+using anteiku::net::Socket;
+using Clock = std::chrono::steady_clock;
+
+namespace
+{
+#if defined(_WIN32)
+    using Native = SOCKET;
+    constexpr Native kInvalid = INVALID_SOCKET;
+
+    int last_error()
+    {
+        return WSAGetLastError();
+    }
+
+    bool would_block(int error)
+    {
+        return error == WSAEWOULDBLOCK || error == WSAEINPROGRESS;
+    }
+
+    void close_native(Native handle)
+    {
+        closesocket(handle);
+    }
+
+    bool set_blocking(Native handle, bool blocking)
+    {
+        u_long mode = blocking ? 0 : 1;
+
+        return ioctlsocket(handle, FIONBIO, &mode) == 0;
+    }
+
+    int wait(Native handle, short events, int timeout_ms)
+    {
+        WSAPOLLFD entry{handle, events, 0};
+
+        return WSAPoll(&entry, 1, timeout_ms);
+    }
+#else
+    using Native = int;
+    constexpr Native kInvalid = -1;
+
+    int last_error()
+    {
+        return errno;
+    }
+
+    bool would_block(int error)
+    {
+        return error == EINPROGRESS || error == EWOULDBLOCK || error == EAGAIN;
+    }
+
+    void close_native(Native handle)
+    {
+        ::close(handle);
+    }
+
+    bool set_blocking(Native handle, bool blocking)
+    {
+        int flags = fcntl(handle, F_GETFL, 0);
+
+        return flags >= 0 && fcntl(handle, F_SETFL, blocking ? flags & ~O_NONBLOCK : flags | O_NONBLOCK) == 0;
+    }
+
+    int wait(Native handle, short events, int timeout_ms)
+    {
+        pollfd entry{handle, events, 0};
+        int ready;
+
+        do
+        {
+            ready = poll(&entry, 1, timeout_ms);
+        } while (ready < 0 && errno == EINTR);
+
+        return ready;
+    }
+#endif
+
+#if defined(MSG_NOSIGNAL)
+    constexpr int kSendFlags = MSG_NOSIGNAL; // Linux and Android: a closed connection is an error, not a signal that ends the game
+#else
+    constexpr int kSendFlags = 0;
+#endif
+
+    Native native(std::intptr_t handle)
+    {
+        return static_cast<Native>(handle);
+    }
+
+    int remaining(Clock::time_point deadline)
+    {
+        auto left = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - Clock::now()).count();
+
+        return left > 0 ? static_cast<int>(left) : 0;
+    }
+} // namespace
+
+/**
+ * Prepare the sockets of the platform
+ */
+void anteiku::net::start()
+{
+#if defined(_WIN32)
+    static std::once_flag once;
+
+    std::call_once(once, [] {
+        WSADATA data;
+
+        WSAStartup(MAKEWORD(2, 2), &data);
+    });
+#endif
+}
+
+/**
+ * Destructor
+ */
+Socket::~Socket()
+{
+    close();
+}
+
+/**
+ * Reach a server within the time
+ */
+bool Socket::connect(const std::string &host, int port, int timeout_ms, std::string &error)
+{
+    close();
+    start();
+
+    addrinfo hints{};
+    addrinfo *found = nullptr;
+
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_protocol = IPPROTO_TCP;
+
+    if (getaddrinfo(host.c_str(), std::to_string(port).c_str(), &hints, &found) != 0 || !found)
+    {
+        error = "network_error";
+        return false;
+    }
+
+    auto deadline = Clock::now() + std::chrono::milliseconds(timeout_ms);
+    error = "network_error";
+
+    for (addrinfo *address = found; address; address = address->ai_next)
+    {
+        Native handle = ::socket(address->ai_family, address->ai_socktype, address->ai_protocol);
+
+        if (handle == kInvalid)
+        {
+            continue;
+        }
+
+#if defined(SO_NOSIGPIPE)
+        // Apple has no flag on send, the socket itself stops the signal
+        int one = 1;
+
+        setsockopt(handle, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+#endif
+
+        // Small calls go out at once, a game waits on every answer
+        int nodelay = 1;
+
+        setsockopt(handle, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char *>(&nodelay), sizeof(nodelay));
+
+        if (!set_blocking(handle, false))
+        {
+            close_native(handle);
+            continue;
+        }
+
+        int result = ::connect(handle, address->ai_addr, static_cast<int>(address->ai_addrlen));
+        bool connected = result == 0;
+
+        if (!connected && would_block(last_error()))
+        {
+            int ready = wait(handle, POLLOUT, remaining(deadline));
+            int failure = 0;
+            socklen_t length = sizeof(failure);
+
+            if (ready == 0)
+            {
+                error = "timeout";
+            }
+
+            connected = ready > 0 && getsockopt(handle, SOL_SOCKET, SO_ERROR, reinterpret_cast<char *>(&failure), &length) == 0 && failure == 0;
+        }
+
+        if (connected && set_blocking(handle, true))
+        {
+            handle_ = static_cast<std::intptr_t>(handle);
+            freeaddrinfo(found);
+            error.clear();
+            return true;
+        }
+
+        close_native(handle);
+
+        if (remaining(deadline) == 0)
+        {
+            break;
+        }
+    }
+
+    freeaddrinfo(found);
+    return false;
+}
+
+/**
+ * Write everything or fail
+ */
+int Socket::send(const unsigned char *data, std::size_t size)
+{
+    if (!open())
+    {
+        return kClosed;
+    }
+
+    std::size_t sent = 0;
+
+    while (sent < size)
+    {
+        auto written = ::send(native(handle_), reinterpret_cast<const char *>(data + sent), static_cast<int>(size - sent), kSendFlags);
+
+        if (written < 0)
+        {
+#if !defined(_WIN32)
+            if (errno == EINTR)
+            {
+                continue;
+            }
+#endif
+
+            return kFailed;
+        }
+
+        sent += static_cast<std::size_t>(written);
+    }
+
+    return static_cast<int>(sent);
+}
+
+/**
+ * Read what is there
+ */
+int Socket::receive(unsigned char *data, std::size_t size, int timeout_ms)
+{
+    if (!open())
+    {
+        return kClosed;
+    }
+
+    int ready = wait(native(handle_), POLLIN, timeout_ms);
+
+    if (ready == 0)
+    {
+        return kTimeout;
+    }
+
+    if (ready < 0)
+    {
+        return kFailed;
+    }
+
+    auto read = ::recv(native(handle_), reinterpret_cast<char *>(data), static_cast<int>(size), 0);
+
+    if (read == 0)
+    {
+        return kClosed;
+    }
+
+    return read < 0 ? kFailed : static_cast<int>(read);
+}
+
+void Socket::close()
+{
+    if (open())
+    {
+        close_native(native(handle_));
+        handle_ = -1;
+    }
+}
+
+bool Socket::open() const
+{
+    return handle_ != -1;
+}

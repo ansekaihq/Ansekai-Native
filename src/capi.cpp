@@ -1,0 +1,257 @@
+#include "anteiku/anteiku.h"
+
+#include "client.hpp"
+
+#include <cstddef>
+#include <cstring>
+#include <memory>
+
+/**
+ * Usings
+ */
+using anteiku::Client;
+using anteiku::Result;
+using anteiku::Session;
+using json = nlohmann::json;
+
+struct anteiku_client
+{
+    std::unique_ptr<Client> client;
+};
+
+namespace
+{
+    // A field of the options is read only when the game that filled them knew about it
+    template <typename Field>
+    bool has(const anteiku_options *options, const Field *field)
+    {
+        auto end = reinterpret_cast<const char *>(field) - reinterpret_cast<const char *>(options) + sizeof(Field);
+
+        return options->size >= static_cast<std::size_t>(end);
+    }
+
+    std::string text(const char *value)
+    {
+        return value ? value : "";
+    }
+
+    // The answer reaches the game as a C struct, its strings live as long as the callback runs
+    anteiku::Done adapt(anteiku_callback callback, void *user)
+    {
+        return [callback, user](const Result &result) {
+            if (!callback)
+            {
+                return;
+            }
+
+            anteiku_result answer{};
+
+            answer.request = result.request;
+            answer.status = result.status;
+            answer.error = result.error.empty() ? nullptr : result.error.c_str();
+            answer.retry_after = result.retry_after;
+            answer.body = result.body.c_str();
+            answer.protocol = result.protocol.c_str();
+            callback(user, &answer);
+        };
+    }
+
+    uint64_t start(anteiku_client *client, const char *method, json params, Session session, anteiku_callback callback, void *user)
+    {
+        if (!client || !client->client)
+        {
+            return 0;
+        }
+
+        try
+        {
+            return client->client->call(method, std::move(params), session, adapt(callback, user));
+        }
+        catch (...)
+        {
+            return 0;
+        }
+    }
+
+    json account(const char *email, const char *password)
+    {
+        return {{"email", text(email)}, {"password", text(password)}};
+    }
+} // namespace
+
+const char *anteiku_version(void)
+{
+    return "0.1.0";
+}
+
+void anteiku_options_init(anteiku_options *options)
+{
+    if (!options)
+    {
+        return;
+    }
+
+    std::memset(options, 0, sizeof(*options));
+    options->size = sizeof(*options);
+    options->timeout_ms = 10000;
+    options->threads = 3;
+}
+
+anteiku_client *anteiku_create(const anteiku_options *options)
+{
+    if (!options || options->size < offsetof(anteiku_options, storage_path))
+    {
+        return nullptr;
+    }
+
+    try
+    {
+        anteiku::Options settings;
+
+        settings.url = text(options->url);
+        settings.game_key = text(options->game_key);
+
+        if (has(options, &options->storage_path))
+        {
+            settings.storage_path = text(options->storage_path);
+        }
+
+        if (has(options, &options->timeout_ms) && options->timeout_ms > 0)
+        {
+            settings.timeout_ms = options->timeout_ms;
+        }
+
+        if (has(options, &options->threads) && options->threads > 0)
+        {
+            settings.threads = options->threads;
+        }
+
+        if (has(options, &options->ca_pem))
+        {
+            settings.ca_pem = text(options->ca_pem);
+        }
+
+        if (has(options, &options->insecure_tls))
+        {
+            settings.insecure_tls = options->insecure_tls != 0;
+        }
+
+        auto client = std::make_unique<Client>(std::move(settings));
+
+        if (!client->problem().empty())
+        {
+            return nullptr;
+        }
+
+        return new anteiku_client{std::move(client)};
+    }
+    catch (...)
+    {
+        return nullptr;
+    }
+}
+
+void anteiku_destroy(anteiku_client *client)
+{
+    delete client;
+}
+
+int anteiku_poll(anteiku_client *client)
+{
+    if (!client || !client->client)
+    {
+        return 0;
+    }
+
+    try
+    {
+        return client->client->poll();
+    }
+    catch (...)
+    {
+        return 0;
+    }
+}
+
+uint64_t anteiku_call(anteiku_client *client, const char *method, const char *params, anteiku_callback callback, void *user)
+{
+    json body = params ? json::parse(params, nullptr, false) : json::object();
+
+    if (!method || body.is_discarded() || !body.is_object())
+    {
+        return 0;
+    }
+
+    std::string name = method;
+
+    // The calls of auth change the session, they take the same road as their own functions
+    Session session = name == "auth.register" || name == "auth.login" || name == "auth.guest" ? Session::Start
+                      : name == "auth.upgrade"                                                ? Session::Upgrade
+                      : name == "auth.logout"                                                 ? Session::End
+                      : name == "auth.me"                                                     ? Session::Me
+                                                                                              : Session::None;
+
+    return start(client, method, std::move(body), session, callback, user);
+}
+
+uint64_t anteiku_register(anteiku_client *client, const char *email, const char *password, anteiku_callback callback, void *user)
+{
+    return start(client, "auth.register", account(email, password), Session::Start, callback, user);
+}
+
+uint64_t anteiku_login(anteiku_client *client, const char *email, const char *password, anteiku_callback callback, void *user)
+{
+    return start(client, "auth.login", account(email, password), Session::Start, callback, user);
+}
+
+uint64_t anteiku_guest(anteiku_client *client, anteiku_callback callback, void *user)
+{
+    return start(client, "auth.guest", json::object(), Session::Start, callback, user);
+}
+
+uint64_t anteiku_upgrade(anteiku_client *client, const char *email, const char *password, anteiku_callback callback, void *user)
+{
+    return start(client, "auth.upgrade", account(email, password), Session::Upgrade, callback, user);
+}
+
+uint64_t anteiku_logout(anteiku_client *client, anteiku_callback callback, void *user)
+{
+    return start(client, "auth.logout", json::object(), Session::End, callback, user);
+}
+
+uint64_t anteiku_me(anteiku_client *client, anteiku_callback callback, void *user)
+{
+    return start(client, "auth.me", json::object(), Session::Me, callback, user);
+}
+
+size_t anteiku_player(anteiku_client *client, char *buffer, size_t size)
+{
+    if (!client || !client->client)
+    {
+        return 0;
+    }
+
+    try
+    {
+        std::string player = client->client->player();
+
+        if (player.empty() || player == "null")
+        {
+            return 0;
+        }
+
+        if (buffer && size > 0)
+        {
+            std::size_t copied = std::min(size - 1, player.size());
+
+            std::memcpy(buffer, player.data(), copied);
+            buffer[copied] = '\0';
+        }
+
+        return player.size() + 1;
+    }
+    catch (...)
+    {
+        return 0;
+    }
+}
