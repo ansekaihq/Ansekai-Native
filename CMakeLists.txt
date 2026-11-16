@@ -190,6 +190,15 @@ if(ANSEKAI_EXAMPLES)
         endif()
     endforeach()
 
+    # Faults of the network for the tests on Linux: a name that never resolves and ports that refuse
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        add_executable(ansekai_dns examples/dns.c)
+        target_link_libraries(ansekai_dns PRIVATE ansekai)
+
+        add_library(ansekai_netfault SHARED tests/netfault.c)
+        target_link_libraries(ansekai_netfault PRIVATE ${CMAKE_DL_LIBS})
+    endif()
+
     # The mode of RFC 8452 against vectors of another implementation, it reaches inside the library
     add_executable(ansekai_siv tests/siv.cpp src/siv.cpp)
     target_include_directories(ansekai_siv PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
