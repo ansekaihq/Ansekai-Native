@@ -23,7 +23,7 @@
 #include <thread>
 #include <vector>
 
-namespace anteiku
+namespace ansekai
 {
     struct Options
     {
@@ -193,4 +193,4 @@ namespace anteiku
         std::mutex rooms_mutex_;
         std::atomic<uint64_t> match_round_{0}; // Goes up when the game stops every wait in line
     };
-} // namespace anteiku
+} // namespace ansekai

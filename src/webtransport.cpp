@@ -22,7 +22,7 @@
 /**
  * Usings
  */
-using anteiku::wt::Transport;
+using ansekai::wt::Transport;
 using json = nlohmann::json;
 
 /**
@@ -139,7 +139,7 @@ namespace
     struct Verifier
     {
         ptls_verify_certificate_t super;
-        const anteiku::tls::Config *tls;
+        const ansekai::tls::Config *tls;
         std::string host;
     };
 
@@ -239,7 +239,7 @@ namespace
     }
 } // namespace
 
-namespace anteiku::wt
+namespace ansekai::wt
 {
     struct Transport::State
     {
@@ -313,7 +313,7 @@ namespace anteiku::wt
             }
         }
     };
-} // namespace anteiku::wt
+} // namespace ansekai::wt
 
 namespace
 {
@@ -607,7 +607,7 @@ namespace
         return 0;
     }
 
-    bool start_quic(State &state, const anteiku::tls::Config &tls, const std::string &host)
+    bool start_quic(State &state, const ansekai::tls::Config &tls, const std::string &host)
     {
         ngtcp2_callbacks callbacks{};
 

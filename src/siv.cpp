@@ -244,7 +244,7 @@ namespace
     }
 } // namespace
 
-bool anteiku::siv::seal(const std::string &key, const std::string &nonce, const std::string &aad, const std::string &text, std::string &out)
+bool ansekai::siv::seal(const std::string &key, const std::string &nonce, const std::string &aad, const std::string &text, std::string &out)
 {
     Block authentication;
     std::string encryption;
@@ -269,7 +269,7 @@ bool anteiku::siv::seal(const std::string &key, const std::string &nonce, const 
     return true;
 }
 
-bool anteiku::siv::open(const std::string &key, const std::string &nonce, const std::string &aad, const std::string &sealed, const std::string &tag, std::string &out)
+bool ansekai::siv::open(const std::string &key, const std::string &nonce, const std::string &aad, const std::string &sealed, const std::string &tag, std::string &out)
 {
     Block authentication;
     std::string encryption;

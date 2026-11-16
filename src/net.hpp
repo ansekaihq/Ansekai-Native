@@ -4,7 +4,7 @@
 #include <cstdint>
 #include <string>
 
-namespace anteiku::net
+namespace ansekai::net
 {
     // Results of a read or a write besides a count of bytes
     inline constexpr int kTimeout = -1;
@@ -78,4 +78,4 @@ namespace anteiku::net
 
     // Prepare the sockets of the platform once for the process, only Windows needs it
     void start();
-} // namespace anteiku::net
+} // namespace ansekai::net

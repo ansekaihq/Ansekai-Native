@@ -6,7 +6,7 @@
 #include <optional>
 #include <string>
 
-namespace anteiku
+namespace ansekai
 {
     // A connection that stays open to a server and carries the calls of a module: a WebSocket, TCP or UDP
     class Road
@@ -30,4 +30,4 @@ namespace anteiku
 
         virtual void close() = 0;
     };
-} // namespace anteiku
+} // namespace ansekai

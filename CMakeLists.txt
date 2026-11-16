@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.24)
 
-project(anteiku_native VERSION 0.1.0 LANGUAGES C CXX)
+project(ansekai_native VERSION 0.1.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -9,8 +9,8 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 # The static parts end up inside a shared library, an engine loads it at run time
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
-option(ANTEIKU_SHARED "Build the SDK as a shared library, iOS and consoles want it static" ON)
-option(ANTEIKU_EXAMPLES "Build the examples" ON)
+option(ANSEKAI_SHARED "Build the SDK as a shared library, iOS and consoles want it static" ON)
+option(ANSEKAI_EXAMPLES "Build the examples" ON)
 
 include(FetchContent)
 
@@ -82,7 +82,7 @@ string(REPLACE "#include <picotls/openssl.h>" "#include <picotls/mbedtls.h>\n#de
 string(REPLACE "ptls_openssl_" "ptls_mbedtls_" glue "${glue}")
 file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/generated/ngtcp2_crypto_mbedtls.c" "${glue}")
 
-add_library(anteiku_quic STATIC
+add_library(ansekai_quic STATIC
     "${CMAKE_CURRENT_BINARY_DIR}/generated/ngtcp2_crypto_mbedtls.c"
     "${ngtcp2_SOURCE_DIR}/crypto/shared.c"
     "${picotls_SOURCE_DIR}/lib/picotls.c"
@@ -90,23 +90,23 @@ add_library(anteiku_quic STATIC
     "${picotls_SOURCE_DIR}/lib/pembase64.c"
     "${picotls_SOURCE_DIR}/lib/mbedtls.c"
 )
-target_include_directories(anteiku_quic SYSTEM PUBLIC "${ngtcp2_SOURCE_DIR}/crypto/includes" "${picotls_SOURCE_DIR}/include")
-target_include_directories(anteiku_quic
+target_include_directories(ansekai_quic SYSTEM PUBLIC "${ngtcp2_SOURCE_DIR}/crypto/includes" "${picotls_SOURCE_DIR}/include")
+target_include_directories(ansekai_quic
     PRIVATE "${ngtcp2_SOURCE_DIR}/crypto" "${ngtcp2_SOURCE_DIR}/lib" "${ngtcp2_BINARY_DIR}"
 )
-target_compile_definitions(anteiku_quic PRIVATE HAVE_CONFIG_H)
-target_link_libraries(anteiku_quic PUBLIC ngtcp2_static nghttp3_static mbedtls mbedx509 mbedcrypto)
-set_target_properties(anteiku_quic PROPERTIES C_VISIBILITY_PRESET hidden)
+target_compile_definitions(ansekai_quic PRIVATE HAVE_CONFIG_H)
+target_link_libraries(ansekai_quic PUBLIC ngtcp2_static nghttp3_static mbedtls mbedx509 mbedcrypto)
+set_target_properties(ansekai_quic PROPERTIES C_VISIBILITY_PRESET hidden)
 
 foreach(part ngtcp2_static nghttp3_static)
     set_target_properties(${part} PROPERTIES C_VISIBILITY_PRESET hidden)
 endforeach()
 
 # The three levels in one static part, its functions stay inside the SDK
-add_library(anteiku_mlkem STATIC src/mlkem/all.c)
-target_include_directories(anteiku_mlkem PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src/mlkem" "${mlkem_native_SOURCE_DIR}/mlkem")
-target_compile_definitions(anteiku_mlkem PUBLIC MLK_CONFIG_FILE="mlkem_config.h")
-set_target_properties(anteiku_mlkem PROPERTIES C_STANDARD 99 C_VISIBILITY_PRESET hidden)
+add_library(ansekai_mlkem STATIC src/mlkem/all.c)
+target_include_directories(ansekai_mlkem PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src/mlkem" "${mlkem_native_SOURCE_DIR}/mlkem")
+target_compile_definitions(ansekai_mlkem PUBLIC MLK_CONFIG_FILE="mlkem_config.h")
+set_target_properties(ansekai_mlkem PROPERTIES C_STANDARD 99 C_VISIBILITY_PRESET hidden)
 
 # Its threads lock through our mutexes, the same code runs where there is no pthread
 foreach(part mbedcrypto mbedx509 mbedtls)
@@ -119,8 +119,8 @@ string(REGEX REPLACE "([0-9a-f][0-9a-f])" "0x\\1," bundle "${bundle}")
 file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/generated/roots.cpp"
     "// Generated from third_party/cacert.pem, the Mozilla roots as curl publishes them\n"
     "#include \"roots.hpp\"\n"
-    "const unsigned char anteiku::tls::kRoots[] = {${bundle} 0x00};\n"
-    "const std::size_t anteiku::tls::kRootsSize = sizeof(anteiku::tls::kRoots);\n")
+    "const unsigned char ansekai::tls::kRoots[] = {${bundle} 0x00};\n"
+    "const std::size_t ansekai::tls::kRootsSize = sizeof(ansekai::tls::kRoots);\n")
 
 set(sources
     src/capi.cpp
@@ -140,58 +140,58 @@ set(sources
     "${CMAKE_CURRENT_BINARY_DIR}/generated/roots.cpp"
 )
 
-if(ANTEIKU_SHARED)
-    add_library(anteiku SHARED ${sources})
-    target_compile_definitions(anteiku PRIVATE ANTEIKU_BUILDING PUBLIC ANTEIKU_SHARED)
+if(ANSEKAI_SHARED)
+    add_library(ansekai SHARED ${sources})
+    target_compile_definitions(ansekai PRIVATE ANSEKAI_BUILDING PUBLIC ANSEKAI_SHARED)
 else()
-    add_library(anteiku STATIC ${sources})
+    add_library(ansekai STATIC ${sources})
 endif()
 
-target_include_directories(anteiku
+target_include_directories(ansekai
     PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include"
     PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src" "${CMAKE_CURRENT_BINARY_DIR}/generated"
 )
 
 # Only the C API leaves the library, everything else stays inside
-set_target_properties(anteiku PROPERTIES
+set_target_properties(ansekai PROPERTIES
     C_VISIBILITY_PRESET hidden
     CXX_VISIBILITY_PRESET hidden
     VISIBILITY_INLINES_HIDDEN ON
 )
 
 # A shared library shows only the C API, an engine that brings its own Mbed TLS keeps it
-if(ANTEIKU_SHARED AND APPLE)
-    target_link_options(anteiku PRIVATE "LINKER:-exported_symbol,_anteiku_*")
-elseif(ANTEIKU_SHARED AND NOT WIN32)
-    target_link_options(anteiku PRIVATE "LINKER:--version-script=${CMAKE_CURRENT_SOURCE_DIR}/src/exports.map" "LINKER:--exclude-libs,ALL")
+if(ANSEKAI_SHARED AND APPLE)
+    target_link_options(ansekai PRIVATE "LINKER:-exported_symbol,_ansekai_*")
+elseif(ANSEKAI_SHARED AND NOT WIN32)
+    target_link_options(ansekai PRIVATE "LINKER:--version-script=${CMAKE_CURRENT_SOURCE_DIR}/src/exports.map" "LINKER:--exclude-libs,ALL")
 endif()
 
 find_package(Threads REQUIRED)
-target_link_libraries(anteiku PRIVATE anteiku_quic mbedtls mbedx509 mbedcrypto anteiku_mlkem nlohmann_json::nlohmann_json Threads::Threads)
+target_link_libraries(ansekai PRIVATE ansekai_quic mbedtls mbedx509 mbedcrypto ansekai_mlkem nlohmann_json::nlohmann_json Threads::Threads)
 
 if(WIN32)
-    target_link_libraries(anteiku PRIVATE ws2_32 bcrypt)
+    target_link_libraries(ansekai PRIVATE ws2_32 bcrypt)
 endif()
 
 if(MSVC)
-    target_compile_options(anteiku PRIVATE /W4 /utf-8)
+    target_compile_options(ansekai PRIVATE /W4 /utf-8)
 else()
-    target_compile_options(anteiku PRIVATE -Wall -Wextra -Wpedantic)
+    target_compile_options(ansekai PRIVATE -Wall -Wextra -Wpedantic)
 endif()
 
 # Programs the end to end tests of the backend run against a real server
-if(ANTEIKU_EXAMPLES)
+if(ANSEKAI_EXAMPLES)
     foreach(example smoke rooms live links)
-        add_executable(anteiku_${example} examples/${example}.c)
-        target_link_libraries(anteiku_${example} PRIVATE anteiku)
+        add_executable(ansekai_${example} examples/${example}.c)
+        target_link_libraries(ansekai_${example} PRIVATE ansekai)
 
         if(NOT WIN32)
-            target_link_libraries(anteiku_${example} PRIVATE m)
+            target_link_libraries(ansekai_${example} PRIVATE m)
         endif()
     endforeach()
 
     # The mode of RFC 8452 against vectors of another implementation, it reaches inside the library
-    add_executable(anteiku_siv tests/siv.cpp src/siv.cpp)
-    target_include_directories(anteiku_siv PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
-    target_link_libraries(anteiku_siv PRIVATE mbedcrypto)
+    add_executable(ansekai_siv tests/siv.cpp src/siv.cpp)
+    target_include_directories(ansekai_siv PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    target_link_libraries(ansekai_siv PRIVATE mbedcrypto)
 endif()

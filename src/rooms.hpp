@@ -15,7 +15,7 @@
 #include <optional>
 #include <string>
 
-namespace anteiku
+namespace ansekai
 {
     class Client;
     struct Result;
@@ -115,4 +115,4 @@ namespace anteiku
 
     // A clock here that never jumps back, in seconds since 1970 when the process started
     double local_seconds();
-} // namespace anteiku
+} // namespace ansekai

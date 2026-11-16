@@ -14,7 +14,7 @@
 #include <string>
 #include <thread>
 
-namespace anteiku
+namespace ansekai
 {
     class Client;
 
@@ -86,4 +86,4 @@ namespace anteiku
         int retry_ms_;
         uint64_t next_id_ = 1;
     };
-} // namespace anteiku
+} // namespace ansekai

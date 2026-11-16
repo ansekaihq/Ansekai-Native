@@ -19,7 +19,7 @@
 #include <string>
 #include <thread>
 
-namespace anteiku::ws
+namespace ansekai::ws
 {
     // A WebSocket to the server: calls go out as JSON texts and wait for their reply, changes come in by themselves
     class Socket : public Road
@@ -91,4 +91,4 @@ namespace anteiku::ws
         std::map<uint64_t, std::optional<nlohmann::json>> replies_;
         uint64_t next_id_ = 1;
     };
-} // namespace anteiku::ws
+} // namespace ansekai::ws

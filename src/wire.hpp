@@ -9,7 +9,7 @@
 // The binary format of rooms, the same as the one of the server and the Web SDK: a tag, then the value
 // Whole numbers are varints, text and lists start with their length and a vector is three floats
 // A vector is {"$v": [x, y, z]} in JSON, the only way a game names one
-namespace anteiku::wire
+namespace ansekai::wire
 {
     // Packets of rooms, the first byte says what a packet is
     inline constexpr unsigned char kCall = 0x81;
@@ -68,4 +68,4 @@ namespace anteiku::wire
 
     // Is this JSON a vector, {"$v": [x, y, z]}
     bool is_vector(const nlohmann::json &value);
-} // namespace anteiku::wire
+} // namespace ansekai::wire

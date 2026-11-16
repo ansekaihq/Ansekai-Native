@@ -7,8 +7,8 @@
 /**
  * Usings
  */
-using anteiku::link::Link;
-using anteiku::link::Sealer;
+using ansekai::link::Link;
+using ansekai::link::Sealer;
 using json = nlohmann::json;
 using Clock = std::chrono::steady_clock;
 
@@ -121,12 +121,12 @@ namespace
     }
 } // namespace
 
-bool anteiku::link::supported(const std::string &cipher)
+bool ansekai::link::supported(const std::string &cipher)
 {
     return cipher_named(cipher) != nullptr;
 }
 
-std::optional<anteiku::link::Session> anteiku::link::session_of(const json &answer, std::string &error)
+std::optional<ansekai::link::Session> ansekai::link::session_of(const json &answer, std::string &error)
 {
     if (!answer.is_object())
     {

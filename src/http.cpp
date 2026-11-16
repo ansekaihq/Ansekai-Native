@@ -7,9 +7,9 @@
 /**
  * Usings
  */
-using anteiku::http::Pool;
-using anteiku::http::Response;
-using anteiku::http::Url;
+using ansekai::http::Pool;
+using ansekai::http::Response;
+using ansekai::http::Url;
 
 /**
  * Constants

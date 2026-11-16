@@ -18,7 +18,7 @@
 
 // WebTransport over HTTP/3 and QUIC: one stream both ways for what must arrive, datagrams for what may get lost
 // A packet on the stream starts with its length as a varint of QUIC, a datagram starts with the quarter of the id of its session
-namespace anteiku::wt
+namespace ansekai::wt
 {
     class Transport : public Road
     {
@@ -87,4 +87,4 @@ namespace anteiku::wt
         std::map<uint64_t, std::optional<nlohmann::json>> replies_;
         uint64_t next_id_ = 1;
     };
-} // namespace anteiku::wt
+} // namespace ansekai::wt

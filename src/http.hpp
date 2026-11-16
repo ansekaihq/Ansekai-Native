@@ -10,7 +10,7 @@
 #include <utility>
 #include <vector>
 
-namespace anteiku::http
+namespace ansekai::http
 {
     // Where a server is: http or https, its host and port, and a path it may live under
     struct Url
@@ -67,4 +67,4 @@ namespace anteiku::http
         int timeout_ms_;
         std::map<std::string, std::unique_ptr<Connection>> open_;
     };
-} // namespace anteiku::http
+} // namespace ansekai::http

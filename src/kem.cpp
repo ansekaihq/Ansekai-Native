@@ -18,7 +18,7 @@ extern "C"
  * Constants
  */
 constexpr std::size_t kKeySize = 32;
-constexpr const char *kLabel = "anteiku link key";
+constexpr const char *kLabel = "ansekai link key";
 
 namespace
 {
@@ -34,9 +34,9 @@ namespace
 
     // The arrays in the API of mlkem-native are pointers once they are passed on
     const Level kLevels[] = {
-        {"ml_kem_512", MLKEM512_PUBLICKEYBYTES, MLKEM512_SECRETKEYBYTES, MLKEM512_CIPHERTEXTBYTES, anteiku_mlkem512_keypair_derand, anteiku_mlkem512_dec},
-        {"ml_kem_768", MLKEM768_PUBLICKEYBYTES, MLKEM768_SECRETKEYBYTES, MLKEM768_CIPHERTEXTBYTES, anteiku_mlkem768_keypair_derand, anteiku_mlkem768_dec},
-        {"ml_kem_1024", MLKEM1024_PUBLICKEYBYTES, MLKEM1024_SECRETKEYBYTES, MLKEM1024_CIPHERTEXTBYTES, anteiku_mlkem1024_keypair_derand, anteiku_mlkem1024_dec},
+        {"ml_kem_512", MLKEM512_PUBLICKEYBYTES, MLKEM512_SECRETKEYBYTES, MLKEM512_CIPHERTEXTBYTES, ansekai_mlkem512_keypair_derand, ansekai_mlkem512_dec},
+        {"ml_kem_768", MLKEM768_PUBLICKEYBYTES, MLKEM768_SECRETKEYBYTES, MLKEM768_CIPHERTEXTBYTES, ansekai_mlkem768_keypair_derand, ansekai_mlkem768_dec},
+        {"ml_kem_1024", MLKEM1024_PUBLICKEYBYTES, MLKEM1024_SECRETKEYBYTES, MLKEM1024_CIPHERTEXTBYTES, ansekai_mlkem1024_keypair_derand, ansekai_mlkem1024_dec},
     };
 
     const Level *level_of(const std::string &algorithm)
@@ -61,17 +61,17 @@ namespace
 /**
  * Destructor
  */
-anteiku::kem::Pair::~Pair()
+ansekai::kem::Pair::~Pair()
 {
     mbedtls_platform_zeroize(secret_key.data(), secret_key.size());
 }
 
-bool anteiku::kem::supported(const std::string &algorithm)
+bool ansekai::kem::supported(const std::string &algorithm)
 {
     return algorithm == "tls" || level_of(algorithm) != nullptr;
 }
 
-std::optional<anteiku::kem::Pair> anteiku::kem::generate(const std::string &algorithm)
+std::optional<ansekai::kem::Pair> ansekai::kem::generate(const std::string &algorithm)
 {
     const Level *level = level_of(algorithm);
     unsigned char coins[2 * MLKEM_SYMBYTES];
@@ -95,7 +95,7 @@ std::optional<anteiku::kem::Pair> anteiku::kem::generate(const std::string &algo
     return result == 0 ? std::optional<Pair>(std::move(pair)) : std::nullopt;
 }
 
-std::optional<std::string> anteiku::kem::decapsulate(const Pair &pair, const std::string &ciphertext)
+std::optional<std::string> ansekai::kem::decapsulate(const Pair &pair, const std::string &ciphertext)
 {
     const Level *level = level_of(pair.algorithm);
 
@@ -114,7 +114,7 @@ std::optional<std::string> anteiku::kem::decapsulate(const Pair &pair, const std
     return secret;
 }
 
-std::optional<std::string> anteiku::kem::derive(const std::string &secret, const std::string &tls_key)
+std::optional<std::string> ansekai::kem::derive(const std::string &secret, const std::string &tls_key)
 {
     std::string key(kKeySize, '\0');
     int result = mbedtls_hkdf(mbedtls_md_info_from_type(MBEDTLS_MD_SHA256), bytes_of(tls_key), tls_key.size(), bytes_of(secret), secret.size(),

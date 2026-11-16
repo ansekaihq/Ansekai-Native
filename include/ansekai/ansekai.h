@@ -1,0 +1,194 @@
+/*
+ * The C API of the Ansekai native SDK, Unity, Unreal, Godot and any other engine wrap this one header.
+ *
+ * Calls never block: each one returns a request id at once and the network work happens on threads of the SDK.
+ * Answers wait in the client until the game calls ansekai_poll, the callbacks then run on the thread that polls,
+ * which is the main thread of the engine. Every string the SDK gives is UTF-8 and lives until the callback returns.
+ */
+#ifndef ANSEKAI_H
+#define ANSEKAI_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#if defined(ANSEKAI_SHARED)
+#if defined(_WIN32)
+#if defined(ANSEKAI_BUILDING)
+#define ANSEKAI_API __declspec(dllexport)
+#else
+#define ANSEKAI_API __declspec(dllimport)
+#endif
+#else
+#define ANSEKAI_API __attribute__((visibility("default")))
+#endif
+#else
+#define ANSEKAI_API
+#endif
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct ansekai_client ansekai_client;
+
+/* What a client starts with, fill it after ansekai_options_init so fields added later keep their defaults */
+typedef struct ansekai_options
+{
+    uint32_t size;            /* sizeof(ansekai_options), set by ansekai_options_init */
+    const char *url;          /* Address of the Ansekai server, like https://play.example.com */
+    const char *game_key;     /* From the SDK page of the panel */
+    const char *storage_path; /* A file where the session and the home of the game stay, NULL keeps them in memory */
+    int timeout_ms;           /* For one call, 10000 by default */
+    int threads;              /* Calls that can wait on the network at once, 3 by default */
+    const char *ca_pem;       /* More roots to trust in PEM, for a server with a certificate of its own */
+    int insecure_tls;         /* 1 skips the certificate check, only for a server on your own machine */
+} ansekai_options;
+
+/* How a call ended, error is NULL when it worked */
+typedef struct ansekai_result
+{
+    uint64_t request;     /* The id the call returned */
+    int status;           /* The HTTP status, 0 when no answer came */
+    const char *error;    /* A code like "not_signed_in", "network_error" or "timeout", NULL on success */
+    int retry_after;      /* Seconds to wait before trying again, set with "rate_limited" */
+    const char *body;     /* The answer as JSON, "null" when there is none */
+    const char *protocol; /* The connection the module asks for, like "websocket", empty when this one is right */
+} ansekai_result;
+
+typedef void (*ansekai_callback)(void *user, const ansekai_result *result);
+
+/* The version of the SDK, like "0.1.0" */
+ANSEKAI_API const char *ansekai_version(void);
+
+/* Fill the options with their defaults */
+ANSEKAI_API void ansekai_options_init(ansekai_options *options);
+
+/* Make a client for one game, NULL when the url or the key is missing, a saved session is read at once */
+ANSEKAI_API ansekai_client *ansekai_create(const ansekai_options *options);
+
+/* Stop the client, waiting calls are dropped without their callbacks, one already on the network ends first, at most timeout_ms */
+ANSEKAI_API void ansekai_destroy(ansekai_client *client);
+
+/* Run the callbacks of the calls that ended, on the thread that calls this, it returns how many ran */
+ANSEKAI_API int ansekai_poll(ansekai_client *client);
+
+/*
+ * Call any method of a module, like "data.set" with {"key":"level","value":3}.
+ * params is a JSON object or NULL, the token of the signed in player goes along by itself.
+ * It returns 0 when the call can't start, the callback then never runs.
+ */
+ANSEKAI_API uint64_t ansekai_call(ansekai_client *client, const char *method, const char *params, ansekai_callback callback, void *user);
+
+/* Create a player and sign them in, the session stays on the device */
+ANSEKAI_API uint64_t ansekai_register(ansekai_client *client, const char *email, const char *password, ansekai_callback callback, void *user);
+
+/* Sign a player in */
+ANSEKAI_API uint64_t ansekai_login(ansekai_client *client, const char *email, const char *password, ansekai_callback callback, void *user);
+
+/* Start without an account, the game must have guests on */
+ANSEKAI_API uint64_t ansekai_guest(ansekai_client *client, ansekai_callback callback, void *user);
+
+/* Give the guest of this device an email and a password, it keeps its id and everything it saved */
+ANSEKAI_API uint64_t ansekai_upgrade(ansekai_client *client, const char *email, const char *password, ansekai_callback callback, void *user);
+
+/* Sign out, the player is gone from this device even when the server can't be reached */
+ANSEKAI_API uint64_t ansekai_logout(ansekai_client *client, ansekai_callback callback, void *user);
+
+/* Ask the server who is signed in, the body is {"player":null} when nobody is */
+ANSEKAI_API uint64_t ansekai_me(ansekai_client *client, ansekai_callback callback, void *user);
+
+/* A value of the Realtime Database that changed, value is JSON and "null" when the path was deleted */
+typedef struct ansekai_change
+{
+    uint64_t subscription; /* The id ansekai_subscribe returned */
+    const char *path;      /* Like "rooms/1" */
+    const char *value;
+    int deleted;
+    int64_t revision; /* Goes up with every change of the path */
+} ansekai_change;
+
+typedef void (*ansekai_change_callback)(void *user, const ansekai_change *change);
+
+/*
+ * Hear what is at a path now and every change at and under it, the empty path hears the whole game.
+ * The client keeps a WebSocket open while anything is heard, connects again by itself and catches up on what it missed.
+ * Changes come through ansekai_poll like answers, it returns the subscription id or 0.
+ */
+ANSEKAI_API uint64_t ansekai_subscribe(ansekai_client *client, const char *path, ansekai_change_callback callback, void *user);
+
+/* Stop hearing, a change that came before still waiting in the client isn't delivered */
+ANSEKAI_API void ansekai_unsubscribe(ansekai_client *client, uint64_t subscription);
+
+/* What happened to a room, its data is JSON */
+typedef enum ansekai_room_event_type
+{
+    ANSEKAI_ROOM_JOINED = 1,  /* {"info", "players"}: the socket is open and the room heard join */
+    ANSEKAI_ROOM_MESSAGE = 2, /* What the code of the room sent with send or broadcast */
+    ANSEKAI_ROOM_STATE = 3,   /* {"set", "removed", "full", "time"}: ansekai_room_state has it already */
+    ANSEKAI_ROOM_CLOSED = 4,  /* {"reason", "result"}: the room ended */
+    ANSEKAI_ROOM_KICKED = 5,  /* The code sent this player out, it can join again */
+    ANSEKAI_ROOM_LOST = 6,    /* The connection dropped without the room ending */
+    ANSEKAI_ROOM_FAILED = 7   /* Joining didn't work, error says why */
+} ansekai_room_event_type;
+
+typedef struct ansekai_room_event
+{
+    uint64_t room; /* The handle ansekai_join returned */
+    int type;      /* An ansekai_room_event_type */
+    const char *data;
+    const char *error; /* Only with ANSEKAI_ROOM_FAILED */
+} ansekai_room_event;
+
+typedef void (*ansekai_room_callback)(void *user, const ansekai_room_event *event);
+
+/*
+ * Wait in line for a room of a template. The answer comes when matching opened one, its body is the room, join it then.
+ * A NULL or empty region takes the region whose server answers this device the fastest. A wait holds one thread of the client.
+ */
+ANSEKAI_API uint64_t ansekai_match(ansekai_client *client, const char *template_name, const char *region, ansekai_callback callback, void *user);
+
+/* Stop every wait in line of this client, those calls end with "aborted" */
+ANSEKAI_API void ansekai_cancel_match(ansekai_client *client);
+
+/*
+ * Join an open room by its id, it returns a handle for the room or 0. Every event of the room goes to the callback through ansekai_poll.
+ * binary 1 speaks the binary format of rooms, smaller and with vectors, 0 speaks JSON.
+ * A vector is {"$v": [x, y, z]} in every JSON the SDK takes and gives, the code of the room sees a vector.
+ */
+ANSEKAI_API uint64_t ansekai_join(ansekai_client *client, const char *room_id, int binary, ansekai_room_callback callback, void *user);
+
+/* Send JSON to the code of the room, it hears it in ansekai.on("message"), the answer says when the room took it */
+ANSEKAI_API uint64_t ansekai_room_send(ansekai_client *client, uint64_t room, const char *message, ansekai_callback callback, void *user);
+
+/* The same without waiting for anything, for inputs of every frame, 0 when the room is gone */
+ANSEKAI_API int ansekai_room_input(ansekai_client *client, uint64_t room, const char *message);
+
+/* Leave the room, its code hears leave and the handle stops working */
+ANSEKAI_API void ansekai_room_leave(ansekai_client *client, uint64_t room);
+
+/* The connection the room uses: "websocket", "webtransport", "tcp" or "udp", NULL for a room that is gone */
+ANSEKAI_API const char *ansekai_room_protocol(ansekai_client *client, uint64_t room);
+
+/* The clock of the room in seconds since 1970, the same as ansekai.room.time() in its code, 0 for a room that is gone */
+ANSEKAI_API double ansekai_room_time(ansekai_client *client, uint64_t room);
+
+/* Seconds a message takes to the room and back, negative before the room measured it */
+ANSEKAI_API double ansekai_room_ping(ansekai_client *client, uint64_t room);
+
+/* Everything the code wrote with ansekai.room.state, as one JSON object, written like ansekai_player */
+ANSEKAI_API size_t ansekai_room_state(ansekai_client *client, uint64_t room, char *buffer, size_t size);
+
+/* The connection the calls of a module use now: "http", "websocket", "webtransport", "tcp" or "udp" */
+ANSEKAI_API const char *ansekai_protocol(ansekai_client *client, const char *module);
+
+/*
+ * The signed in player of this device as JSON, without asking the server.
+ * It writes at most size bytes with the closing zero and returns the size the whole text needs with its zero, 0 when nobody is signed in.
+ */
+ANSEKAI_API size_t ansekai_player(ansekai_client *client, char *buffer, size_t size);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif

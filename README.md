@@ -1,15 +1,15 @@
-# Anteiku native SDK
+# Ansekai native SDK
 
-The C++ core of the engine SDKs. It speaks [the client protocol](../PROTOCOL.md) and shows one C header, `include/anteiku/anteiku.h`, so any engine can wrap it: Unity through P/Invoke, Unreal as a plugin, Godot as a GDExtension, or a game with its own engine directly.
+The C++ core of the engine SDKs. It speaks [the client protocol](../PROTOCOL.md) and shows one C header, `include/ansekai/ansekai.h`, so any engine can wrap it: Unity through P/Invoke, Unreal as a plugin, Godot as a GDExtension, or a game with its own engine directly.
 
 It runs on Windows, macOS, Linux, Android and iOS. TLS comes from Mbed TLS built into the library, with the Mozilla roots inside, so a game checks certificates the same way on every platform and needs nothing installed.
 
 ## Use
 
 ```c
-#include <anteiku/anteiku.h>
+#include <ansekai/ansekai.h>
 
-static void signed_in(void *user, const anteiku_result *result)
+static void signed_in(void *user, const ansekai_result *result)
 {
     if (result->error) {
         printf("login failed: %s\n", result->error); /* like "invalid_credentials" or "network_error" */
@@ -19,75 +19,75 @@ static void signed_in(void *user, const anteiku_result *result)
     printf("signed in: %s\n", result->body);
 }
 
-anteiku_options options;
-anteiku_options_init(&options);
+ansekai_options options;
+ansekai_options_init(&options);
 options.url = "https://play.example.com";
 options.game_key = "key from the SDK page of the panel";
-options.storage_path = "<a folder of the game>/anteiku.json";
+options.storage_path = "<a folder of the game>/ansekai.json";
 
-anteiku_client *client = anteiku_create(&options);
+ansekai_client *client = ansekai_create(&options);
 
-anteiku_login(client, "player@example.com", "a good password", signed_in, NULL);
-anteiku_call(client, "data.set", "{\"key\":\"level\",\"value\":3}", NULL, NULL);
+ansekai_login(client, "player@example.com", "a good password", signed_in, NULL);
+ansekai_call(client, "data.set", "{\"key\":\"level\",\"value\":3}", NULL, NULL);
 
 /* Every frame, on the main thread */
-anteiku_poll(client);
+ansekai_poll(client);
 
 /* When the game closes */
-anteiku_destroy(client);
+ansekai_destroy(client);
 ```
 
-Calls never block. Each one returns a request id and the network work happens on threads of the SDK, `threads` of them, 3 by default. The callbacks run inside `anteiku_poll`, on the thread that calls it, so an engine calls it once a frame on its main thread and touches its scene from the callbacks safely. The strings of a result live until the callback returns, copy what you keep.
+Calls never block. Each one returns a request id and the network work happens on threads of the SDK, `threads` of them, 3 by default. The callbacks run inside `ansekai_poll`, on the thread that calls it, so an engine calls it once a frame on its main thread and touches its scene from the callbacks safely. The strings of a result live until the callback returns, copy what you keep.
 
-`anteiku_call` reaches every method of the protocol with its JSON parameters. Auth has its own functions too because the session belongs to the core: it is saved in `storage_path` and read back on the next run, the token goes with every call, and a session the server ended is gone from the device. Without `storage_path` the session lives in memory until the client is destroyed.
+`ansekai_call` reaches every method of the protocol with its JSON parameters. Auth has its own functions too because the session belongs to the core: it is saved in `storage_path` and read back on the next run, the token goes with every call, and a session the server ended is gone from the device. Without `storage_path` the session lives in memory until the client is destroyed.
 
 ### Hearing changes
 
 ```c
-static void changed(void *user, const anteiku_change *change)
+static void changed(void *user, const ansekai_change *change)
 {
     printf("%s is now %s\n", change->path, change->deleted ? "gone" : change->value);
 }
 
-uint64_t rooms = anteiku_subscribe(client, "rooms", changed, NULL);
+uint64_t rooms = ansekai_subscribe(client, "rooms", changed, NULL);
 /* ... */
-anteiku_unsubscribe(client, rooms);
+ansekai_unsubscribe(client, rooms);
 ```
 
-What is at the path comes first, then every change at and under it. The client keeps a WebSocket open while anything is heard, opens it again after a drop, finds what it missed with a ping every 20 seconds and drops a change it already saw. Changes come through `anteiku_poll` like answers.
+What is at the path comes first, then every change at and under it. The client keeps a WebSocket open while anything is heard, opens it again after a drop, finds what it missed with a ping every 20 seconds and drops a change it already saw. Changes come through `ansekai_poll` like answers.
 
 A module whose settings ask for a WebSocket moves there by itself: its first call goes over HTTP, the server names the socket and the next calls take it.
 
 ### Rooms
 
 ```c
-static void in_room(void *user, const anteiku_room_event *event)
+static void in_room(void *user, const ansekai_room_event *event)
 {
-    if (event->type == ANTEIKU_ROOM_STATE) {
-        /* event->data is what changed, anteiku_room_state gives everything */
+    if (event->type == ANSEKAI_ROOM_STATE) {
+        /* event->data is what changed, ansekai_room_state gives everything */
     }
 }
 
-static void matched(void *user, const anteiku_result *result)
+static void matched(void *user, const ansekai_result *result)
 {
-    /* result->body is the room, its "id" goes to anteiku_join */
-    *(uint64_t *)user = anteiku_join(client, "<id of the room>", 1, in_room, NULL);
+    /* result->body is the room, its "id" goes to ansekai_join */
+    *(uint64_t *)user = ansekai_join(client, "<id of the room>", 1, in_room, NULL);
 }
 
-anteiku_match(client, "duel", NULL, matched, &room);
+ansekai_match(client, "duel", NULL, matched, &room);
 
 /* Every frame */
-anteiku_room_input(client, room, "{\"move\":{\"$v\":[0,0,1]},\"at\":12.5}");
-double now = anteiku_room_time(client, room);
+ansekai_room_input(client, room, "{\"move\":{\"$v\":[0,0,1]},\"at\":12.5}");
+double now = ansekai_room_time(client, room);
 ```
 
-`anteiku_match` waits in line until matching opens a room, a NULL region takes the closest one, `anteiku_cancel_match` stops waiting. A match holds one of the threads of the client while it waits. `anteiku_join` returns a handle at once, the room says `ANTEIKU_ROOM_JOINED` or `ANTEIKU_ROOM_FAILED` through `anteiku_poll`, then its messages, state changes and how it ended.
+`ansekai_match` waits in line until matching opens a room, a NULL region takes the closest one, `ansekai_cancel_match` stops waiting. A match holds one of the threads of the client while it waits. `ansekai_join` returns a handle at once, the room says `ANSEKAI_ROOM_JOINED` or `ANSEKAI_ROOM_FAILED` through `ansekai_poll`, then its messages, state changes and how it ended.
 
-The binary format is smaller and carries vectors, the JSON one is easier to read. A vector is `{"$v": [x, y, z]}` in every JSON the SDK takes and gives. `anteiku_room_time` is the clock of the room, the same as `anteiku.room.time()` in its code, learned from its pings: draw others a little behind it and send that moment with a shot, the room rewinds to it. `anteiku_room_ping` is the round trip in seconds.
+The binary format is smaller and carries vectors, the JSON one is easier to read. A vector is `{"$v": [x, y, z]}` in every JSON the SDK takes and gives. `ansekai_room_time` is the clock of the room, the same as `ansekai.room.time()` in its code, learned from its pings: draw others a little behind it and send that moment with a shot, the room rewinds to it. `ansekai_room_ping` is the round trip in seconds.
 
-A room whose template asks for TCP, UDP or WebTransport is joined over it when the server is `https`, a network that blocks it falls back to the WebSocket every room has. WebTransport carries only the binary format, a room joined in JSON takes the WebSocket. `anteiku_room_protocol` says which one a room uses.
+A room whose template asks for TCP, UDP or WebTransport is joined over it when the server is `https`, a network that blocks it falls back to the WebSocket every room has. WebTransport carries only the binary format, a room joined in JSON takes the WebSocket. `ansekai_room_protocol` says which one a room uses.
 
-`anteiku_destroy` drops calls that are still waiting. A call already on the network finishes first, it waits at most `timeout_ms`.
+`ansekai_destroy` drops calls that are still waiting. A call already on the network finishes first, it waits at most `timeout_ms`.
 
 ### Where the session file goes
 
@@ -107,7 +107,7 @@ A server with a certificate it made itself is trusted with `ca_pem`, the certifi
 
 ## Build
 
-CMake 3.24 or newer and a C++20 compiler. Mbed TLS 3.6, mlkem-native 2.0, ngtcp2, nghttp3, picotls and nlohmann/json come by themselves. The three levels of ML-KEM are built in one file under the prefix `anteiku_mlkem` and never leave the library, their randomness comes from Mbed TLS.
+CMake 3.24 or newer and a C++20 compiler. Mbed TLS 3.6, mlkem-native 2.0, ngtcp2, nghttp3, picotls and nlohmann/json come by themselves. The three levels of ML-KEM are built in one file under the prefix `ansekai_mlkem` and never leave the library, their randomness comes from Mbed TLS.
 
 WebTransport is QUIC from ngtcp2 and HTTP/3 from nghttp3, both plain C that never touch a socket, the SDK hands them its UDP packets. The TLS 1.3 of QUIC is picotls with its Mbed TLS backend, so there is one crypto library inside and no OpenSSL. The QUIC glue of ngtcp2 for picotls names its OpenSSL backend, CMake writes a copy with the names of the Mbed TLS one. The certificate is checked by Mbed TLS against the same roots as HTTPS.
 
@@ -116,16 +116,16 @@ cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build
 ```
 
-That gives a shared library: `libanteiku.so`, `libanteiku.dylib` or `anteiku.dll`. Only the `anteiku_*` functions leave it, the Mbed TLS inside never meets the one of an engine like Godot. `-DANTEIKU_SHARED=OFF` builds a static library.
+That gives a shared library: `libansekai.so`, `libansekai.dylib` or `ansekai.dll`. Only the `ansekai_*` functions leave it, the Mbed TLS inside never meets the one of an engine like Godot. `-DANSEKAI_SHARED=OFF` builds a static library.
 
 | Platform | Configure |
 | --- | --- |
 | Windows | `cmake -S . -B build -G "Visual Studio 17 2022" -A x64` |
 | macOS | `cmake -S . -B build -G Ninja -DCMAKE_OSX_ARCHITECTURES="arm64;x86_64"` |
 | Android | `cmake -S . -B build -G Ninja -DCMAKE_TOOLCHAIN_FILE=$ANDROID_NDK/build/cmake/android.toolchain.cmake -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=24` |
-| iOS | `cmake -S . -B build -G Xcode -DCMAKE_SYSTEM_NAME=iOS -DANTEIKU_SHARED=OFF -DANTEIKU_EXAMPLES=OFF` |
+| iOS | `cmake -S . -B build -G Xcode -DCMAKE_SYSTEM_NAME=iOS -DANSEKAI_SHARED=OFF -DANSEKAI_EXAMPLES=OFF` |
 
-`examples/` holds the programs the end to end tests of the backend run when they are built: `anteiku_smoke` for a whole session over HTTP and TLS, `anteiku_links` for modules over TCP and UDP with every cipher and over WebTransport, `anteiku_rooms` for rooms in both formats and on every connection, and `anteiku_live` for a subscription that comes back after the server cut its socket, and `anteiku_siv` for AES-GCM-SIV against vectors of another implementation.
+`examples/` holds the programs the end to end tests of the backend run when they are built: `ansekai_smoke` for a whole session over HTTP and TLS, `ansekai_links` for modules over TCP and UDP with every cipher and over WebTransport, `ansekai_rooms` for rooms in both formats and on every connection, and `ansekai_live` for a subscription that comes back after the server cut its socket, and `ansekai_siv` for AES-GCM-SIV against vectors of another implementation.
 
 Mbed TLS has no AES-GCM-SIV, `src/siv.cpp` builds it from AES of Mbed TLS as RFC 8452 says, with POLYVAL through the GHASH field like its appendix A. Its multiplication takes the same time for every bit.
 
@@ -141,4 +141,4 @@ Mbed TLS has no AES-GCM-SIV, `src/siv.cpp` builds it from AES of Mbed TLS as RFC
 | ML-KEM 512, 768 and 1024 key exchange on top of TLS | Done |
 | WebTransport for modules and rooms, over HTTP/3 and QUIC | Done |
 
-A module whose TCP, UDP or WebTransport can't be reached takes the WebSocket. `result->protocol` names the connection a module wants and `anteiku_protocol` the one in use.
+A module whose TCP, UDP or WebTransport can't be reached takes the WebSocket. `result->protocol` names the connection a module wants and `ansekai_protocol` the one in use.

@@ -9,7 +9,7 @@
 
 #include <string>
 
-namespace anteiku::tls
+namespace ansekai::tls
 {
     // What every TLS connection of one client shares: the roots it trusts and its random numbers
     class Config
@@ -73,4 +73,4 @@ namespace anteiku::tls
 
     // Set up Mbed TLS for the process once: its locks and its crypto
     void start();
-} // namespace anteiku::tls
+} // namespace ansekai::tls

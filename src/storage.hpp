@@ -5,7 +5,7 @@
 #include <mutex>
 #include <string>
 
-namespace anteiku
+namespace ansekai
 {
     // What stays on the device between runs of the game: the session and the server that holds the game
     class Storage
@@ -26,4 +26,4 @@ namespace anteiku
         nlohmann::json values_ = nlohmann::json::object();
         std::mutex mutex_;
     };
-} // namespace anteiku
+} // namespace ansekai

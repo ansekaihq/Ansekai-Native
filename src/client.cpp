@@ -12,8 +12,8 @@
 /**
  * Usings
  */
-using anteiku::Client;
-using anteiku::Result;
+using ansekai::Client;
+using ansekai::Result;
 using json = nlohmann::json;
 
 /**
@@ -356,7 +356,7 @@ std::string Client::protocol_of(const std::string &module)
     return lane != lanes_.end() && lane->second.road && lane->second.road->alive() ? lane->second.road->protocol() : "http";
 }
 
-anteiku::Realtime &Client::realtime()
+ansekai::Realtime &Client::realtime()
 {
     return *realtime_;
 }
@@ -380,7 +380,7 @@ void Client::later(std::function<void()> callback)
     finished_.push_back(std::move(callback));
 }
 
-const anteiku::tls::Config &Client::tls() const
+const ansekai::tls::Config &Client::tls() const
 {
     return tls_;
 }
@@ -590,7 +590,7 @@ Result Client::request(http::Pool &pool, const std::string &verb, const std::str
         url = home_;
     }
 
-    http::Request request{verb, path, {{"X-Anteiku-Key", options_.game_key}}, ""};
+    http::Request request{verb, path, {{"X-Ansekai-Key", options_.game_key}}, ""};
 
     if (body)
     {
@@ -620,10 +620,10 @@ Result Client::request(http::Pool &pool, const std::string &verb, const std::str
 
     Result result;
     json answer = json::parse(response->body, nullptr, false);
-    auto protocol = response->header("x-anteiku-protocol");
+    auto protocol = response->header("x-ansekai-protocol");
 
     result.status = response->status;
-    result.lane = response->header("x-anteiku-lane");
+    result.lane = response->header("x-ansekai-lane");
 
     if (protocol == "http" || protocol == "websocket" || protocol == "webtransport" || protocol == "tcp" || protocol == "udp")
     {
@@ -693,7 +693,7 @@ Result Client::over_road(Road &road, const std::string &method, const json &para
     return result;
 }
 
-std::shared_ptr<anteiku::Road> Client::road_of(const std::string &key)
+std::shared_ptr<ansekai::Road> Client::road_of(const std::string &key)
 {
     std::shared_ptr<Road> dead;
     std::shared_ptr<Road> road;
@@ -730,7 +730,7 @@ std::shared_ptr<anteiku::Road> Client::road_of(const std::string &key)
 
 // A key over TLS for a TCP or UDP link, then the link itself to the same host
 // With ML-KEM the public key of a fresh pair goes along, a server that wants one the client didn't know about says which, once
-std::shared_ptr<anteiku::link::Link> Client::open_link(http::Pool &pool, const http::Url &url, const std::string &path, json body, bool udp, std::string &exchange, std::string &error)
+std::shared_ptr<ansekai::link::Link> Client::open_link(http::Pool &pool, const http::Url &url, const std::string &path, json body, bool udp, std::string &exchange, std::string &error)
 {
     std::optional<kem::Pair> pair;
     json answer;
@@ -748,7 +748,7 @@ std::shared_ptr<anteiku::link::Link> Client::open_link(http::Pool &pool, const h
             body["publicKey"] = hex_of(pair->public_key);
         }
 
-        http::Request request{"POST", path, {{"X-Anteiku-Key", options_.game_key}, {"Content-Type", "application/json"}}, body.dump()};
+        http::Request request{"POST", path, {{"X-Ansekai-Key", options_.game_key}, {"Content-Type", "application/json"}}, body.dump()};
         auto response = pool.send(url, request, error);
 
         answer = response ? json::parse(response->body, nullptr, false) : json();
@@ -811,7 +811,7 @@ int Client::webtransport_port(http::Pool &pool, const http::Url &url)
     }
 
     std::string error;
-    auto response = pool.send(url, http::Request{"GET", "/api/link/webtransport", {{"X-Anteiku-Key", options_.game_key}}, ""}, error);
+    auto response = pool.send(url, http::Request{"GET", "/api/link/webtransport", {{"X-Ansekai-Key", options_.game_key}}, ""}, error);
 
     if (!response)
     {
@@ -828,7 +828,7 @@ int Client::webtransport_port(http::Pool &pool, const http::Url &url)
 }
 
 // A session over QUIC, a network that lets none through moves this client to the WebSocket for good like a browser without WebTransport
-std::shared_ptr<anteiku::wt::Transport> Client::open_webtransport(const http::Url &url, int port, const std::string &target)
+std::shared_ptr<ansekai::wt::Transport> Client::open_webtransport(const http::Url &url, int port, const std::string &target)
 {
     auto transport = std::make_shared<wt::Transport>(tls_, timeout_ms());
     std::string error;
@@ -847,7 +847,7 @@ std::shared_ptr<anteiku::wt::Transport> Client::open_webtransport(const http::Ur
 }
 
 // Open the road a module asks for at the home of the game: TCP or UDP with a key over TLS, a WebSocket otherwise or when those fail
-std::shared_ptr<anteiku::Road> Client::open_lane(http::Pool &pool, const std::string &key, const std::string &protocol)
+std::shared_ptr<ansekai::Road> Client::open_lane(http::Pool &pool, const std::string &key, const std::string &protocol)
 {
     {
         std::lock_guard lock(lanes_mutex_);
@@ -1059,7 +1059,7 @@ void Client::locate(http::Pool &pool)
     }
 
     std::string error;
-    auto response = pool.send(origin, {"GET", "/api/network/home", {{"X-Anteiku-Key", options_.game_key}}, ""}, error);
+    auto response = pool.send(origin, {"GET", "/api/network/home", {{"X-Ansekai-Key", options_.game_key}}, ""}, error);
     json answer = response && response->status == 200 ? json::parse(response->body, nullptr, false) : json();
     auto home = http::Url::parse(text_of(answer.is_object() ? answer : json::object(), "home"));
 
@@ -1498,7 +1498,7 @@ uint64_t Client::join(const std::string &room_id, bool binary, RoomListener list
     return handle;
 }
 
-std::shared_ptr<anteiku::Room> Client::room(uint64_t handle)
+std::shared_ptr<ansekai::Room> Client::room(uint64_t handle)
 {
     std::lock_guard lock(rooms_mutex_);
     auto found = rooms_.find(handle);

@@ -1,12 +1,12 @@
 /*
  * A whole session through the C API against a real server, the end to end tests run it.
  *
- * anteiku_smoke <url> <game key> <email> <password> <storage file> [ca pem file or -] [insecure 0 or 1] [untrusted]
+ * ansekai_smoke <url> <game key> <email> <password> <storage file> [ca pem file or -] [insecure 0 or 1] [untrusted]
  *
  * With "untrusted" it only checks that a server whose certificate isn't trusted is refused.
  * It prints "ok" and returns 0, or prints the step that failed and returns 1.
  */
-#include <anteiku/anteiku.h>
+#include <ansekai/ansekai.h>
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -40,7 +40,7 @@ typedef struct changes
     char value[1024];
 } changes;
 
-static void changed(void *user, const anteiku_change *change)
+static void changed(void *user, const ansekai_change *change)
 {
     changes *out = (changes *)user;
 
@@ -50,11 +50,11 @@ static void changed(void *user, const anteiku_change *change)
 }
 
 /* Poll until a change with this value came, or the time ran out */
-static int wait_change(anteiku_client *client, changes *seen, const char *value, int ms)
+static int wait_change(ansekai_client *client, changes *seen, const char *value, int ms)
 {
     for (int round = 0; round < ms / 5; round++)
     {
-        anteiku_poll(client);
+        ansekai_poll(client);
 
         if (strcmp(seen->value, value) == 0)
         {
@@ -67,7 +67,7 @@ static int wait_change(anteiku_client *client, changes *seen, const char *value,
     return 0;
 }
 
-static void heard(void *user, const anteiku_result *result)
+static void heard(void *user, const ansekai_result *result)
 {
     answer *out = (answer *)user;
 
@@ -78,11 +78,11 @@ static void heard(void *user, const anteiku_result *result)
 }
 
 /* Poll like a game loop until the answer comes, at most 20 seconds */
-static int wait_for(anteiku_client *client, answer *out)
+static int wait_for(ansekai_client *client, answer *out)
 {
     for (int round = 0; round < 4000 && !out->done; round++)
     {
-        anteiku_poll(client);
+        ansekai_poll(client);
 
         if (!out->done)
         {
@@ -122,11 +122,11 @@ static char *read_file(const char *path)
     return text;
 }
 
-static anteiku_client *open_client(char **argv, int argc, const char *ca)
+static ansekai_client *open_client(char **argv, int argc, const char *ca)
 {
-    anteiku_options options;
+    ansekai_options options;
 
-    anteiku_options_init(&options);
+    ansekai_options_init(&options);
     options.url = argv[1];
     options.game_key = argv[2];
     options.storage_path = argv[5];
@@ -134,7 +134,7 @@ static anteiku_client *open_client(char **argv, int argc, const char *ca)
     options.ca_pem = ca;
     options.insecure_tls = argc > 7 && strcmp(argv[7], "1") == 0;
 
-    return anteiku_create(&options);
+    return ansekai_create(&options);
 }
 
 #define CALL(step, start)                                                                                                                            \
@@ -151,12 +151,12 @@ int main(int argc, char **argv)
 {
     if (argc < 6)
     {
-        printf("usage: anteiku_smoke <url> <game key> <email> <password> <storage file> [ca pem file or -] [insecure 0 or 1] [untrusted]\n");
+        printf("usage: ansekai_smoke <url> <game key> <email> <password> <storage file> [ca pem file or -] [insecure 0 or 1] [untrusted]\n");
         return 2;
     }
 
     char *ca = argc > 6 && strcmp(argv[6], "-") != 0 ? read_file(argv[6]) : NULL;
-    anteiku_client *client = open_client(argv, argc, ca);
+    ansekai_client *client = open_client(argv, argc, ca);
     answer out;
     char player[1024];
 
@@ -170,115 +170,115 @@ int main(int argc, char **argv)
     /* A server whose certificate nobody vouches for is refused before anything is sent */
     if (argc > 8 && strcmp(argv[8], "untrusted") == 0)
     {
-        CALL("untrusted", anteiku_me(client, heard, &out));
+        CALL("untrusted", ansekai_me(client, heard, &out));
 
         if (strcmp(out.body, "{\"player\":null}") != 0)
         {
             return failed("untrusted needs no call without a session", &out);
         }
 
-        CALL("untrusted", anteiku_login(client, argv[3], argv[4], heard, &out));
+        CALL("untrusted", ansekai_login(client, argv[3], argv[4], heard, &out));
 
         if (strcmp(out.error, "certificate_error") != 0)
         {
             return failed("untrusted", &out);
         }
 
-        anteiku_destroy(client);
+        ansekai_destroy(client);
         printf("ok\n");
         return 0;
     }
 
-    if (anteiku_player(client, player, sizeof(player)) != 0)
+    if (ansekai_player(client, player, sizeof(player)) != 0)
     {
         return failed("nobody at the start", NULL);
     }
 
-    CALL("me before", anteiku_me(client, heard, &out));
+    CALL("me before", ansekai_me(client, heard, &out));
 
     if (out.error[0] || strcmp(out.body, "{\"player\":null}") != 0)
     {
         return failed("me before", &out);
     }
 
-    CALL("register", anteiku_register(client, argv[3], argv[4], heard, &out));
+    CALL("register", ansekai_register(client, argv[3], argv[4], heard, &out));
 
-    if (out.error[0] || anteiku_player(client, player, sizeof(player)) == 0 || !strstr(player, argv[3]))
+    if (out.error[0] || ansekai_player(client, player, sizeof(player)) == 0 || !strstr(player, argv[3]))
     {
         return failed("register", &out);
     }
 
-    CALL("data.set", anteiku_call(client, "data.set", "{\"key\":\"level\",\"value\":3}", heard, &out));
+    CALL("data.set", ansekai_call(client, "data.set", "{\"key\":\"level\",\"value\":3}", heard, &out));
 
     if (out.error[0] || !strstr(out.body, "\"value\":3"))
     {
         return failed("data.set", &out);
     }
 
-    CALL("data.get", anteiku_call(client, "data.get", "{\"key\":\"level\"}", heard, &out));
+    CALL("data.get", ansekai_call(client, "data.get", "{\"key\":\"level\"}", heard, &out));
 
     if (out.error[0] || !strstr(out.body, "\"value\":3"))
     {
         return failed("data.get", &out);
     }
 
-    CALL("missing key", anteiku_call(client, "data.get", "{\"key\":\"nothing\"}", heard, &out));
+    CALL("missing key", ansekai_call(client, "data.get", "{\"key\":\"nothing\"}", heard, &out));
 
     if (strcmp(out.error, "key_not_found") != 0 || out.status != 404)
     {
         return failed("missing key", &out);
     }
 
-    CALL("unknown method", anteiku_call(client, "nothing.here", NULL, heard, &out));
+    CALL("unknown method", ansekai_call(client, "nothing.here", NULL, heard, &out));
 
     if (strcmp(out.error, "unknown_method") != 0)
     {
         return failed("unknown method", &out);
     }
 
-    if (anteiku_call(client, "data.get", "[1, 2", heard, &out) != 0)
+    if (ansekai_call(client, "data.get", "[1, 2", heard, &out) != 0)
     {
         return failed("broken params are refused", NULL);
     }
 
     /* A new run of the game finds the session in the file */
-    anteiku_destroy(client);
+    ansekai_destroy(client);
     client = open_client(argv, argc, ca);
 
-    if (!client || anteiku_player(client, player, sizeof(player)) == 0 || !strstr(player, argv[3]))
+    if (!client || ansekai_player(client, player, sizeof(player)) == 0 || !strstr(player, argv[3]))
     {
         return failed("session kept", NULL);
     }
 
-    CALL("me after", anteiku_me(client, heard, &out));
+    CALL("me after", ansekai_me(client, heard, &out));
 
     if (out.error[0] || !strstr(out.body, argv[3]))
     {
         return failed("me after", &out);
     }
 
-    CALL("logout", anteiku_logout(client, heard, &out));
+    CALL("logout", ansekai_logout(client, heard, &out));
 
-    if (out.error[0] || anteiku_player(client, player, sizeof(player)) != 0)
+    if (out.error[0] || ansekai_player(client, player, sizeof(player)) != 0)
     {
         return failed("logout", &out);
     }
 
-    CALL("data without a player", anteiku_call(client, "data.get", "{\"key\":\"level\"}", heard, &out));
+    CALL("data without a player", ansekai_call(client, "data.get", "{\"key\":\"level\"}", heard, &out));
 
     if (strcmp(out.error, "not_signed_in") != 0)
     {
         return failed("data without a player", &out);
     }
 
-    CALL("login", anteiku_login(client, argv[3], argv[4], heard, &out));
+    CALL("login", ansekai_login(client, argv[3], argv[4], heard, &out));
 
     if (out.error[0])
     {
         return failed("login", &out);
     }
 
-    CALL("data after login", anteiku_call(client, "data.get", "{\"key\":\"level\"}", heard, &out));
+    CALL("data after login", ansekai_call(client, "data.get", "{\"key\":\"level\"}", heard, &out));
 
     if (out.error[0] || !strstr(out.body, "\"value\":3"))
     {
@@ -288,7 +288,7 @@ int main(int argc, char **argv)
     /* The data module asks for a WebSocket, its next calls move there by themselves */
     for (int round = 0; round < 3; round++)
     {
-        CALL("data on the way to a socket", anteiku_call(client, "data.get", "{\"key\":\"level\"}", heard, &out));
+        CALL("data on the way to a socket", ansekai_call(client, "data.get", "{\"key\":\"level\"}", heard, &out));
 
         if (out.error[0] || !strstr(out.body, "\"value\":3"))
         {
@@ -298,7 +298,7 @@ int main(int argc, char **argv)
         pause_ms(100);
     }
 
-    if (strcmp(anteiku_protocol(client, "data"), "websocket") != 0)
+    if (strcmp(ansekai_protocol(client, "data"), "websocket") != 0)
     {
         return failed("data moved to a socket", NULL);
     }
@@ -306,21 +306,21 @@ int main(int argc, char **argv)
     /* What is at a path now comes first, then every change by itself */
     changes seen = {0};
 
-    CALL("realtime.set", anteiku_call(client, "realtime.set", "{\"path\":\"rooms/1\",\"value\":1}", heard, &out));
+    CALL("realtime.set", ansekai_call(client, "realtime.set", "{\"path\":\"rooms/1\",\"value\":1}", heard, &out));
 
     if (out.error[0])
     {
         return failed("realtime.set", &out);
     }
 
-    uint64_t subscription = anteiku_subscribe(client, "rooms", changed, &seen);
+    uint64_t subscription = ansekai_subscribe(client, "rooms", changed, &seen);
 
     if (subscription == 0 || !wait_change(client, &seen, "1", 10000) || strcmp(seen.path, "rooms/1") != 0)
     {
         return failed("snapshot", NULL);
     }
 
-    CALL("change", anteiku_call(client, "realtime.set", "{\"path\":\"rooms/1\",\"value\":{\"open\":true}}", heard, &out));
+    CALL("change", ansekai_call(client, "realtime.set", "{\"path\":\"rooms/1\",\"value\":{\"open\":true}}", heard, &out));
 
     if (out.error[0] || !wait_change(client, &seen, "{\"open\":true}", 10000))
     {
@@ -328,28 +328,28 @@ int main(int argc, char **argv)
         return failed("change pushed", &out);
     }
 
-    if (strcmp(anteiku_protocol(client, "realtime"), "websocket") != 0)
+    if (strcmp(ansekai_protocol(client, "realtime"), "websocket") != 0)
     {
         return failed("realtime hears on a socket", NULL);
     }
 
     /* After unsubscribe nothing comes anymore */
-    anteiku_unsubscribe(client, subscription);
-    CALL("change unheard", anteiku_call(client, "realtime.set", "{\"path\":\"rooms/1\",\"value\":3}", heard, &out));
+    ansekai_unsubscribe(client, subscription);
+    CALL("change unheard", ansekai_call(client, "realtime.set", "{\"path\":\"rooms/1\",\"value\":3}", heard, &out));
 
     if (out.error[0] || wait_change(client, &seen, "3", 1500))
     {
         return failed("change unheard", &out);
     }
 
-    CALL("wrong password", anteiku_login(client, argv[3], "not the password", heard, &out));
+    CALL("wrong password", ansekai_login(client, argv[3], "not the password", heard, &out));
 
     if (out.status != 401 || out.error[0] == '\0')
     {
         return failed("wrong password", &out);
     }
 
-    anteiku_destroy(client);
+    ansekai_destroy(client);
     free(ca);
     printf("ok\n");
     return 0;

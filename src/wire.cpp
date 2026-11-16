@@ -6,8 +6,8 @@
 /**
  * Usings
  */
-using anteiku::wire::Reader;
-using anteiku::wire::Writer;
+using ansekai::wire::Reader;
+using ansekai::wire::Writer;
 using json = nlohmann::json;
 
 /**
@@ -68,7 +68,7 @@ namespace
     }
 } // namespace
 
-bool anteiku::wire::is_vector(const json &value)
+bool ansekai::wire::is_vector(const json &value)
 {
     if (!value.is_object() || value.size() != 1 || !value.contains("$v"))
     {

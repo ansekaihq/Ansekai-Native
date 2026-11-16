@@ -5,8 +5,8 @@
 #ifndef MLK_CONFIG_H
 #define MLK_CONFIG_H
 
-/* All three levels in one build, each under anteiku_mlkem512_, anteiku_mlkem768_ or anteiku_mlkem1024_ */
-#define MLK_CONFIG_NAMESPACE_PREFIX anteiku_mlkem
+/* All three levels in one build, each under ansekai_mlkem512_, ansekai_mlkem768_ or ansekai_mlkem1024_ */
+#define MLK_CONFIG_NAMESPACE_PREFIX ansekai_mlkem
 #define MLK_CONFIG_MULTILEVEL_BUILD
 
 /* Only the functions that take their randomness from the caller, the SDK draws it from Mbed TLS on every platform */

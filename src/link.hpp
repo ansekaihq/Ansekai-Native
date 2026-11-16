@@ -21,7 +21,7 @@
 #include <thread>
 
 // TCP and UDP Self: a key that came over TLS seals every packet, the server only opens what this key sealed
-namespace anteiku::link
+namespace ansekai::link
 {
     // What the server gave for one connection: who it is, the key and where to send
     struct Session
@@ -134,4 +134,4 @@ namespace anteiku::link
         std::map<uint32_t, std::optional<std::string>> replies_;
         uint32_t next_id_ = 1;
     };
-} // namespace anteiku::link
+} // namespace ansekai::link

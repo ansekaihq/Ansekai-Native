@@ -1,12 +1,12 @@
 /*
  * Modules over TCP and UDP through the C API, the end to end tests run it.
  *
- * anteiku_links <url> <game key> <email> <password> <ca pem file or -> <protocol>
+ * ansekai_links <url> <game key> <email> <password> <ca pem file or -> <protocol>
  *
  * The data and realtime modules of the game ask for the protocol, tcp, udp or webtransport, rooms is a shared path.
  * It prints "ok" and returns 0, or prints the step that failed and returns 1.
  */
-#include <anteiku/anteiku.h>
+#include <ansekai/ansekai.h>
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -33,10 +33,10 @@ typedef struct answer
     char body[16384];
 } answer;
 
-static anteiku_client *client;
+static ansekai_client *client;
 static char last[256];
 
-static void heard(void *user, const anteiku_result *result)
+static void heard(void *user, const ansekai_result *result)
 {
     answer *out = (answer *)user;
 
@@ -46,7 +46,7 @@ static void heard(void *user, const anteiku_result *result)
     snprintf(out->body, sizeof(out->body), "%s", result->body);
 }
 
-static void changed(void *user, const anteiku_change *change)
+static void changed(void *user, const ansekai_change *change)
 {
     (void)user;
     snprintf(last, sizeof(last), "%s", change->value);
@@ -56,14 +56,14 @@ static int call(const char *method, const char *params, answer *out)
 {
     memset(out, 0, sizeof(*out));
 
-    if (!anteiku_call(client, method, params, heard, out))
+    if (!ansekai_call(client, method, params, heard, out))
     {
         return 0;
     }
 
     for (int waited = 0; waited < 15000 && !out->done; waited += 5)
     {
-        anteiku_poll(client);
+        ansekai_poll(client);
         pause_ms(5);
     }
 
@@ -74,7 +74,7 @@ static int wait_change(const char *value, int ms)
 {
     for (int waited = 0; waited < ms; waited += 5)
     {
-        anteiku_poll(client);
+        ansekai_poll(client);
 
         if (strcmp(last, value) == 0)
         {
@@ -120,21 +120,21 @@ int main(int argc, char **argv)
 {
     if (argc < 7)
     {
-        printf("usage: anteiku_links <url> <game key> <email> <password> <ca pem file or -> <protocol>\n");
+        printf("usage: ansekai_links <url> <game key> <email> <password> <ca pem file or -> <protocol>\n");
         return 2;
     }
 
     const char *wanted = argv[6];
     char *ca = strcmp(argv[5], "-") != 0 ? read_file(argv[5]) : NULL;
-    anteiku_options options;
+    ansekai_options options;
     answer out;
 
-    anteiku_options_init(&options);
+    ansekai_options_init(&options);
     options.url = argv[1];
     options.game_key = argv[2];
     options.ca_pem = ca;
     options.timeout_ms = 5000;
-    client = anteiku_create(&options);
+    client = ansekai_create(&options);
 
     if (!client)
     {
@@ -151,7 +151,7 @@ int main(int argc, char **argv)
     }
 
     /* The first call goes over HTTP, the server names the protocol and the next ones take it */
-    for (int round = 0; round < 20 && strcmp(anteiku_protocol(client, "data"), wanted) != 0; round++)
+    for (int round = 0; round < 20 && strcmp(ansekai_protocol(client, "data"), wanted) != 0; round++)
     {
         if (!call("data.set", "{\"key\":\"level\",\"value\":3}", &out))
         {
@@ -161,9 +161,9 @@ int main(int argc, char **argv)
         pause_ms(100);
     }
 
-    if (strcmp(anteiku_protocol(client, "data"), wanted) != 0)
+    if (strcmp(ansekai_protocol(client, "data"), wanted) != 0)
     {
-        return failed("data moved", anteiku_protocol(client, "data"));
+        return failed("data moved", ansekai_protocol(client, "data"));
     }
 
     for (int round = 0; round < 5; round++)
@@ -174,7 +174,7 @@ int main(int argc, char **argv)
         }
     }
 
-    if (!call("data.get", "{\"key\":\"count\"}", &out) || !strstr(out.body, "\"value\":5") || strcmp(anteiku_protocol(client, "data"), wanted) != 0)
+    if (!call("data.get", "{\"key\":\"count\"}", &out) || !strstr(out.body, "\"value\":5") || strcmp(ansekai_protocol(client, "data"), wanted) != 0)
     {
         return failed("data.get on the link", out.error[0] ? out.error : out.body);
     }
@@ -197,7 +197,7 @@ int main(int argc, char **argv)
         return failed("realtime.set", out.error);
     }
 
-    if (!anteiku_subscribe(client, "rooms", changed, NULL) || !wait_change("1", 10000))
+    if (!ansekai_subscribe(client, "rooms", changed, NULL) || !wait_change("1", 10000))
     {
         return failed("snapshot", last);
     }
@@ -207,12 +207,12 @@ int main(int argc, char **argv)
         return failed("change pushed", last);
     }
 
-    if (strcmp(anteiku_protocol(client, "realtime"), wanted) != 0)
+    if (strcmp(ansekai_protocol(client, "realtime"), wanted) != 0)
     {
-        return failed("realtime on the link", anteiku_protocol(client, "realtime"));
+        return failed("realtime on the link", ansekai_protocol(client, "realtime"));
     }
 
-    anteiku_destroy(client);
+    ansekai_destroy(client);
     free(ca);
     printf("ok\n");
     return 0;

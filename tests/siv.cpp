@@ -59,7 +59,7 @@ int main()
         std::string opened;
         std::string want = bytes(expected);
 
-        if (!anteiku::siv::seal(bytes(key), bytes(nonce), bytes(aad), bytes(text), sealed) || sealed != want)
+        if (!ansekai::siv::seal(bytes(key), bytes(nonce), bytes(aad), bytes(text), sealed) || sealed != want)
         {
             std::cout << "FAILED seal of line " << checked + 1 << ": got " << hex(sealed) << " wanted " << expected << "\n";
             return 1;
@@ -68,7 +68,7 @@ int main()
         std::string body = want.substr(0, want.size() - 16);
         std::string tag = want.substr(want.size() - 16);
 
-        if (!anteiku::siv::open(bytes(key), bytes(nonce), bytes(aad), body, tag, opened) || opened != bytes(text))
+        if (!ansekai::siv::open(bytes(key), bytes(nonce), bytes(aad), body, tag, opened) || opened != bytes(text))
         {
             std::cout << "FAILED open of line " << checked + 1 << "\n";
             return 1;
@@ -79,7 +79,7 @@ int main()
 
         broken[0] ^= 1;
 
-        if (body.empty() ? anteiku::siv::open(bytes(key), bytes(nonce), bytes(aad), body, broken, opened) : anteiku::siv::open(bytes(key), bytes(nonce), bytes(aad), broken, tag, opened))
+        if (body.empty() ? ansekai::siv::open(bytes(key), bytes(nonce), bytes(aad), body, broken, opened) : ansekai::siv::open(bytes(key), bytes(nonce), bytes(aad), broken, tag, opened))
         {
             std::cout << "FAILED a forged packet of line " << checked + 1 << " opened\n";
             return 1;

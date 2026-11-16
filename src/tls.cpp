@@ -12,12 +12,12 @@
 /**
  * Usings
  */
-using anteiku::tls::Config;
-using anteiku::tls::Session;
+using ansekai::tls::Config;
+using ansekai::tls::Session;
 
 namespace
 {
-    constexpr const char *kPersonal = "anteiku native sdk";
+    constexpr const char *kPersonal = "ansekai native sdk";
 
     // The locks of Mbed TLS are mutexes of the standard library
     void mutex_init(mbedtls_threading_mutex_t *mutex)
@@ -60,21 +60,21 @@ namespace
     // Mbed TLS reads and writes through the socket of the SDK
     int send_bio(void *context, const unsigned char *data, std::size_t size)
     {
-        int sent = static_cast<anteiku::net::Socket *>(context)->send(data, size);
+        int sent = static_cast<ansekai::net::Socket *>(context)->send(data, size);
 
         return sent >= 0 ? sent : MBEDTLS_ERR_NET_SEND_FAILED;
     }
 
     int receive_bio(void *context, unsigned char *data, std::size_t size, uint32_t timeout_ms)
     {
-        int read = static_cast<anteiku::net::Socket *>(context)->receive(data, size, static_cast<int>(timeout_ms));
+        int read = static_cast<ansekai::net::Socket *>(context)->receive(data, size, static_cast<int>(timeout_ms));
 
-        if (read == anteiku::net::kTimeout)
+        if (read == ansekai::net::kTimeout)
         {
             return MBEDTLS_ERR_SSL_TIMEOUT;
         }
 
-        if (read == anteiku::net::kClosed)
+        if (read == ansekai::net::kClosed)
         {
             return 0;
         }
@@ -84,14 +84,14 @@ namespace
 
     int receive_now(void *context, unsigned char *data, std::size_t size)
     {
-        int read = static_cast<anteiku::net::Socket *>(context)->receive(data, size, 0);
+        int read = static_cast<ansekai::net::Socket *>(context)->receive(data, size, 0);
 
-        if (read == anteiku::net::kTimeout)
+        if (read == ansekai::net::kTimeout)
         {
             return MBEDTLS_ERR_SSL_WANT_READ;
         }
 
-        if (read == anteiku::net::kClosed)
+        if (read == ansekai::net::kClosed)
         {
             return 0;
         }
@@ -103,7 +103,7 @@ namespace
 /**
  * Set up Mbed TLS for the process once
  */
-void anteiku::tls::start()
+void ansekai::tls::start()
 {
     static std::once_flag once;
 

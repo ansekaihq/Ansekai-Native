@@ -1,4 +1,4 @@
-#include "anteiku/anteiku.h"
+#include "ansekai/ansekai.h"
 
 #include "client.hpp"
 
@@ -9,12 +9,12 @@
 /**
  * Usings
  */
-using anteiku::Client;
-using anteiku::Result;
-using anteiku::Session;
+using ansekai::Client;
+using ansekai::Result;
+using ansekai::Session;
 using json = nlohmann::json;
 
-struct anteiku_client
+struct ansekai_client
 {
     std::unique_ptr<Client> client;
 };
@@ -23,7 +23,7 @@ namespace
 {
     // A field of the options is read only when the game that filled them knew about it
     template <typename Field>
-    bool has(const anteiku_options *options, const Field *field)
+    bool has(const ansekai_options *options, const Field *field)
     {
         auto end = reinterpret_cast<const char *>(field) - reinterpret_cast<const char *>(options) + sizeof(Field);
 
@@ -36,7 +36,7 @@ namespace
     }
 
     // The answer reaches the game as a C struct, its strings live as long as the callback runs
-    anteiku::Done adapt(anteiku_callback callback, void *user)
+    ansekai::Done adapt(ansekai_callback callback, void *user)
     {
         return [callback, user](const Result &result) {
             if (!callback)
@@ -44,7 +44,7 @@ namespace
                 return;
             }
 
-            anteiku_result answer{};
+            ansekai_result answer{};
 
             answer.request = result.request;
             answer.status = result.status;
@@ -56,7 +56,7 @@ namespace
         };
     }
 
-    uint64_t start(anteiku_client *client, const char *method, json params, Session session, anteiku_callback callback, void *user)
+    uint64_t start(ansekai_client *client, const char *method, json params, Session session, ansekai_callback callback, void *user)
     {
         if (!client || !client->client)
         {
@@ -79,12 +79,12 @@ namespace
     }
 } // namespace
 
-const char *anteiku_version(void)
+const char *ansekai_version(void)
 {
     return "0.1.0";
 }
 
-void anteiku_options_init(anteiku_options *options)
+void ansekai_options_init(ansekai_options *options)
 {
     if (!options)
     {
@@ -97,16 +97,16 @@ void anteiku_options_init(anteiku_options *options)
     options->threads = 3;
 }
 
-anteiku_client *anteiku_create(const anteiku_options *options)
+ansekai_client *ansekai_create(const ansekai_options *options)
 {
-    if (!options || options->size < offsetof(anteiku_options, storage_path))
+    if (!options || options->size < offsetof(ansekai_options, storage_path))
     {
         return nullptr;
     }
 
     try
     {
-        anteiku::Options settings;
+        ansekai::Options settings;
 
         settings.url = text(options->url);
         settings.game_key = text(options->game_key);
@@ -143,7 +143,7 @@ anteiku_client *anteiku_create(const anteiku_options *options)
             return nullptr;
         }
 
-        return new anteiku_client{std::move(client)};
+        return new ansekai_client{std::move(client)};
     }
     catch (...)
     {
@@ -151,12 +151,12 @@ anteiku_client *anteiku_create(const anteiku_options *options)
     }
 }
 
-void anteiku_destroy(anteiku_client *client)
+void ansekai_destroy(ansekai_client *client)
 {
     delete client;
 }
 
-int anteiku_poll(anteiku_client *client)
+int ansekai_poll(ansekai_client *client)
 {
     if (!client || !client->client)
     {
@@ -173,7 +173,7 @@ int anteiku_poll(anteiku_client *client)
     }
 }
 
-uint64_t anteiku_call(anteiku_client *client, const char *method, const char *params, anteiku_callback callback, void *user)
+uint64_t ansekai_call(ansekai_client *client, const char *method, const char *params, ansekai_callback callback, void *user)
 {
     json body = params ? json::parse(params, nullptr, false) : json::object();
 
@@ -194,37 +194,37 @@ uint64_t anteiku_call(anteiku_client *client, const char *method, const char *pa
     return start(client, method, std::move(body), session, callback, user);
 }
 
-uint64_t anteiku_register(anteiku_client *client, const char *email, const char *password, anteiku_callback callback, void *user)
+uint64_t ansekai_register(ansekai_client *client, const char *email, const char *password, ansekai_callback callback, void *user)
 {
     return start(client, "auth.register", account(email, password), Session::Start, callback, user);
 }
 
-uint64_t anteiku_login(anteiku_client *client, const char *email, const char *password, anteiku_callback callback, void *user)
+uint64_t ansekai_login(ansekai_client *client, const char *email, const char *password, ansekai_callback callback, void *user)
 {
     return start(client, "auth.login", account(email, password), Session::Start, callback, user);
 }
 
-uint64_t anteiku_guest(anteiku_client *client, anteiku_callback callback, void *user)
+uint64_t ansekai_guest(ansekai_client *client, ansekai_callback callback, void *user)
 {
     return start(client, "auth.guest", json::object(), Session::Start, callback, user);
 }
 
-uint64_t anteiku_upgrade(anteiku_client *client, const char *email, const char *password, anteiku_callback callback, void *user)
+uint64_t ansekai_upgrade(ansekai_client *client, const char *email, const char *password, ansekai_callback callback, void *user)
 {
     return start(client, "auth.upgrade", account(email, password), Session::Upgrade, callback, user);
 }
 
-uint64_t anteiku_logout(anteiku_client *client, anteiku_callback callback, void *user)
+uint64_t ansekai_logout(ansekai_client *client, ansekai_callback callback, void *user)
 {
     return start(client, "auth.logout", json::object(), Session::End, callback, user);
 }
 
-uint64_t anteiku_me(anteiku_client *client, anteiku_callback callback, void *user)
+uint64_t ansekai_me(ansekai_client *client, ansekai_callback callback, void *user)
 {
     return start(client, "auth.me", json::object(), Session::Me, callback, user);
 }
 
-uint64_t anteiku_subscribe(anteiku_client *client, const char *path, anteiku_change_callback callback, void *user)
+uint64_t ansekai_subscribe(ansekai_client *client, const char *path, ansekai_change_callback callback, void *user)
 {
     if (!client || !client->client || !callback)
     {
@@ -233,8 +233,8 @@ uint64_t anteiku_subscribe(anteiku_client *client, const char *path, anteiku_cha
 
     try
     {
-        return client->client->realtime().subscribe(text(path), [callback, user](const anteiku::Change &change) {
-            anteiku_change heard{change.subscription, change.path.c_str(), change.value.c_str(), change.deleted ? 1 : 0, change.revision};
+        return client->client->realtime().subscribe(text(path), [callback, user](const ansekai::Change &change) {
+            ansekai_change heard{change.subscription, change.path.c_str(), change.value.c_str(), change.deleted ? 1 : 0, change.revision};
 
             callback(user, &heard);
         });
@@ -245,7 +245,7 @@ uint64_t anteiku_subscribe(anteiku_client *client, const char *path, anteiku_cha
     }
 }
 
-void anteiku_unsubscribe(anteiku_client *client, uint64_t subscription)
+void ansekai_unsubscribe(ansekai_client *client, uint64_t subscription)
 {
     if (client && client->client)
     {
@@ -259,7 +259,7 @@ void anteiku_unsubscribe(anteiku_client *client, uint64_t subscription)
     }
 }
 
-const char *anteiku_protocol(anteiku_client *client, const char *module)
+const char *ansekai_protocol(ansekai_client *client, const char *module)
 {
     if (!client || !client->client || !module)
     {
@@ -303,7 +303,7 @@ namespace
     }
 } // namespace
 
-uint64_t anteiku_match(anteiku_client *client, const char *template_name, const char *region, anteiku_callback callback, void *user)
+uint64_t ansekai_match(ansekai_client *client, const char *template_name, const char *region, ansekai_callback callback, void *user)
 {
     if (!client || !client->client || !template_name)
     {
@@ -320,7 +320,7 @@ uint64_t anteiku_match(anteiku_client *client, const char *template_name, const 
     }
 }
 
-void anteiku_cancel_match(anteiku_client *client)
+void ansekai_cancel_match(ansekai_client *client)
 {
     if (client && client->client)
     {
@@ -328,7 +328,7 @@ void anteiku_cancel_match(anteiku_client *client)
     }
 }
 
-uint64_t anteiku_join(anteiku_client *client, const char *room_id, int binary, anteiku_room_callback callback, void *user)
+uint64_t ansekai_join(ansekai_client *client, const char *room_id, int binary, ansekai_room_callback callback, void *user)
 {
     if (!client || !client->client || !room_id)
     {
@@ -337,13 +337,13 @@ uint64_t anteiku_join(anteiku_client *client, const char *room_id, int binary, a
 
     try
     {
-        return client->client->join(room_id, binary != 0, [callback, user](uint64_t room, anteiku::RoomEvent type, const std::string &data, const std::string &error) {
+        return client->client->join(room_id, binary != 0, [callback, user](uint64_t room, ansekai::RoomEvent type, const std::string &data, const std::string &error) {
             if (!callback)
             {
                 return;
             }
 
-            anteiku_room_event event{room, static_cast<int>(type), data.c_str(), error.empty() ? nullptr : error.c_str()};
+            ansekai_room_event event{room, static_cast<int>(type), data.c_str(), error.empty() ? nullptr : error.c_str()};
 
             callback(user, &event);
         });
@@ -354,7 +354,7 @@ uint64_t anteiku_join(anteiku_client *client, const char *room_id, int binary, a
     }
 }
 
-uint64_t anteiku_room_send(anteiku_client *client, uint64_t room, const char *message, anteiku_callback callback, void *user)
+uint64_t ansekai_room_send(ansekai_client *client, uint64_t room, const char *message, ansekai_callback callback, void *user)
 {
     auto value = parsed(message);
 
@@ -373,7 +373,7 @@ uint64_t anteiku_room_send(anteiku_client *client, uint64_t room, const char *me
     }
 }
 
-int anteiku_room_input(anteiku_client *client, uint64_t room, const char *message)
+int ansekai_room_input(ansekai_client *client, uint64_t room, const char *message)
 {
     auto value = parsed(message);
 
@@ -394,7 +394,7 @@ int anteiku_room_input(anteiku_client *client, uint64_t room, const char *messag
     }
 }
 
-void anteiku_room_leave(anteiku_client *client, uint64_t room)
+void ansekai_room_leave(ansekai_client *client, uint64_t room)
 {
     if (client && client->client)
     {
@@ -408,7 +408,7 @@ void anteiku_room_leave(anteiku_client *client, uint64_t room)
     }
 }
 
-const char *anteiku_room_protocol(anteiku_client *client, uint64_t room)
+const char *ansekai_room_protocol(ansekai_client *client, uint64_t room)
 {
     try
     {
@@ -430,21 +430,21 @@ const char *anteiku_room_protocol(anteiku_client *client, uint64_t room)
     }
 }
 
-double anteiku_room_time(anteiku_client *client, uint64_t room)
+double ansekai_room_time(ansekai_client *client, uint64_t room)
 {
     auto target = client && client->client ? client->client->room(room) : nullptr;
 
     return target ? target->server_time() : 0.0;
 }
 
-double anteiku_room_ping(anteiku_client *client, uint64_t room)
+double ansekai_room_ping(ansekai_client *client, uint64_t room)
 {
     auto target = client && client->client ? client->client->room(room) : nullptr;
 
     return target ? target->ping() : -1.0;
 }
 
-size_t anteiku_room_state(anteiku_client *client, uint64_t room, char *buffer, size_t size)
+size_t ansekai_room_state(ansekai_client *client, uint64_t room, char *buffer, size_t size)
 {
     try
     {
@@ -458,7 +458,7 @@ size_t anteiku_room_state(anteiku_client *client, uint64_t room, char *buffer, s
     }
 }
 
-size_t anteiku_player(anteiku_client *client, char *buffer, size_t size)
+size_t ansekai_player(ansekai_client *client, char *buffer, size_t size)
 {
     if (!client || !client->client)
     {

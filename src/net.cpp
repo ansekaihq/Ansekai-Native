@@ -21,7 +21,7 @@
 /**
  * Usings
  */
-using anteiku::net::Socket;
+using ansekai::net::Socket;
 using Clock = std::chrono::steady_clock;
 
 namespace
@@ -140,7 +140,7 @@ namespace
 /**
  * Prepare the sockets of the platform
  */
-void anteiku::net::start()
+void ansekai::net::start()
 {
 #if defined(_WIN32)
     static std::once_flag once;
@@ -331,7 +331,7 @@ int Socket::readable(int timeout_ms)
 /**
  * Destructor
  */
-anteiku::net::Datagram::~Datagram()
+ansekai::net::Datagram::~Datagram()
 {
     close();
 }
@@ -339,7 +339,7 @@ anteiku::net::Datagram::~Datagram()
 /**
  * Pick the address of the server
  */
-bool anteiku::net::Datagram::connect(const std::string &host, int port, std::string &error)
+bool ansekai::net::Datagram::connect(const std::string &host, int port, std::string &error)
 {
     close();
     start();
@@ -388,7 +388,7 @@ bool anteiku::net::Datagram::connect(const std::string &host, int port, std::str
     return true;
 }
 
-int anteiku::net::Datagram::send(const unsigned char *data, std::size_t size)
+int ansekai::net::Datagram::send(const unsigned char *data, std::size_t size)
 {
     if (!open())
     {
@@ -400,7 +400,7 @@ int anteiku::net::Datagram::send(const unsigned char *data, std::size_t size)
     return sent < 0 ? kFailed : static_cast<int>(sent);
 }
 
-int anteiku::net::Datagram::receive(unsigned char *data, std::size_t size, int timeout_ms)
+int ansekai::net::Datagram::receive(unsigned char *data, std::size_t size, int timeout_ms)
 {
     if (!open())
     {
@@ -425,7 +425,7 @@ int anteiku::net::Datagram::receive(unsigned char *data, std::size_t size, int t
     return read < 0 ? kTimeout : static_cast<int>(read);
 }
 
-std::string anteiku::net::Datagram::local_address() const
+std::string ansekai::net::Datagram::local_address() const
 {
     sockaddr_storage address{};
     socklen_t size = sizeof(address);
@@ -438,7 +438,7 @@ std::string anteiku::net::Datagram::local_address() const
     return {reinterpret_cast<const char *>(&address), static_cast<std::size_t>(size)};
 }
 
-std::string anteiku::net::Datagram::remote_address() const
+std::string ansekai::net::Datagram::remote_address() const
 {
     sockaddr_storage address{};
     socklen_t size = sizeof(address);
@@ -451,7 +451,7 @@ std::string anteiku::net::Datagram::remote_address() const
     return {reinterpret_cast<const char *>(&address), static_cast<std::size_t>(size)};
 }
 
-void anteiku::net::Datagram::close()
+void ansekai::net::Datagram::close()
 {
     if (open())
     {
@@ -460,7 +460,7 @@ void anteiku::net::Datagram::close()
     }
 }
 
-bool anteiku::net::Datagram::open() const
+bool ansekai::net::Datagram::open() const
 {
     return handle_ != -1;
 }

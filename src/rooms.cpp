@@ -9,8 +9,8 @@
 /**
  * Usings
  */
-using anteiku::Room;
-using anteiku::RoomEvent;
+using ansekai::Room;
+using ansekai::RoomEvent;
 using json = nlohmann::json;
 
 /**
@@ -18,7 +18,7 @@ using json = nlohmann::json;
  */
 constexpr double kClockSmoothing = 0.2; // How much one ping of the room moves the clock
 
-double anteiku::local_seconds()
+double ansekai::local_seconds()
 {
     using namespace std::chrono;
 
@@ -131,7 +131,7 @@ bool Room::hello(const json &info, std::string &error)
 /**
  * A call the room answers
  */
-anteiku::Result Room::say(const std::string &type, const json &data)
+ansekai::Result Room::say(const std::string &type, const json &data)
 {
     Result result;
     std::shared_ptr<ws::Socket> socket;

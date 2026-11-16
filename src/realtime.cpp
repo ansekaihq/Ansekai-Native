@@ -9,7 +9,7 @@
 /**
  * Usings
  */
-using anteiku::Realtime;
+using ansekai::Realtime;
 using json = nlohmann::json;
 
 /**
@@ -29,12 +29,12 @@ namespace
     }
 
     // Only silence means that the road is gone, a refusal comes from a server that works
-    bool silent(const anteiku::Result &result)
+    bool silent(const ansekai::Result &result)
     {
         return result.error == "network_error" || result.error == "timeout";
     }
 
-    json body_of(const anteiku::Result &result)
+    json body_of(const ansekai::Result &result)
     {
         json body = json::parse(result.body, nullptr, false);
 
