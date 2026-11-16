@@ -6,6 +6,7 @@
 #include <cctype>
 #include <chrono>
 #include <map>
+#include <optional>
 #include <set>
 #include <utility>
 
@@ -20,6 +21,8 @@ using json = nlohmann::json;
  * Constants
  */
 constexpr int kMaxThreads = 16;
+
+constexpr std::chrono::seconds kLinkRetry(60); // A TCP or UDP that failed is tried again after this, the road standing in works meanwhile
 
 namespace
 {
@@ -71,6 +74,28 @@ namespace
 
     // Methods only a connection that stays open carries
     const std::set<std::string> kLiveOnly = {"realtime.subscribe", "realtime.unsubscribe", "realtime.ping"};
+
+    // The browser modes the server named with commas, only the two it knows and each once
+    std::vector<std::string> browser_modes(const std::string &text)
+    {
+        std::vector<std::string> modes;
+        std::size_t start = 0;
+
+        while (start <= text.size())
+        {
+            std::size_t end = std::min(text.find(',', start), text.size());
+            std::string mode = text.substr(start, end - start);
+
+            if ((mode == "webtransport" || mode == "websocket") && std::ranges::find(modes, mode) == modes.end())
+            {
+                modes.push_back(mode);
+            }
+
+            start = end + 1;
+        }
+
+        return modes;
+    }
 
     std::string text_of(const json &value, const char *name)
     {
@@ -285,6 +310,7 @@ uint64_t Client::call(const std::string &method, json params, Session session, D
     if (signed_out)
     {
         realtime_->signed_in_changed();
+        session_changed(SessionChange::SignedOut);
     }
 
     {
@@ -524,7 +550,7 @@ Result Client::run(http::Pool &pool, const Job &job, std::string &move)
     // Rooms speak HTTP and the sockets of their rooms, they never move
     if (result.status != 0 && module_of(job.method) != "rooms")
     {
-        follow(result.lane.empty() ? module_of(job.method) : result.lane, result.protocol, move);
+        follow(result.lane.empty() ? module_of(job.method) : result.lane, result.protocol, result.browser, move);
     }
 
     return result;
@@ -550,12 +576,22 @@ Result Client::send(http::Pool &pool, const std::string &key, const std::string 
     }
 
     // A module that only takes its own connection refused this one, the same call goes once more on the right one
+    // A road that stands in for TCP or UDP counts when the module named it, the server lets it in too
     if (result.error == "wrong_connection" && !again &&
         (result.protocol == "websocket" || result.protocol == "webtransport" || result.protocol == "tcp" || result.protocol == "udp"))
     {
         std::string target = result.lane.empty() ? key : result.lane;
 
-        if (auto opened = open_lane(pool, target, result.protocol); opened && opened->protocol() == result.protocol)
+        if (!result.browser.empty())
+        {
+            std::lock_guard lock(lanes_mutex_);
+
+            lanes_[target].browser = result.browser;
+        }
+
+        auto opened = open_lane(pool, target, result.protocol);
+
+        if (opened && (opened->protocol() == result.protocol || std::ranges::find(result.browser, opened->protocol()) != result.browser.end()))
         {
             return send(pool, target, method, params, token, true);
         }
@@ -624,6 +660,7 @@ Result Client::request(http::Pool &pool, const std::string &verb, const std::str
 
     result.status = response->status;
     result.lane = response->header("x-ansekai-lane");
+    result.browser = browser_modes(response->header("x-ansekai-browser"));
 
     if (protocol == "http" || protocol == "websocket" || protocol == "webtransport" || protocol == "tcp" || protocol == "udp")
     {
@@ -679,6 +716,18 @@ Result Client::over_road(Road &road, const std::string &method, const json &para
     result.body = body.dump();
     result.protocol = text_of(*reply, "protocol");
     result.lane = text_of(*reply, "lane");
+
+    if (reply->contains("browser") && (*reply)["browser"].is_array())
+    {
+        std::string list;
+
+        for (const auto &mode : (*reply)["browser"])
+        {
+            list += (mode.is_string() ? mode.get<std::string>() : "") + ",";
+        }
+
+        result.browser = browser_modes(list);
+    }
 
     if (result.status >= 400)
     {
@@ -896,6 +945,11 @@ std::shared_ptr<ansekai::Road> Client::open_lane(http::Pool &pool, const std::st
             std::lock_guard lock(lanes_mutex_);
 
             lanes_[key].exchange = exchange;
+
+            if (!link)
+            {
+                lanes_[key].link_failed = std::chrono::steady_clock::now();
+            }
         }
 
         if (link)
@@ -917,9 +971,37 @@ std::shared_ptr<ansekai::Road> Client::open_lane(http::Pool &pool, const std::st
         }
     }
 
-    // WebTransport needs TLS, the key of the game goes in the address like on the WebSocket
-    if (protocol == "webtransport" && url.secure && !webtransport_blocked_)
+    // What stands in when TCP or UDP can't open is what the module named for browsers, in its order: a module that only takes those still lets them in
+    // WebTransport has the WebSocket behind it, and a server that named nothing gets the WebSocket every module has
+    std::vector<std::string> fallbacks = {"websocket"};
+
+    if (protocol == "webtransport")
     {
+        fallbacks = {"webtransport", "websocket"};
+    }
+    else if (protocol == "tcp" || protocol == "udp")
+    {
+        std::lock_guard lock(lanes_mutex_);
+
+        if (!lanes_[key].browser.empty())
+        {
+            fallbacks = lanes_[key].browser;
+        }
+    }
+
+    for (const std::string &mode : fallbacks)
+    {
+        if (road)
+        {
+            break;
+        }
+
+        // WebTransport needs TLS, the key of the game goes in the address like on the WebSocket
+        if (mode != "webtransport" || !url.secure || webtransport_blocked_)
+        {
+            continue;
+        }
+
         int port = webtransport_port(pool, url);
         auto transport = port > 0 ? open_webtransport(url, port, "/api/webtransport?key=" + encode(options_.game_key) + "&module=" + encode(key)) : nullptr;
 
@@ -942,8 +1024,8 @@ std::shared_ptr<ansekai::Road> Client::open_lane(http::Pool &pool, const std::st
         }
     }
 
-    // A network that blocks UDP, a cipher this client can't speak or a server without TLS: the WebSocket every module has
-    if (!road)
+    // A network that blocks UDP, a cipher this client can't speak or a server without TLS: the WebSocket, when the module takes it
+    if (!road && std::ranges::find(fallbacks, "websocket") != fallbacks.end())
     {
         auto socket = std::make_shared<ws::Socket>(tls_, timeout_ms());
 
@@ -989,11 +1071,18 @@ std::shared_ptr<ansekai::Road> Client::open_lane(http::Pool &pool, const std::st
 }
 
 // A module said which connection it wants, the road opens after the answer reached the game
-void Client::follow(const std::string &key, const std::string &protocol, std::string &move)
+void Client::follow(const std::string &key, const std::string &protocol, const std::vector<std::string> &browser, std::string &move)
 {
     if (protocol.empty())
     {
         return;
+    }
+
+    if (!browser.empty())
+    {
+        std::lock_guard lock(lanes_mutex_);
+
+        lanes_[key].browser = browser;
     }
 
     // Where QUIC never got through the WebSocket stands in for WebTransport, like it does in a browser that lacks it
@@ -1004,6 +1093,12 @@ void Client::follow(const std::string &key, const std::string &protocol, std::st
         std::lock_guard lock(lanes_mutex_);
         auto &lane = lanes_[key];
         bool there = lane.road && lane.road->alive() && lane.road->protocol() == reachable;
+
+        // A TCP or UDP that just failed isn't tried on every call, a network that blocks it would make each one wait for the timeout
+        bool resting = (reachable == "tcp" || reachable == "udp") && lane.road && lane.road->alive() &&
+                       std::chrono::steady_clock::now() - lane.link_failed < kLinkRetry;
+
+        there = there || resting;
 
         lane.wanted = reachable;
 
@@ -1103,6 +1198,7 @@ bool Client::forget_home()
 void Client::after(const Job &job, Result &result)
 {
     bool changed = false;
+    std::optional<SessionChange> heard;
 
     {
         std::lock_guard lock(state_);
@@ -1116,12 +1212,14 @@ void Client::after(const Job &job, Result &result)
                 session_ = {{"token", answer["token"]}, {"player", answer.value("player", json())}, {"expiresAt", answer.value("expiresAt", json())}};
                 storage_.set("session", session_);
                 changed = true;
+                heard = SessionChange::SignedIn;
             }
 
             if (job.session == Session::Upgrade && answer.is_object() && session_.is_object() && answer.contains("player"))
             {
                 session_["player"] = answer["player"];
                 storage_.set("session", session_);
+                heard = SessionChange::Upgraded;
             }
         }
         else if ((result.error == "not_signed_in" || result.error == "token_expired") && session_.is_object() && text_of(session_, "token") == job.token)
@@ -1130,6 +1228,7 @@ void Client::after(const Job &job, Result &result)
             session_ = nullptr;
             storage_.set("session", nullptr);
             changed = true;
+            heard = SessionChange::Ended;
         }
 
         // Asking who is signed in when nobody is gets nobody, only a session that ran out is an error
@@ -1144,6 +1243,37 @@ void Client::after(const Job &job, Result &result)
     if (changed)
     {
         realtime_->signed_in_changed();
+    }
+
+    if (heard)
+    {
+        session_changed(*heard, *heard == SessionChange::Ended ? result.error : "");
+    }
+}
+
+void Client::on_session(SessionListener listener)
+{
+    std::lock_guard lock(state_);
+
+    session_listener_ = std::move(listener);
+}
+
+// The game hears it through poll like an answer, with the player as it is at that moment
+void Client::session_changed(SessionChange change, const std::string &error)
+{
+    SessionListener listener;
+    std::string signed_in;
+
+    {
+        std::lock_guard lock(state_);
+
+        listener = session_listener_;
+        signed_in = session_.is_object() && session_.contains("player") ? session_["player"].dump() : "";
+    }
+
+    if (listener)
+    {
+        later([listener = std::move(listener), change, signed_in = std::move(signed_in), error] { listener(change, signed_in, error); });
     }
 }
 

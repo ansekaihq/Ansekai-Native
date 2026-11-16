@@ -12,6 +12,7 @@
 #include <nlohmann/json.hpp>
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
@@ -46,9 +47,22 @@ namespace ansekai
         std::string body = "null";
         std::string protocol; // The connection the module asks for, empty when the one in use is right
         std::string lane;     // The road of its own the server named for this call, empty for the road of its module
+        std::vector<std::string> browser; // What stands in when its TCP or UDP can't open, in order: webtransport, websocket
     };
 
     using Done = std::function<void(const Result &)>;
+
+    // Why the signed in player changed
+    enum class SessionChange
+    {
+        SignedIn = 1,  // register, login or guest gave a session
+        SignedOut = 2, // the game logged out
+        Ended = 3,     // the server ended it: not_signed_in or token_expired
+        Upgraded = 4,  // the guest got an email, the player is the same one
+    };
+
+    // player is the JSON of the signed in player, empty when nobody is, error says why the server ended it
+    using SessionListener = std::function<void(SessionChange change, const std::string &player, const std::string &error)>;
 
     // What the calls of auth do with the session besides calling
     enum class Session
@@ -80,6 +94,9 @@ namespace ansekai
 
         // The signed in player as JSON, empty when nobody is
         std::string player();
+
+        // Hear every change of the signed in player through poll, an empty listener stops it
+        void on_session(SessionListener listener);
 
         // The connection the calls of a module use now: http, websocket, webtransport, tcp or udp
         std::string protocol_of(const std::string &module);
@@ -139,6 +156,8 @@ namespace ansekai
             bool opening = false;
             bool held = false; // A module that hears changes keeps its road even when it asks for HTTP
             std::string exchange; // The key exchange of its TCP or UDP, learned from the server the first time
+            std::vector<std::string> browser; // What the module takes when its TCP or UDP can't open, empty until the server says
+            std::chrono::steady_clock::time_point link_failed; // Its TCP or UDP didn't open, the road that stands in stays a while
         };
 
         void work();
@@ -152,11 +171,12 @@ namespace ansekai
         std::shared_ptr<link::Link> open_link(http::Pool &pool, const http::Url &url, const std::string &path, nlohmann::json body, bool udp, std::string &exchange, std::string &error);
         std::shared_ptr<wt::Transport> open_webtransport(const http::Url &url, int port, const std::string &target);
         int webtransport_port(http::Pool &pool, const http::Url &url);
-        void follow(const std::string &key, const std::string &protocol, std::string &move);
+        void follow(const std::string &key, const std::string &protocol, const std::vector<std::string> &browser, std::string &move);
         std::string lane_key(const std::string &method, const nlohmann::json &params);
         void locate(http::Pool &pool);
         bool forget_home();
         void after(const Job &job, Result &result);
+        void session_changed(SessionChange change, const std::string &error = "");
         void finish(Job &job, Result result);
 
         Options options_;
@@ -167,6 +187,7 @@ namespace ansekai
         tls::Config tls_;
         std::string problem_;
         nlohmann::json session_; // {"token", "player", "expiresAt"} or null
+        SessionListener session_listener_; // Under state_
         std::mutex state_;       // Guards the home and the session
         std::mutex locating_;    // One thread asks where the game lives, the others wait for its answer
 

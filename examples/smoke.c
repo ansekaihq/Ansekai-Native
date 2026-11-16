@@ -33,6 +33,32 @@ typedef struct answer
     char body[4096];
 } answer;
 
+/* The newest change of the signed in player the game heard */
+typedef struct sessions
+{
+    int count;
+    int reason;
+    char player[512];
+    char error[64];
+} sessions;
+
+static sessions session;
+
+static void session_heard(void *user, const ansekai_session_change *change)
+{
+    (void)user;
+    session.count++;
+    session.reason = change->reason;
+    snprintf(session.player, sizeof(session.player), "%s", change->player ? change->player : "");
+    snprintf(session.error, sizeof(session.error), "%s", change->error ? change->error : "");
+}
+
+/* The game heard this change of the session last, with a player that holds the text or nobody when it is NULL */
+static int session_is(int reason, const char *player, const char *error)
+{
+    return session.reason == reason && (player ? strstr(session.player, player) != NULL : session.player[0] == '\0') && strcmp(session.error, error) == 0;
+}
+
 typedef struct changes
 {
     int count;
@@ -134,7 +160,10 @@ static ansekai_client *open_client(char **argv, int argc, const char *ca)
     options.ca_pem = ca;
     options.insecure_tls = argc > 7 && strcmp(argv[7], "1") == 0;
 
-    return ansekai_create(&options);
+    ansekai_client *client = ansekai_create(&options);
+
+    ansekai_on_session(client, session_heard, NULL);
+    return client;
 }
 
 #define CALL(step, start)                                                                                                                            \
@@ -208,6 +237,11 @@ int main(int argc, char **argv)
         return failed("register", &out);
     }
 
+    if (!session_is(ANSEKAI_SIGNED_IN, argv[3], ""))
+    {
+        return failed("the game hears the sign in", NULL);
+    }
+
     CALL("data.set", ansekai_call(client, "data.set", "{\"key\":\"level\",\"value\":3}", heard, &out));
 
     if (out.error[0] || !strstr(out.body, "\"value\":3"))
@@ -264,6 +298,11 @@ int main(int argc, char **argv)
         return failed("logout", &out);
     }
 
+    if (!session_is(ANSEKAI_SIGNED_OUT, NULL, ""))
+    {
+        return failed("the game hears the logout", NULL);
+    }
+
     CALL("data without a player", ansekai_call(client, "data.get", "{\"key\":\"level\"}", heard, &out));
 
     if (strcmp(out.error, "not_signed_in") != 0)
@@ -283,6 +322,31 @@ int main(int argc, char **argv)
     if (out.error[0] || !strstr(out.body, "\"value\":3"))
     {
         return failed("data after login", &out);
+    }
+
+    /* Another client of the same device logs out, so the server ended the session this one still holds and its next call tells the game why */
+    ansekai_client *other = open_client(argv, argc, ca);
+    ansekai_client *mine = client;
+
+    client = other;
+    CALL("logout on another client", ansekai_logout(client, heard, &out));
+    ansekai_destroy(other);
+    client = mine;
+
+    int before = session.count;
+
+    CALL("data after the server ended it", ansekai_call(client, "data.get", "{\"key\":\"level\"}", heard, &out));
+
+    if (strcmp(out.error, "not_signed_in") != 0 || session.count != before + 1 || !session_is(ANSEKAI_SESSION_ENDED, NULL, "not_signed_in"))
+    {
+        return failed("the game hears the server end the session", &out);
+    }
+
+    CALL("login again", ansekai_login(client, argv[3], argv[4], heard, &out));
+
+    if (out.error[0] || !session_is(ANSEKAI_SIGNED_IN, argv[3], ""))
+    {
+        return failed("login again", &out);
     }
 
     /* The data module asks for a WebSocket, its next calls move there by themselves */

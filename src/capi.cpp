@@ -224,6 +224,32 @@ uint64_t ansekai_me(ansekai_client *client, ansekai_callback callback, void *use
     return start(client, "auth.me", json::object(), Session::Me, callback, user);
 }
 
+void ansekai_on_session(ansekai_client *client, ansekai_session_callback callback, void *user)
+{
+    if (!client || !client->client)
+    {
+        return;
+    }
+
+    try
+    {
+        if (!callback)
+        {
+            client->client->on_session(nullptr);
+            return;
+        }
+
+        client->client->on_session([callback, user](ansekai::SessionChange change, const std::string &player, const std::string &error) {
+            ansekai_session_change heard{static_cast<int>(change), player.empty() ? nullptr : player.c_str(), error.empty() ? nullptr : error.c_str()};
+
+            callback(user, &heard);
+        });
+    }
+    catch (...)
+    {
+    }
+}
+
 uint64_t ansekai_subscribe(ansekai_client *client, const char *path, ansekai_change_callback callback, void *user)
 {
     if (!client || !client->client || !callback)

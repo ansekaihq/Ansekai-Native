@@ -242,7 +242,7 @@ Link::~Link()
 
 bool Link::open(const std::string &host, std::string &error)
 {
-    bool opened = udp_ ? datagram_.connect(host, session_.udp_port, error) : tcp_.connect(host, session_.tcp_port, timeout_ms_, error);
+    bool opened = udp_ ? datagram_.connect(host, session_.udp_port, timeout_ms_, error) : tcp_.connect(host, session_.tcp_port, timeout_ms_, error);
 
     alive_ = opened;
     return opened;

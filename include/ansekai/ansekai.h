@@ -97,6 +97,30 @@ ANSEKAI_API uint64_t ansekai_logout(ansekai_client *client, ansekai_callback cal
 /* Ask the server who is signed in, the body is {"player":null} when nobody is */
 ANSEKAI_API uint64_t ansekai_me(ansekai_client *client, ansekai_callback callback, void *user);
 
+/* Why the signed in player changed */
+typedef enum ansekai_session_reason
+{
+    ANSEKAI_SIGNED_IN = 1,     /* register, login or guest gave a session */
+    ANSEKAI_SIGNED_OUT = 2,    /* the game logged out, on the device at once */
+    ANSEKAI_SESSION_ENDED = 3, /* the server ended it, error says why: "not_signed_in" or "token_expired" */
+    ANSEKAI_UPGRADED = 4       /* the guest got an email and stays the same player */
+} ansekai_session_reason;
+
+typedef struct ansekai_session_change
+{
+    int reason;         /* One of ansekai_session_reason */
+    const char *player; /* JSON of the signed in player, NULL when nobody is */
+    const char *error;  /* For ANSEKAI_SESSION_ENDED, NULL otherwise */
+} ansekai_session_change;
+
+typedef void (*ansekai_session_callback)(void *user, const ansekai_session_change *change);
+
+/*
+ * Hear every change of the signed in player through ansekai_poll, so a game shows its login screen when the server ends a session.
+ * One listener at a time, a new one replaces it and NULL stops it.
+ */
+ANSEKAI_API void ansekai_on_session(ansekai_client *client, ansekai_session_callback callback, void *user);
+
 /* A value of the Realtime Database that changed, value is JSON and "null" when the path was deleted */
 typedef struct ansekai_change
 {

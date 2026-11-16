@@ -886,7 +886,7 @@ bool Transport::open(const std::string &host, int port, const std::string &targe
 {
     State &state = *state_;
 
-    if (!state.socket.connect(host, port, error))
+    if (!state.socket.connect(host, port, std::min(timeout_ms_, kOpenMs), error))
     {
         return false;
     }

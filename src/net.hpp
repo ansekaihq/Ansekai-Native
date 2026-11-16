@@ -23,7 +23,7 @@ namespace ansekai::net
         Socket(const Socket &) = delete;
         Socket &operator=(const Socket &) = delete;
 
-        // Reach a server within the time, a name can have several addresses and each one is tried
+        // Reach a server within the time, finding its name counts too, a name can have several addresses and each one is tried
         bool connect(const std::string &host, int port, int timeout_ms, std::string &error);
 
         // Write everything or fail, a connection the other side closed never raises a signal
@@ -55,8 +55,8 @@ namespace ansekai::net
         Datagram(const Datagram &) = delete;
         Datagram &operator=(const Datagram &) = delete;
 
-        // Pick the address of the server, IPv4 first because a game server listens there almost always
-        bool connect(const std::string &host, int port, std::string &error);
+        // Pick the address of the server within the time, IPv4 first because a game server listens there almost always
+        bool connect(const std::string &host, int port, int timeout_ms, std::string &error);
 
         // One packet, it may get lost on the way
         int send(const unsigned char *data, std::size_t size);

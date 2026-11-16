@@ -41,6 +41,21 @@ Calls never block. Each one returns a request id and the network work happens on
 
 `ansekai_call` reaches every method of the protocol with its JSON parameters. Auth has its own functions too because the session belongs to the core: it is saved in `storage_path` and read back on the next run, the token goes with every call, and a session the server ended is gone from the device. Without `storage_path` the session lives in memory until the client is destroyed.
 
+### When the player changes
+
+```c
+static void session_changed(void *user, const ansekai_session_change *change)
+{
+    if (change->reason == ANSEKAI_SESSION_ENDED) {
+        /* change->error is "not_signed_in" or "token_expired", show the login screen */
+    }
+}
+
+ansekai_on_session(client, session_changed, NULL);
+```
+
+The game hears a sign in, a logout, an upgrade of a guest and a session the server ended, through `ansekai_poll` like everything else. `change->player` is the player after the change, NULL when nobody is signed in.
+
 ### Hearing changes
 
 ```c
@@ -141,4 +156,6 @@ Mbed TLS has no AES-GCM-SIV, `src/siv.cpp` builds it from AES of Mbed TLS as RFC
 | ML-KEM 512, 768 and 1024 key exchange on top of TLS | Done |
 | WebTransport for modules and rooms, over HTTP/3 and QUIC | Done |
 
-A module whose TCP, UDP or WebTransport can't be reached takes the WebSocket. `result->protocol` names the connection a module wants and `ansekai_protocol` the one in use.
+A module whose TCP or UDP can't be reached takes what its settings name for browsers, WebTransport then the WebSocket by default, and a module that only takes TCP or UDP still lets those in. It tries TCP or UDP again a minute later, not on every call. A module that asks for WebTransport takes the WebSocket where UDP is blocked. `result->protocol` names the connection a module wants and `ansekai_protocol` the one in use.
+
+Finding the address of the server counts against `timeout_ms` too: a name that a bad network never answers fails with `timeout` instead of holding a thread of the client.
