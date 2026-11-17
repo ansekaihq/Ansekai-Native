@@ -53,6 +53,7 @@ typedef struct ansekai_result
     int retry_after;      /* Seconds to wait before trying again, set with "rate_limited" */
     const char *body;     /* The answer as JSON, "null" when there is none */
     const char *protocol; /* The connection the module asks for, like "websocket", empty when this one is right */
+    size_t body_size;     /* The bytes in body, the bytes of a file read into memory may hold zeros */
 } ansekai_result;
 
 typedef void (*ansekai_callback)(void *user, const ansekai_result *result);
@@ -201,6 +202,35 @@ ANSEKAI_API double ansekai_room_ping(ansekai_client *client, uint64_t room);
 
 /* Everything the code wrote with ansekai.room.state, as one JSON object, written like ansekai_player */
 ANSEKAI_API size_t ansekai_room_state(ansekai_client *client, uint64_t room, char *buffer, size_t size);
+
+/*
+ * Files of storage. The bytes go over HTTPS whatever connection the module uses, every other call of storage like
+ * "storage.list", "storage.info", "storage.update", "storage.delete" and "storage.url" goes through ansekai_call.
+ *
+ * options is a JSON object or NULL: {"name":"save.bin","access":"private","folder":"saves","contentType":"application/octet-stream"}.
+ * With "id" the bytes replace the ones of that file and its id stays. The body of the answer is {"file":{...}} with the id to keep.
+ */
+
+/* Save bytes as a new file of the signed in player, the bytes are copied before it returns */
+ANSEKAI_API uint64_t ansekai_upload(ansekai_client *client, const void *data, size_t size, const char *options, ansekai_callback callback, void *user);
+
+/* Save a file of the disk, it is read a piece at a time and never held whole, the name is the one of the file unless options say another */
+ANSEKAI_API uint64_t ansekai_upload_file(ansekai_client *client, const char *path, const char *options, ansekai_callback callback, void *user);
+
+/* Read the bytes of a file into memory, body and body_size hold them; offset and length read a part, a length of 0 reads to the end */
+ANSEKAI_API uint64_t ansekai_download(ansekai_client *client, const char *file_id, uint64_t offset, uint64_t length, ansekai_callback callback, void *user);
+
+/*
+ * Write the bytes of a file to a path a piece at a time, the body is {"path":"...","size":n}.
+ * They go to path.part first, the path appears only when every byte is there and a broken download leaves nothing.
+ */
+ANSEKAI_API uint64_t ansekai_download_file(ansekai_client *client, const char *file_id, const char *path, ansekai_callback callback, void *user);
+
+/* How far an upload or a download went in bytes, 1 while it runs and 0 when it ended or never was; total is 0 while it isn't known */
+ANSEKAI_API int ansekai_transfer_progress(ansekai_client *client, uint64_t request, uint64_t *done, uint64_t *total);
+
+/* Stop an upload or a download, its callback runs with "aborted" */
+ANSEKAI_API void ansekai_cancel_transfer(ansekai_client *client, uint64_t request);
 
 /* The connection the calls of a module use now: "http", "websocket", "webtransport", "tcp" or "udp" */
 ANSEKAI_API const char *ansekai_protocol(ansekai_client *client, const char *module);

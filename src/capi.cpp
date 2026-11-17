@@ -3,8 +3,11 @@
 #include "client.hpp"
 
 #include <cstddef>
+#include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <memory>
+#include <optional>
 
 /**
  * Usings
@@ -52,6 +55,7 @@ namespace
             answer.retry_after = result.retry_after;
             answer.body = result.body.c_str();
             answer.protocol = result.protocol.c_str();
+            answer.body_size = result.body.size();
             callback(user, &answer);
         };
     }
@@ -513,5 +517,195 @@ size_t ansekai_player(ansekai_client *client, char *buffer, size_t size)
     catch (...)
     {
         return 0;
+    }
+}
+
+namespace
+{
+    // The options of a file, nothing when they aren't an object
+    std::optional<json> file_options(const char *options)
+    {
+        json value = options ? json::parse(options, nullptr, false) : json::object();
+
+        return value.is_object() ? std::optional<json>(std::move(value)) : std::nullopt;
+    }
+
+    // A file of the disk read a piece at a time, it stays open as long as its upload
+    std::shared_ptr<ansekai::http::Source> from_disk(const std::string &path)
+    {
+        std::error_code problem;
+        auto size = std::filesystem::file_size(path, problem);
+        std::shared_ptr<std::FILE> file(std::fopen(path.c_str(), "rb"), [](std::FILE *open) {
+            if (open)
+            {
+                std::fclose(open);
+            }
+        });
+
+        if (problem || !file)
+        {
+            return nullptr;
+        }
+
+        auto source = std::make_shared<ansekai::http::Source>();
+
+        source->size = size;
+        source->read = [file](char *data, std::size_t count) { return static_cast<long>(std::fread(data, 1, count, file.get())); };
+        source->rewind = [file] { return std::fseek(file.get(), 0, SEEK_SET) == 0; };
+        return source;
+    }
+
+    // The type a file most likely is by its ending, the server keeps it and gives it back with every download
+    std::string type_of(const std::string &path)
+    {
+        static const std::pair<const char *, const char *> kTypes[] = {
+            {".png", "image/png"},   {".jpg", "image/jpeg"},       {".jpeg", "image/jpeg"},        {".webp", "image/webp"},
+            {".gif", "image/gif"},   {".json", "application/json"}, {".txt", "text/plain; charset=utf-8"}, {".ogg", "audio/ogg"},
+            {".mp3", "audio/mpeg"},  {".wav", "audio/wav"},        {".mp4", "video/mp4"},
+        };
+        std::string ending = std::filesystem::path(path).extension().string();
+
+        for (auto &letter : ending)
+        {
+            letter = static_cast<char>(std::tolower(static_cast<unsigned char>(letter)));
+        }
+
+        for (const auto &[known, type] : kTypes)
+        {
+            if (ending == known)
+            {
+                return type;
+            }
+        }
+
+        return "application/octet-stream";
+    }
+
+    uint64_t send_file(ansekai_client *client, std::shared_ptr<ansekai::http::Source> source, json options, ansekai_callback callback, void *user)
+    {
+        if (!client || !client->client || !source)
+        {
+            return 0;
+        }
+
+        try
+        {
+            return client->client->upload(std::move(source), std::move(options), adapt(callback, user));
+        }
+        catch (...)
+        {
+            return 0;
+        }
+    }
+} // namespace
+
+uint64_t ansekai_upload(ansekai_client *client, const void *data, size_t size, const char *options, ansekai_callback callback, void *user)
+{
+    auto settings = file_options(options);
+
+    if (!settings || (!data && size > 0))
+    {
+        return 0;
+    }
+
+    auto bytes = std::make_shared<std::string>(static_cast<const char *>(data), size);
+    auto offset = std::make_shared<std::size_t>(0);
+    auto source = std::make_shared<ansekai::http::Source>();
+
+    source->size = size;
+    source->read = [bytes, offset](char *into, std::size_t count) {
+        count = std::min(count, bytes->size() - *offset);
+        std::memcpy(into, bytes->data() + *offset, count);
+        *offset += count;
+        return static_cast<long>(count);
+    };
+    source->rewind = [offset] {
+        *offset = 0;
+        return true;
+    };
+
+    return send_file(client, std::move(source), std::move(*settings), callback, user);
+}
+
+uint64_t ansekai_upload_file(ansekai_client *client, const char *path, const char *options, ansekai_callback callback, void *user)
+{
+    auto settings = file_options(options);
+
+    if (!settings || !path)
+    {
+        return 0;
+    }
+
+    if (!settings->contains("name") && !settings->contains("id"))
+    {
+        (*settings)["name"] = std::filesystem::path(path).filename().string();
+    }
+
+    if (!settings->contains("contentType"))
+    {
+        (*settings)["contentType"] = type_of(path);
+    }
+
+    return send_file(client, from_disk(path), std::move(*settings), callback, user);
+}
+
+uint64_t ansekai_download(ansekai_client *client, const char *file_id, uint64_t offset, uint64_t length, ansekai_callback callback, void *user)
+{
+    if (!client || !client->client || !file_id)
+    {
+        return 0;
+    }
+
+    try
+    {
+        return client->client->download(file_id, offset, length, "", adapt(callback, user));
+    }
+    catch (...)
+    {
+        return 0;
+    }
+}
+
+uint64_t ansekai_download_file(ansekai_client *client, const char *file_id, const char *path, ansekai_callback callback, void *user)
+{
+    if (!client || !client->client || !file_id || !path || !*path)
+    {
+        return 0;
+    }
+
+    try
+    {
+        return client->client->download(file_id, 0, 0, path, adapt(callback, user));
+    }
+    catch (...)
+    {
+        return 0;
+    }
+}
+
+int ansekai_transfer_progress(ansekai_client *client, uint64_t request, uint64_t *done, uint64_t *total)
+{
+    uint64_t moved = 0;
+    uint64_t whole = 0;
+    bool running = client && client->client && client->client->progress(request, moved, whole);
+
+    if (done)
+    {
+        *done = moved;
+    }
+
+    if (total)
+    {
+        *total = whole;
+    }
+
+    return running ? 1 : 0;
+}
+
+void ansekai_cancel_transfer(ansekai_client *client, uint64_t request)
+{
+    if (client && client->client)
+    {
+        client->client->cancel(request);
     }
 }

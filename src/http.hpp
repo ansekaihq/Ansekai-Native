@@ -3,6 +3,8 @@
 #include "net.hpp"
 #include "tls.hpp"
 
+#include <cstdint>
+#include <functional>
 #include <map>
 #include <memory>
 #include <optional>
@@ -27,12 +29,28 @@ namespace ansekai::http
         std::string text() const;
     };
 
+    // A body too big to hold, read a piece at a time from where it lies
+    struct Source
+    {
+        uint64_t size = 0;
+        std::function<long(char *, std::size_t)> read; // Bytes it put in, below 0 when the source broke
+        std::function<bool()> rewind;                  // Back to the start, for a call that goes again
+    };
+
     struct Request
     {
         std::string method; // GET or POST
         std::string path;   // Like /api/data/set
         std::vector<std::pair<std::string, std::string>> headers;
         std::string body;
+        Source *source = nullptr; // Sent instead of body when set
+
+        // Where the body of an answer that worked goes instead of the memory, with no limit on its size, false stops it
+        std::function<bool(const char *, std::size_t)> sink{};
+        std::function<bool()> reset{}; // Drop what the sink took, for a call that goes again
+
+        // How far the bytes went each way, false stops the call with "aborted"
+        std::function<bool(uint64_t done, uint64_t total)> progress{};
     };
 
     struct Response

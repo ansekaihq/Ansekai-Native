@@ -107,8 +107,74 @@ struct Pool::Connection
         return true;
     }
 
+    // Send the body of a source a piece at a time
+    bool stream(const ansekai::http::Request &request, std::string &error)
+    {
+        char chunk[64 * 1024];
+        uint64_t sent = 0;
+
+        while (sent < request.source->size)
+        {
+            long got = request.source->read(chunk, static_cast<std::size_t>(std::min<uint64_t>(sizeof(chunk), request.source->size - sent)));
+
+            if (got <= 0)
+            {
+                error = "read_failed";
+                return false;
+            }
+
+            if (send(std::string(chunk, static_cast<std::size_t>(got))) < 0)
+            {
+                error = "network_error";
+                return false;
+            }
+
+            sent += static_cast<uint64_t>(got);
+
+            if (request.progress && !request.progress(sent, request.source->size))
+            {
+                error = "aborted";
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    // Hand body bytes to the sink of a request, or keep them
+    bool take(const ansekai::http::Request *request, Response &response, const char *data, std::size_t size, uint64_t &done, uint64_t total, std::string &error)
+    {
+        done += size;
+
+        if (sinking(request, response))
+        {
+            if (!request->sink(data, size))
+            {
+                error = "write_failed";
+                return false;
+            }
+        }
+        else
+        {
+            response.body.append(data, size);
+        }
+
+        if (request && request->progress && request->method == "GET" && !request->progress(done, total))
+        {
+            error = "aborted";
+            return false;
+        }
+
+        return true;
+    }
+
+    static bool sinking(const ansekai::http::Request *request, const Response &response)
+    {
+        return request && request->sink && response.status >= 200 && response.status < 300;
+    }
+
     // Read the status, the headers and the body of one answer
-    bool read(Response &response, bool &keep, std::string &error)
+    bool read(Response &response, bool &keep, std::string &error, const ansekai::http::Request *request = nullptr)
     {
         std::string status;
 
@@ -150,11 +216,42 @@ struct Pool::Connection
 
         if (lower(response.header("transfer-encoding")).find("chunked") != std::string::npos)
         {
-            return chunked(response, error);
+            return chunked(response, error, request);
         }
 
         std::size_t length = 0;
         auto declared = response.header("content-length");
+
+        // A body for a sink goes on as it comes, it is never all in memory
+        if (!declared.empty() && sinking(request, response))
+        {
+            uint64_t done = 0;
+
+            if (!number(declared, length))
+            {
+                error = "network_error";
+                return false;
+            }
+
+            while (done < length)
+            {
+                if (buffer.empty() && !more(error))
+                {
+                    return false;
+                }
+
+                std::size_t count = static_cast<std::size_t>(std::min<uint64_t>(buffer.size(), length - done));
+
+                if (!take(request, response, buffer.data(), count, done, length, error))
+                {
+                    return false;
+                }
+
+                buffer.erase(0, count);
+            }
+
+            return true;
+        }
 
         if (!declared.empty())
         {
@@ -187,14 +284,16 @@ struct Pool::Connection
         return true;
     }
 
-    bool chunked(Response &response, std::string &error)
+    bool chunked(Response &response, std::string &error, const ansekai::http::Request *request)
     {
+        uint64_t done = 0;
+
         while (true)
         {
             std::string size_line;
             std::size_t size = 0;
 
-            if (!line(size_line, error) || !number(trim(size_line.substr(0, size_line.find(';'))), size, 16) || response.body.size() + size > kMaxBody)
+            if (!line(size_line, error) || !number(trim(size_line.substr(0, size_line.find(';'))), size, 16) || (!sinking(request, response) && response.body.size() + size > kMaxBody))
             {
                 error = error.empty() ? "network_error" : error;
                 return false;
@@ -210,12 +309,11 @@ struct Pool::Connection
                 return error.empty();
             }
 
-            if (!fill(size + 2, error))
+            if (!fill(size + 2, error) || !take(request, response, buffer.data(), size, done, 0, error))
             {
                 return false;
             }
 
-            response.body.append(buffer, 0, size);
             buffer.erase(0, size + 2);
         }
     }
@@ -335,7 +433,7 @@ std::optional<Response> Pool::send(const Url &url, const Request &request, std::
 
     if (request.method != "GET")
     {
-        head += "Content-Length: " + std::to_string(request.body.size()) + "\r\n";
+        head += "Content-Length: " + std::to_string(request.source ? request.source->size : request.body.size()) + "\r\n";
     }
 
     std::string bytes = head + "\r\n" + request.body;
@@ -376,7 +474,22 @@ std::optional<Response> Pool::send(const Url &url, const Request &request, std::
         bool keep = false;
         bool sent = connection->send(bytes) >= 0;
 
-        if (sent && connection->read(response, keep, error))
+        // A body that goes again starts from its first byte
+        if (sent && request.source && attempt > 0 && !request.source->rewind())
+        {
+            error = "read_failed";
+            open_.erase(key);
+            return std::nullopt;
+        }
+
+        // A server may answer before the whole body came, like for a file too big, so a body that broke on the network still reads the answer
+        if (sent && request.source && !connection->stream(request, error) && (error == "aborted" || error == "read_failed"))
+        {
+            open_.erase(key);
+            return std::nullopt;
+        }
+
+        if (sent && connection->read(response, keep, error, &request))
         {
             if (!keep)
             {
@@ -389,7 +502,7 @@ std::optional<Response> Pool::send(const Url &url, const Request &request, std::
         open_.erase(key);
 
         // Only a connection that was open before and gave nothing back is tried again, the server may have run a call that broke halfway
-        if (!reused || error == "timeout" || response.status != 0)
+        if (!reused || error == "timeout" || error == "aborted" || error == "write_failed" || response.status != 0)
         {
             return std::nullopt;
         }

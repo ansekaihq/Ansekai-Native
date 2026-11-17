@@ -184,7 +184,7 @@ endif()
 
 # Programs the end to end tests of the backend run against a real server
 if(ANSEKAI_EXAMPLES)
-    foreach(example smoke rooms live links)
+    foreach(example smoke rooms live links files)
         add_executable(ansekai_${example} examples/${example}.c)
         target_link_libraries(ansekai_${example} PRIVATE ansekai)
 

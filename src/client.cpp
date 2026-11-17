@@ -5,6 +5,8 @@
 #include <algorithm>
 #include <cctype>
 #include <chrono>
+#include <cstdio>
+#include <filesystem>
 #include <map>
 #include <optional>
 #include <set>
@@ -618,6 +620,20 @@ Result Client::over_http(http::Pool &pool, const std::string &method, const json
 // Every call to the server goes through here, it follows the game to the server that holds it
 Result Client::request(http::Pool &pool, const std::string &verb, const std::string &path, const json *body, const std::string &token, bool again)
 {
+    http::Request request{verb, path, {}, ""};
+
+    if (body)
+    {
+        request.headers.emplace_back("Content-Type", "application/json");
+        request.body = body->dump();
+    }
+
+    return exchange(pool, request, token, again);
+}
+
+// A request that is ready, with the key and the token of the player added, a body for a sink stays out of the result
+Result Client::exchange(http::Pool &pool, http::Request request, const std::string &token, bool again)
+{
     http::Url url;
 
     {
@@ -626,29 +642,25 @@ Result Client::request(http::Pool &pool, const std::string &verb, const std::str
         url = home_;
     }
 
-    http::Request request{verb, path, {{"X-Ansekai-Key", options_.game_key}}, ""};
+    http::Request sent = request;
 
-    if (body)
-    {
-        request.headers.emplace_back("Content-Type", "application/json");
-        request.body = body->dump();
-    }
+    sent.headers.emplace_back("X-Ansekai-Key", options_.game_key);
 
     if (!token.empty())
     {
-        request.headers.emplace_back("Authorization", "Bearer " + token);
+        sent.headers.emplace_back("Authorization", "Bearer " + token);
     }
 
     std::string error;
-    auto response = pool.send(url, request, error);
+    auto response = pool.send(url, sent, error);
 
     if (!response)
     {
         // A remembered home that doesn't answer may be a stale note, the address the game was given knows the new one
-        if (!again && forget_home())
+        if (!again && error != "aborted" && error != "read_failed" && error != "write_failed" && forget_home())
         {
             locate(pool);
-            return this->request(pool, verb, path, body, token, true);
+            return retry(request, error) ? exchange(pool, std::move(request), token, true) : failed(error);
         }
 
         return failed(error);
@@ -680,7 +692,7 @@ Result Client::request(http::Pool &pool, const std::string &verb, const std::str
             }
 
             storage_.set("home", home->text());
-            return this->request(pool, verb, path, body, token, true);
+            return retry(request, error) ? exchange(pool, std::move(request), token, true) : failed(error);
         }
     }
 
@@ -696,6 +708,18 @@ Result Client::request(http::Pool &pool, const std::string &verb, const std::str
 
     result.body = answer.is_discarded() || response->body.empty() ? "null" : response->body;
     return result;
+}
+
+// A body read from a file starts again from its first byte, a sink drops what it took
+bool Client::retry(const http::Request &request, std::string &error)
+{
+    if ((request.source && !request.source->rewind()) || (request.reset && !request.reset()))
+    {
+        error = request.source ? "read_failed" : "write_failed";
+        return false;
+    }
+
+    return true;
 }
 
 // The reply on a road is the same answer as over HTTP, with the wishes of the module inside it
@@ -1312,6 +1336,185 @@ uint64_t Client::start(std::function<Result(http::Pool &)> task, Done done)
 
     wake_.notify_one();
     return id;
+}
+
+// An upload or a download goes in line with the calls, the game can ask how far it went and stop it
+uint64_t Client::transfer(std::function<Result(http::Pool &, Transfer &)> task, Done done)
+{
+    auto state = std::make_shared<Transfer>();
+    std::shared_ptr<uint64_t> id = std::make_shared<uint64_t>(0);
+
+    *id = start([task = std::move(task), state](http::Pool &pool) { return task(pool, *state); },
+                [this, id, done = std::move(done)](const Result &result) {
+                    {
+                        std::lock_guard lock(transfers_mutex_);
+
+                        transfers_.erase(*id);
+                    }
+
+                    if (done)
+                    {
+                        done(result);
+                    }
+                });
+
+    if (*id != 0)
+    {
+        std::lock_guard lock(transfers_mutex_);
+
+        transfers_[*id] = state;
+    }
+
+    return *id;
+}
+
+uint64_t Client::upload(std::shared_ptr<http::Source> source, json options, Done done)
+{
+    return transfer(
+        [this, source, options = std::move(options)](http::Pool &pool, Transfer &state) {
+            std::string token = this->token();
+
+            if (token.empty())
+            {
+                return failed("not_signed_in");
+            }
+
+            std::string query = "name=" + encode(text_of(options, "name"));
+
+            for (const char *field : {"access", "folder", "id"})
+            {
+                if (!text_of(options, field).empty())
+                {
+                    query += std::string("&") + field + "=" + encode(text_of(options, field));
+                }
+            }
+
+            std::string type = text_of(options, "contentType");
+            http::Request request{"POST", "/api/storage/upload?" + query, {{"Content-Type", type.empty() ? "application/octet-stream" : type}}, ""};
+
+            state.total = source->size;
+            request.source = source.get();
+            request.progress = [&state](uint64_t done, uint64_t) {
+                state.done = done;
+                return !state.cancelled.load();
+            };
+
+            locate(pool);
+            return exchange(pool, std::move(request), token);
+        },
+        std::move(done));
+}
+
+uint64_t Client::download(const std::string &id, uint64_t offset, uint64_t length, const std::string &path, Done done)
+{
+    return transfer(
+        [this, id, offset, length, path](http::Pool &pool, Transfer &state) {
+            // A file comes in next to its path and takes its name only when every byte is there, a broken download leaves nothing behind
+            std::string part = path + ".part";
+            std::unique_ptr<std::FILE, int (*)(std::FILE *)> file(nullptr, std::fclose);
+            std::string memory;
+            uint64_t written = 0;
+
+            if (!path.empty())
+            {
+                file.reset(std::fopen(part.c_str(), "wb"));
+
+                if (!file)
+                {
+                    return failed("write_failed");
+                }
+            }
+
+            http::Request request{"GET", "/api/storage/file?id=" + encode(id), {}, ""};
+
+            if (offset > 0 || length > 0)
+            {
+                request.headers.emplace_back("Range", "bytes=" + std::to_string(offset) + "-" + (length > 0 ? std::to_string(offset + length - 1) : ""));
+            }
+
+            request.sink = [&](const char *data, std::size_t size) {
+                written += size;
+
+                if (file)
+                {
+                    return std::fwrite(data, 1, size, file.get()) == size;
+                }
+
+                memory.append(data, size);
+                return true;
+            };
+            request.reset = [&] {
+                written = 0;
+                memory.clear();
+
+                return !file || (std::fflush(file.get()) == 0 && std::freopen(part.c_str(), "wb", file.get()) != nullptr);
+            };
+            request.progress = [&state](uint64_t done, uint64_t total) {
+                state.done = done;
+                state.total = total;
+                return !state.cancelled.load();
+            };
+
+            locate(pool);
+
+            Result result = exchange(pool, std::move(request), token());
+            bool closed = !file || std::fclose(file.release()) == 0;
+
+            if (result.error.empty() && !closed)
+            {
+                result = failed("write_failed");
+            }
+
+            if (!path.empty())
+            {
+                std::error_code problem;
+
+                if (result.error.empty())
+                {
+                    std::filesystem::rename(part, path, problem);
+                }
+
+                if (!result.error.empty() || problem)
+                {
+                    std::filesystem::remove(part, problem);
+                    return result.error.empty() ? failed("write_failed") : result;
+                }
+
+                result.body = json{{"path", path}, {"size", written}}.dump();
+            }
+            else if (result.error.empty())
+            {
+                result.body = std::move(memory);
+            }
+
+            return result;
+        },
+        std::move(done));
+}
+
+bool Client::progress(uint64_t request, uint64_t &done, uint64_t &total)
+{
+    std::lock_guard lock(transfers_mutex_);
+    auto found = transfers_.find(request);
+
+    if (found == transfers_.end())
+    {
+        return false;
+    }
+
+    done = found->second->done;
+    total = found->second->total;
+    return true;
+}
+
+void Client::cancel(uint64_t request)
+{
+    std::lock_guard lock(transfers_mutex_);
+
+    if (auto found = transfers_.find(request); found != transfers_.end())
+    {
+        found->second->cancelled = true;
+    }
 }
 
 // The calls of rooms always need a player and always go over HTTP

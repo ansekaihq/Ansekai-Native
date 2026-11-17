@@ -121,6 +121,18 @@ namespace ansekai
         // A message to a room that waits for the room to take it
         uint64_t room_send(uint64_t handle, nlohmann::json message, Done done);
 
+        // Save bytes as a file of the signed in player: name, access, folder and contentType in options, or id to put new bytes under a file
+        uint64_t upload(std::shared_ptr<http::Source> source, nlohmann::json options, Done done);
+
+        // Read the bytes of a file into a path, or into the body of the result with an empty path, a length of 0 reads to the end
+        uint64_t download(const std::string &id, uint64_t offset, uint64_t length, const std::string &path, Done done);
+
+        // How far an upload or a download went, false when it isn't running
+        bool progress(uint64_t request, uint64_t &done, uint64_t &total);
+
+        // Stop an upload or a download, it ends with "aborted"
+        void cancel(uint64_t request);
+
         // Why the client can't work, empty when it can
         const std::string &problem() const;
 
@@ -160,11 +172,22 @@ namespace ansekai
             std::chrono::steady_clock::time_point link_failed; // Its TCP or UDP didn't open, the road that stands in stays a while
         };
 
+        // An upload or a download while it runs
+        struct Transfer
+        {
+            std::atomic<uint64_t> done{0};
+            std::atomic<uint64_t> total{0};
+            std::atomic<bool> cancelled{false};
+        };
+
         void work();
         Result run(http::Pool &pool, const Job &job, std::string &move);
         Result send(http::Pool &pool, const std::string &key, const std::string &method, const nlohmann::json &params, const std::string &token, bool again = false);
         Result over_http(http::Pool &pool, const std::string &method, const nlohmann::json &params, const std::string &token);
         Result request(http::Pool &pool, const std::string &verb, const std::string &path, const nlohmann::json *body, const std::string &token, bool again = false);
+        Result exchange(http::Pool &pool, http::Request request, const std::string &token, bool again = false);
+        bool retry(const http::Request &request, std::string &error);
+        uint64_t transfer(std::function<Result(http::Pool &, Transfer &)> task, Done done);
         Result over_road(Road &road, const std::string &method, const nlohmann::json &params, const std::string &token);
         std::shared_ptr<Road> road_of(const std::string &key);
         std::shared_ptr<Road> open_lane(http::Pool &pool, const std::string &key, const std::string &protocol);
@@ -213,5 +236,8 @@ namespace ansekai
         uint64_t next_room_ = 1;
         std::mutex rooms_mutex_;
         std::atomic<uint64_t> match_round_{0}; // Goes up when the game stops every wait in line
+
+        std::map<uint64_t, std::shared_ptr<Transfer>> transfers_;
+        std::mutex transfers_mutex_;
     };
 } // namespace ansekai

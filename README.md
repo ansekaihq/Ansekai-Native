@@ -104,6 +104,30 @@ A room whose template asks for TCP, UDP or WebTransport is joined over it when t
 
 `ansekai_destroy` drops calls that are still waiting. A call already on the network finishes first, it waits at most `timeout_ms`.
 
+### Files
+
+```c
+static void uploaded(void *user, const ansekai_result *result)
+{
+    /* result->body is {"file":{"id":...}}, keep the id to reach the file again */
+}
+
+uint64_t upload = ansekai_upload_file(client, "saves/slot1.bin", "{\"folder\":\"saves\"}", uploaded, NULL);
+
+/* Every frame while it runs */
+uint64_t done, total;
+if (ansekai_transfer_progress(client, upload, &done, &total)) {
+    /* draw done of total */
+}
+
+ansekai_download_file(client, "<id of the file>", "saves/slot1.bin", downloaded, NULL);
+ansekai_download(client, "<id of the file>", 0, 0, in_memory, NULL); /* result->body and result->body_size hold the bytes */
+```
+
+`ansekai_upload_file` and `ansekai_download_file` move a file a piece at a time, a file of any size never sits whole in memory. A download goes to `path.part` and takes its name only when every byte came, a broken one leaves nothing. `ansekai_upload` saves bytes of memory, `ansekai_download` reads a file or a part of it into memory with an offset and a length. Options of an upload are JSON: `name`, `access` (private, players or public), `folder` and `contentType`, or `id` to put new bytes under a file that keeps its id. `ansekai_cancel_transfer` stops one, it ends with `aborted`.
+
+The bytes always go over HTTPS, whatever connection the storage module takes, and its Only this connection lets them in. HTTP can pick up a download in the middle, a CDN can keep it and a signed link works without headers. Every other call of storage, `storage.list`, `storage.info`, `storage.update`, `storage.delete` and `storage.url`, goes through `ansekai_call` on the connection of the module.
+
 ### Where the session file goes
 
 | Platform | Folder |
@@ -142,7 +166,7 @@ That gives a shared library: `libansekai.so`, `libansekai.dylib` or `ansekai.dll
 | Android | `cmake -S . -B build -G Ninja -DCMAKE_TOOLCHAIN_FILE=$ANDROID_NDK/build/cmake/android.toolchain.cmake -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=24` |
 | iOS | `cmake -S . -B build -G Xcode -DCMAKE_SYSTEM_NAME=iOS -DANSEKAI_SHARED=OFF -DANSEKAI_EXAMPLES=OFF` |
 
-`examples/` holds the programs the end to end tests of the backend run when they are built: `ansekai_smoke` for a whole session over HTTP and TLS, `ansekai_links` for modules over TCP and UDP with every cipher and over WebTransport, `ansekai_rooms` for rooms in both formats and on every connection, and `ansekai_live` for a subscription that comes back after the server cut its socket, and `ansekai_siv` for AES-GCM-SIV against vectors of another implementation.
+`examples/` holds the programs the end to end tests of the backend run when they are built: `ansekai_smoke` for a whole session over HTTP and TLS, `ansekai_links` for modules over TCP and UDP with every cipher and over WebTransport, `ansekai_rooms` for rooms in both formats and on every connection, `ansekai_live` for a subscription that comes back after the server cut its socket, `ansekai_files` for uploads and downloads, and `ansekai_siv` for AES-GCM-SIV against vectors of another implementation.
 
 Mbed TLS has no AES-GCM-SIV, `src/siv.cpp` builds it from AES of Mbed TLS as RFC 8452 says, with POLYVAL through the GHASH field like its appendix A. Its multiplication takes the same time for every bit.
 
@@ -157,6 +181,8 @@ Mbed TLS has no AES-GCM-SIV, `src/siv.cpp` builds it from AES of Mbed TLS as RFC
 | TCP and UDP Self for modules and rooms, with every cipher of the server: ChaCha20-Poly1305, AES-128/256-GCM, ARIA-256-GCM and AES-128/256-GCM-SIV | Done |
 | ML-KEM 512, 768 and 1024 key exchange on top of TLS | Done |
 | WebTransport for modules and rooms, over HTTP/3 and QUIC | Done |
+| X25519MLKEM768 first on every TLS: HTTPS, WebSockets and QUIC | Done |
+| Uploads and downloads of files, streamed from and to the disk, with progress and cancel | Done |
 
 A module whose TCP or UDP can't be reached takes what its settings name for browsers, WebTransport then the WebSocket by default, and a module that only takes TCP or UDP still lets those in. It tries TCP or UDP again a minute later, not on every call. A module that asks for WebTransport takes the WebSocket where UDP is blocked. `result->protocol` names the connection a module wants and `ansekai_protocol` the one in use.
 
