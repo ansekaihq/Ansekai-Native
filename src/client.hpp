@@ -187,6 +187,8 @@ namespace ansekai
         Result request(http::Pool &pool, const std::string &verb, const std::string &path, const nlohmann::json *body, const std::string &token, bool again = false);
         Result exchange(http::Pool &pool, http::Request request, const std::string &token, bool again = false);
         bool retry(const http::Request &request, std::string &error);
+        Result over_road(http::Pool &pool, const nlohmann::json &head, http::Source *body, const http::Request &request, bool &taken);
+        void hint(http::Pool &pool, const std::string &key, const Result &result);
         uint64_t transfer(std::function<Result(http::Pool &, Transfer &)> task, Done done);
         Result over_road(Road &road, const std::string &method, const nlohmann::json &params, const std::string &token);
         std::shared_ptr<Road> road_of(const std::string &key);

@@ -15,6 +15,7 @@
 #include <chrono>
 #include <cstring>
 #include <deque>
+#include <map>
 #include <vector>
 
 /**
@@ -37,6 +38,9 @@ constexpr int kListenMs = 20; // The longest the reader sleeps, a write of anoth
 constexpr std::chrono::seconds kIdleTimeout(30);
 constexpr std::chrono::seconds kKeepAlive(10); // The server drops a connection quiet for 30 seconds
 constexpr uint64_t kWebTransportBidi = 0x41;
+constexpr uint64_t kFileAhead = 1 << 20;     // Bytes of an upload that wait for their acks, the next piece waits above this
+constexpr std::size_t kFilePiece = 64 * 1024;
+constexpr uint64_t kFileStopped = 0x10c;      // H3_REQUEST_CANCELLED, a file the game stopped
 
 namespace
 {
@@ -105,29 +109,112 @@ namespace
         return true;
     }
 
-    // Bytes given to the stream of the session, they stay until the server acks them
+    // Bytes given to a stream, they stay until the server acks them
+    // QUIC keeps pointers to what it sent and sends it again from there when a packet is lost, so bytes it has never move:
+    // they sit in chunks that stay where they are, only the last chunk grows and only while QUIC has nothing of it
     struct Outgoing
     {
-        std::string data;
-        uint64_t base = 0;       // The stream offset of data[0]
-        std::size_t written = 0; // Bytes handed to QUIC
+        std::deque<std::string> chunks;
+        uint64_t base = 0;    // The stream offset of the first byte of the first chunk
+        uint64_t size = 0;    // Bytes in the chunks
+        uint64_t written = 0; // Bytes handed to QUIC, counted from base
         bool blocked = false;
+        bool fin = false;
+        bool fin_written = false;
 
-        void acked(uint64_t offset, uint64_t length)
+        void append(std::string_view bytes)
         {
-            uint64_t end = offset + length;
-
-            if (end <= base)
+            if (bytes.empty())
             {
                 return;
             }
 
-            std::size_t drop = static_cast<std::size_t>(std::min<uint64_t>(end - base, written));
+            if (!chunks.empty() && written <= size - chunks.back().size())
+            {
+                chunks.back().append(bytes);
+            }
+            else
+            {
+                chunks.emplace_back(bytes);
+            }
 
-            data.erase(0, drop);
-            base += drop;
-            written -= drop;
+            size += bytes.size();
         }
+
+        // In front of everything, only while QUIC has nothing yet
+        void prepend(const std::string &bytes)
+        {
+            if (chunks.empty())
+            {
+                chunks.emplace_back(bytes);
+            }
+            else
+            {
+                chunks.front().insert(0, bytes);
+            }
+
+            size += bytes.size();
+        }
+
+        uint64_t unsent() const
+        {
+            return size - written;
+        }
+
+        bool waiting() const
+        {
+            return written < size || (fin && !fin_written);
+        }
+
+        // The next bytes for QUIC, from one chunk
+        std::string_view next() const
+        {
+            uint64_t skip = written;
+
+            for (const std::string &chunk : chunks)
+            {
+                if (skip < chunk.size())
+                {
+                    return std::string_view(chunk).substr(skip);
+                }
+
+                skip -= chunk.size();
+            }
+
+            return {};
+        }
+
+        void wrote(std::size_t count)
+        {
+            written += count;
+            fin_written = fin && written == size;
+        }
+
+        // QUIC acks from the start of the stream on, a chunk goes once all of it was acked
+        void acked(uint64_t offset, uint64_t length)
+        {
+            uint64_t end = offset + length;
+
+            while (!chunks.empty() && base + chunks.front().size() <= end && chunks.front().size() <= written)
+            {
+                uint64_t gone = chunks.front().size();
+
+                base += gone;
+                size -= gone;
+                written -= gone;
+                chunks.pop_front();
+            }
+        }
+    };
+
+    // A file on a stream of its own, the caller takes what came and gives the room back to flow control as it goes
+    struct FileStream
+    {
+        Outgoing out;
+        std::string in;
+        bool ended = false;    // The server ended its side or reset the stream
+        bool closed = false;   // QUIC let the stream go, nothing of it is sent again
+        bool finished = false; // The caller is done with it
     };
 
 } // namespace
@@ -168,6 +255,7 @@ namespace ansekai::wt
         int64_t session = -1; // The CONNECT stream, the session has its id
         int64_t stream = -1;  // The stream both ways for what must arrive
         Outgoing out;
+        std::map<int64_t, FileStream> files; // Streams of files, each until QUIC and the caller are both done with it
         std::deque<std::string> datagrams; // With the quarter of the session id in front
         std::string in;                    // Packets of the stream that aren't whole yet
         std::deque<std::string> arrived;   // Whole packets for the game, handed over outside the lock
@@ -391,6 +479,16 @@ namespace
             return 0;
         }
 
+        // The bytes of a file give their room on the stream back as the caller takes them
+        if (auto file = state.files.find(stream_id); file != state.files.end())
+        {
+            file->second.in.append(reinterpret_cast<const char *>(data), size);
+            file->second.ended = file->second.ended || (flags & NGTCP2_STREAM_DATA_FLAG_FIN) != 0;
+            ngtcp2_conn_extend_max_offset(conn, size);
+            state.changed.notify_all();
+            return 0;
+        }
+
         if (state.h3 == nullptr)
         {
             return 0;
@@ -418,6 +516,13 @@ namespace
             return 0;
         }
 
+        if (auto file = state.files.find(stream_id); file != state.files.end())
+        {
+            file->second.out.acked(offset, length);
+            state.changed.notify_all();
+            return 0;
+        }
+
         return state.h3 != nullptr && nghttp3_conn_add_ack_offset(state.h3, stream_id, length) != 0 ? NGTCP2_ERR_CALLBACK_FAILURE : 0;
     }
 
@@ -429,6 +534,20 @@ namespace
         if (stream_id == state.session || stream_id == state.stream)
         {
             state.fail("network_error");
+        }
+
+        if (auto file = state.files.find(stream_id); file != state.files.end())
+        {
+            file->second.closed = true;
+            file->second.ended = true;
+
+            if (file->second.finished)
+            {
+                state.files.erase(file);
+            }
+
+            state.changed.notify_all();
+            return 0;
         }
 
         if (state.h3 != nullptr && stream_id != state.stream)
@@ -448,6 +567,13 @@ namespace
     {
         auto &state = *static_cast<State *>(user_data);
 
+        if (auto file = state.files.find(stream_id); file != state.files.end())
+        {
+            file->second.ended = true;
+            state.changed.notify_all();
+            return 0;
+        }
+
         if (state.h3 != nullptr && stream_id != state.stream)
         {
             nghttp3_conn_shutdown_stream_read(state.h3, stream_id);
@@ -463,6 +589,10 @@ namespace
         if (stream_id == state.stream)
         {
             state.out.blocked = false;
+        }
+        else if (auto file = state.files.find(stream_id); file != state.files.end())
+        {
+            file->second.out.blocked = false;
         }
         else if (state.h3 != nullptr)
         {
@@ -614,7 +744,7 @@ namespace
             int fin = 0;
             std::array<nghttp3_vec, 16> vecs{};
             nghttp3_ssize count = 0;
-            bool own = false;
+            Outgoing *own = nullptr;
 
             if (state.h3 != nullptr && ngtcp2_conn_get_max_data_left(state.conn) > 0)
             {
@@ -626,12 +756,29 @@ namespace
                 }
             }
 
-            if (stream_id < 0 && state.stream >= 0 && !state.out.blocked && state.out.written < state.out.data.size())
+            // The stream of the calls goes before the files, a file never holds a call up
+            if (stream_id < 0 && state.stream >= 0 && !state.out.blocked && state.out.waiting())
             {
                 stream_id = state.stream;
-                own = true;
-                vecs[0] = {reinterpret_cast<uint8_t *>(state.out.data.data() + state.out.written), state.out.data.size() - state.out.written};
+                own = &state.out;
+            }
+
+            for (auto file = state.files.begin(); stream_id < 0 && file != state.files.end(); ++file)
+            {
+                if (!file->second.closed && !file->second.out.blocked && file->second.out.waiting())
+                {
+                    stream_id = file->first;
+                    own = &file->second.out;
+                }
+            }
+
+            if (own != nullptr)
+            {
+                std::string_view bytes = own->next();
+
+                vecs[0] = {reinterpret_cast<uint8_t *>(const_cast<char *>(bytes.data())), bytes.size()};
                 count = 1;
+                fin = own->fin && own->written + bytes.size() == own->size ? 1 : 0;
             }
 
             ngtcp2_ssize accepted = -1;
@@ -665,9 +812,9 @@ namespace
 
             if (accepted >= 0 && stream_id >= 0)
             {
-                if (own)
+                if (own != nullptr)
                 {
-                    state.out.written += static_cast<std::size_t>(accepted);
+                    own->wrote(static_cast<std::size_t>(accepted));
                 }
                 else if (nghttp3_conn_add_write_offset(state.h3, stream_id, static_cast<std::size_t>(accepted)) != 0)
                 {
@@ -679,9 +826,9 @@ namespace
             {
                 if (written == NGTCP2_ERR_STREAM_DATA_BLOCKED || written == NGTCP2_ERR_STREAM_SHUT_WR)
                 {
-                    if (own)
+                    if (own != nullptr)
                     {
-                        state.out.blocked = true;
+                        own->blocked = true;
                     }
                     else if (state.h3 != nullptr)
                     {
@@ -742,7 +889,7 @@ namespace
 
             put_varint(head, kWebTransportBidi);
             put_varint(head, static_cast<uint64_t>(state.session));
-            state.out.data.insert(0, head);
+            state.out.prepend(head);
             state.phase = State::Phase::Open;
             state.changed.notify_all();
         }
@@ -1006,12 +1153,12 @@ bool Transport::send(const std::string &packet)
     State &state = *state_;
 
     // A server that stopped reading holds no more than a WebSocket would
-    if (!alive_ || state.phase != State::Phase::Open || state.out.data.size() - state.out.written + framed.size() > kMaxMessage)
+    if (!alive_ || state.phase != State::Phase::Open || state.out.unsent() + framed.size() > kMaxMessage)
     {
         return false;
     }
 
-    state.out.data += framed;
+    state.out.append(framed);
 
     if (!flush(state))
     {
@@ -1020,6 +1167,237 @@ bool Transport::send(const std::string &packet)
     }
 
     return true;
+}
+
+bool Transport::carries_files() const
+{
+    return true;
+}
+
+std::optional<json> Transport::file(const FileMove &move, std::string &error)
+{
+    State &state = *state_;
+    int64_t id = -1;
+
+    {
+        std::lock_guard lock(state.mutex);
+
+        if (!alive_ || state.phase != State::Phase::Open || ngtcp2_conn_open_bidi_stream(state.conn, &id, nullptr) != 0)
+        {
+            error = "network_error";
+            return std::nullopt;
+        }
+
+        std::string head;
+
+        put_varint(head, kWebTransportBidi);
+        put_varint(head, static_cast<uint64_t>(state.session));
+        head.push_back('\0');
+        put_varint(head, move.head.size());
+        head += move.head;
+
+        FileStream &file = state.files[id];
+
+        file.out.append(head);
+        file.out.fin = move.body == nullptr || move.body->size == 0;
+
+        if (!flush(state))
+        {
+            state.fail("network_error");
+        }
+    }
+
+    // The stream stays in the table until QUIC let it go too, it may still send its bytes again until then
+    auto finish = [&state, id](bool stop)
+    {
+        std::lock_guard lock(state.mutex);
+        auto file = state.files.find(id);
+
+        if (file == state.files.end())
+        {
+            return;
+        }
+
+        // A stopped file ends both ways, one the server answered early ends the bytes it still had to send
+        if (!file->second.closed && (stop || !file->second.out.fin))
+        {
+            stop ? ngtcp2_conn_shutdown_stream(state.conn, 0, id, kFileStopped) : ngtcp2_conn_shutdown_stream_write(state.conn, 0, id, kFileStopped);
+            flush(state);
+        }
+
+        file->second.finished = true;
+
+        if (file->second.closed)
+        {
+            state.files.erase(file);
+        }
+    };
+    auto failed = [&](const char *why)
+    {
+        error = why;
+        finish(true);
+        return std::nullopt;
+    };
+
+    // The bytes of an upload go as fast as the server acks them
+    if (move.body != nullptr && move.body->size > 0)
+    {
+        std::string chunk(kFilePiece, '\0');
+        uint64_t sent = 0;
+
+        while (sent < move.body->size)
+        {
+            {
+                std::unique_lock lock(state.mutex);
+                FileStream &file = state.files[id];
+
+                state.changed.wait_for(lock, std::chrono::milliseconds(kListenMs), [&] { return file.out.size < kFileAhead || file.ended || state.phase == State::Phase::Failed; });
+
+                if (state.phase == State::Phase::Failed)
+                {
+                    lock.unlock();
+                    return failed("network_error");
+                }
+
+                // The server answered before the last byte, like for a file too big
+                if (file.ended)
+                {
+                    break;
+                }
+
+                if (file.out.size >= kFileAhead)
+                {
+                    continue;
+                }
+            }
+
+            long read = move.body->read(chunk.data(), static_cast<std::size_t>(std::min<uint64_t>(chunk.size(), move.body->size - sent)));
+
+            if (read <= 0)
+            {
+                return failed("read_failed");
+            }
+
+            sent += static_cast<uint64_t>(read);
+
+            {
+                std::lock_guard lock(state.mutex);
+                FileStream &file = state.files[id];
+
+                file.out.append(std::string_view(chunk.data(), static_cast<std::size_t>(read)));
+                file.out.fin = sent == move.body->size;
+
+                if (!flush(state))
+                {
+                    state.fail("network_error");
+                }
+            }
+
+            if (move.progress && !move.progress(sent, move.body->size))
+            {
+                return failed("aborted");
+            }
+        }
+    }
+
+    // The answer: its head framed like a packet, then the bytes of a download until the end of the stream
+    std::string head;
+    std::optional<json> reply;
+    uint64_t length = 0;
+    uint64_t got = 0;
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms_);
+
+    for (;;)
+    {
+        std::string taken;
+        bool ended = false;
+
+        {
+            std::unique_lock lock(state.mutex);
+            FileStream &file = state.files[id];
+
+            state.changed.wait_for(lock, std::chrono::milliseconds(kListenMs), [&] { return !file.in.empty() || file.ended || state.phase == State::Phase::Failed; });
+
+            if (state.phase == State::Phase::Failed)
+            {
+                lock.unlock();
+                return failed("network_error");
+            }
+
+            taken = std::move(file.in);
+            file.in.clear();
+            ended = file.ended;
+
+            // What the caller took makes room for more, the reader sends it with its next packets
+            if (!taken.empty() && !file.closed)
+            {
+                ngtcp2_conn_extend_max_stream_offset(state.conn, id, taken.size());
+                flush(state);
+            }
+        }
+
+        if (!taken.empty())
+        {
+            deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms_);
+        }
+
+        std::string_view bytes = taken;
+
+        if (!reply)
+        {
+            head += taken;
+            bytes = {};
+
+            std::size_t position = 0;
+            uint64_t size = 0;
+
+            if (take_varint(head, position, size) && head.size() - position >= size)
+            {
+                json parsed = json::parse(head.substr(position, static_cast<std::size_t>(size)), nullptr, false);
+
+                reply = parsed.is_object() ? parsed : json::object();
+                length = reply->contains("length") && (*reply)["length"].is_number_unsigned() ? (*reply)["length"].get<uint64_t>() : 0;
+                head.erase(0, position + static_cast<std::size_t>(size));
+                taken = std::move(head);
+                bytes = taken;
+            }
+            else if (head.size() > kMaxMessage)
+            {
+                return failed("network_error");
+            }
+        }
+
+        if (!bytes.empty())
+        {
+            got += bytes.size();
+
+            if (got > length || !move.sink || !move.sink(bytes.data(), bytes.size()))
+            {
+                return failed(got > length ? "network_error" : "write_failed");
+            }
+
+            if (move.progress && !move.progress(got, length))
+            {
+                return failed("aborted");
+            }
+        }
+
+        if (ended)
+        {
+            if (!reply || got < length)
+            {
+                return failed("network_error");
+            }
+
+            finish(false);
+            return reply;
+        }
+
+        if (std::chrono::steady_clock::now() > deadline)
+        {
+            return failed("timeout");
+        }
+    }
 }
 
 bool Transport::send_datagram(const std::string &packet)

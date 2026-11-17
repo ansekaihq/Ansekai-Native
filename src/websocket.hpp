@@ -56,6 +56,10 @@ namespace ansekai::ws
 
         bool alive() const override;
 
+        // A file takes a WebSocket of its own, its bytes never wait in front of the calls on this one
+        bool carries_files() const override;
+        std::optional<nlohmann::json> file(const FileMove &move, std::string &error) override;
+
         // Say goodbye to the server, waiting calls end with network_error
         void close() override;
 
@@ -63,6 +67,8 @@ namespace ansekai::ws
         void shutdown();
 
     private:
+        std::optional<nlohmann::json> move_file(const FileMove &move, std::string &error);
+        bool pump(int wait_ms);
         bool write(int opcode, const std::string &payload);
         bool send_bytes(const std::string &bytes);
         void read();
@@ -84,6 +90,8 @@ namespace ansekai::ws
         Push push_;
         Lost lost_;
         Bytes bytes_;
+        std::function<void(const std::string &)> texts_; // A socket of a file hears its answer here instead of as a reply
+        http::Url url_;
         std::mt19937 masks_{std::random_device{}()};
 
         std::mutex waiting_mutex_;

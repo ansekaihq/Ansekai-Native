@@ -139,6 +139,7 @@ set(sources
     src/tls.cpp
     src/webtransport.cpp
     src/websocket.cpp
+    src/websocket_file.cpp
     src/wire.cpp
     "${CMAKE_CURRENT_BINARY_DIR}/generated/roots.cpp"
 )

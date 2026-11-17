@@ -50,6 +50,10 @@ namespace ansekai::wt
         // Send any JSON message with an id of its own and wait for the reply that names it
         std::optional<nlohmann::json> request(nlohmann::json message, std::string &error);
 
+        // A file takes a stream of its own in the session: a zero byte, its head, its bytes, flow control of QUIC keeps the pace both ways
+        bool carries_files() const override;
+        std::optional<nlohmann::json> file(const FileMove &move, std::string &error) override;
+
         // A packet on the stream, it arrives in order
         bool send(const std::string &packet);
 

@@ -204,8 +204,8 @@ ANSEKAI_API double ansekai_room_ping(ansekai_client *client, uint64_t room);
 ANSEKAI_API size_t ansekai_room_state(ansekai_client *client, uint64_t room, char *buffer, size_t size);
 
 /*
- * Files of storage. The bytes go over HTTPS whatever connection the module uses, every other call of storage like
- * "storage.list", "storage.info", "storage.update", "storage.delete" and "storage.url" goes through ansekai_call.
+ * Files of storage. The bytes follow the storage module: a WebSocket of their own or a stream of WebTransport, HTTPS otherwise.
+ * Every other call of storage like "storage.list", "storage.info", "storage.update", "storage.delete" and "storage.url" goes through ansekai_call.
  *
  * options is a JSON object or NULL: {"name":"save.bin","access":"private","folder":"saves","contentType":"application/octet-stream"}.
  * With "id" the bytes replace the ones of that file and its id stays. The body of the answer is {"file":{...}} with the id to keep.

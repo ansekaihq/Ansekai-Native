@@ -1,8 +1,9 @@
 /*
  * Files of storage through the C API, the end to end tests run it.
  *
- * ansekai_files <url> <game key> <email> <password> <ca pem file or -> <folder>
+ * ansekai_files <url> <game key> <email> <password> <ca pem file or -> <folder> [protocol]
  *
+ * With a protocol, websocket or webtransport, the storage module of the game asks for it and every file goes there.
  * It uploads a file of the disk and bytes of memory, reads them back whole and in part, replaces one, stops an upload halfway
  * and asks for a file that isn't there. The folder holds the files it writes.
  * It prints "ok" and returns 0, or prints the step that failed and returns 1.
@@ -167,6 +168,21 @@ int main(int argc, char **argv)
         return failed("register", out.error);
     }
 
+    /* A call of storage hears where the module wants to be, the files go on that road from then on */
+    const char *wanted = argc > 7 ? argv[7] : "http";
+
+    for (int round = 0; round < 50 && strcmp(ansekai_protocol(client, "storage"), wanted) != 0; round++)
+    {
+        reset(&out);
+        wait_for(ansekai_call(client, "storage.list", "{}", heard, &out), &out, NULL, NULL);
+        pause_ms(100);
+    }
+
+    if (strcmp(ansekai_protocol(client, "storage"), wanted) != 0)
+    {
+        return failed("storage moved", ansekai_protocol(client, "storage"));
+    }
+
     /* Three megabytes of the disk, they go a piece at a time and the progress follows them */
     const size_t big = 3 * 1024 * 1024 + 17;
     char *bytes = (char *)malloc(big);
@@ -310,6 +326,11 @@ int main(int argc, char **argv)
         strstr(out.body, "stopped.bin"))
     {
         return failed("storage.list", out.error[0] ? out.error : out.body);
+    }
+
+    if (strcmp(ansekai_protocol(client, "storage"), wanted) != 0)
+    {
+        return failed("storage stayed", ansekai_protocol(client, "storage"));
     }
 
     reset(&out);

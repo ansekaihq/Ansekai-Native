@@ -67,6 +67,8 @@ Socket::~Socket()
  */
 bool Socket::open(const http::Url &url, const std::string &target, std::string &error)
 {
+    url_ = url;
+
     if (!socket_.connect(url.host, url.port, timeout_ms_, error))
     {
         return false;
@@ -498,6 +500,10 @@ bool Socket::frames()
             }
 
             message_.clear();
+        }
+        else if (last && texts_)
+        {
+            texts_(std::exchange(message_, {}));
         }
         else if (last)
         {

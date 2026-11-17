@@ -1,13 +1,26 @@
 #pragma once
 
+#include "http.hpp"
+
 #include <nlohmann/json.hpp>
 
 #include <cstddef>
+#include <cstdint>
+#include <functional>
 #include <optional>
 #include <string>
 
 namespace ansekai
 {
+    // A file on a road of its own beside the calls: its head, the bytes of an upload, where the bytes of a download go
+    struct FileMove
+    {
+        std::string head; // JSON: {"method":"upload","key","token","size",...} or {"method":"download","key","token","id",...}
+        http::Source *body = nullptr;
+        std::function<bool(const char *, std::size_t)> sink;
+        std::function<bool(uint64_t done, uint64_t total)> progress; // False stops it with "aborted"
+    };
+
     // A connection that stays open to a server and carries the calls of a module: a WebSocket, TCP or UDP
     class Road
     {
@@ -26,6 +39,19 @@ namespace ansekai
         virtual bool fits(std::size_t) const
         {
             return true;
+        }
+
+        // Does this road carry the bytes of files: a WebSocket of their own or a stream of WebTransport
+        virtual bool carries_files() const
+        {
+            return false;
+        }
+
+        // Move one file, the reply is {"status", "headers", "body", "length"} and the bytes of a download went to the sink
+        virtual std::optional<nlohmann::json> file(const FileMove &, std::string &error)
+        {
+            error = "unsupported";
+            return std::nullopt;
         }
 
         virtual void close() = 0;

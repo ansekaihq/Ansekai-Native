@@ -1400,7 +1400,32 @@ uint64_t Client::upload(std::shared_ptr<http::Source> source, json options, Done
             };
 
             locate(pool);
-            return exchange(pool, std::move(request), token);
+
+            // The road of the module carries the bytes when it can, HTTP takes them otherwise
+            json head = {{"method", "upload"}, {"key", options_.game_key}, {"token", token}, {"size", source->size}, {"name", text_of(options, "name")}};
+
+            for (const char *field : {"access", "folder", "id"})
+            {
+                if (!text_of(options, field).empty())
+                {
+                    head[field] = text_of(options, field);
+                }
+            }
+
+            head["contentType"] = type.empty() ? "application/octet-stream" : type;
+
+            bool taken = false;
+            Result road = over_road(pool, head, source.get(), request, taken);
+
+            if (taken)
+            {
+                return road;
+            }
+
+            Result result = exchange(pool, std::move(request), token);
+
+            hint(pool, "storage", result);
+            return result;
         },
         std::move(done));
 }
@@ -1457,7 +1482,23 @@ uint64_t Client::download(const std::string &id, uint64_t offset, uint64_t lengt
 
             locate(pool);
 
-            Result result = exchange(pool, std::move(request), token());
+            json head = {{"method", "download"}, {"key", options_.game_key}, {"token", token()}, {"id", id}};
+
+            if (offset > 0 || length > 0)
+            {
+                head["offset"] = offset;
+                head["length"] = length;
+            }
+
+            bool taken = false;
+            Result result = over_road(pool, head, nullptr, request, taken);
+
+            if (!taken)
+            {
+                result = exchange(pool, std::move(request), token());
+                hint(pool, "storage", result);
+            }
+
             bool closed = !file || std::fclose(file.release()) == 0;
 
             if (result.error.empty() && !closed)
@@ -1490,6 +1531,82 @@ uint64_t Client::download(const std::string &id, uint64_t offset, uint64_t lengt
             return result;
         },
         std::move(done));
+}
+
+// A file on the road of storage: a WebSocket of its own or a stream of WebTransport, taken is false when HTTP has to carry it
+Result Client::over_road(http::Pool &, const json &head, http::Source *body, const http::Request &request, bool &taken)
+{
+    auto road = road_of("storage");
+
+    taken = false;
+
+    if (!road || !road->carries_files())
+    {
+        return {};
+    }
+
+    FileMove move{head.dump(), body, request.sink, request.progress};
+    std::string error;
+    auto reply = road->file(move, error);
+
+    // A road that broke gives the file to HTTP from its first byte, what the game stopped or couldn't read stays stopped
+    if (!reply)
+    {
+        if (error == "aborted" || error == "read_failed" || error == "write_failed")
+        {
+            taken = true;
+            return failed(error);
+        }
+
+        if ((body && !body->rewind()) || (request.reset && !request.reset()))
+        {
+            taken = true;
+            return failed(body ? "read_failed" : "write_failed");
+        }
+
+        return {};
+    }
+
+    taken = true;
+
+    Result result;
+    json answer = reply->value("body", json());
+
+    result.status = reply->value("status", 0);
+    result.body = answer.is_null() ? "null" : answer.dump();
+
+    if (result.status >= 400)
+    {
+        result.error = answer.is_object() && !text_of(answer, "error").empty() ? text_of(answer, "error") : "server_error";
+
+        if (answer.is_object() && answer.contains("retryAfter") && answer["retryAfter"].is_number_integer())
+        {
+            result.retry_after = answer["retryAfter"].get<int>();
+        }
+    }
+
+    return result;
+}
+
+// The bytes went over HTTP, the answer still says where the module wants them, the next file goes there
+void Client::hint(http::Pool &pool, const std::string &key, const Result &result)
+{
+    std::string move;
+
+    follow(key, result.protocol, result.browser, move);
+
+    if (!move.empty())
+    {
+        std::string wanted;
+
+        {
+            std::lock_guard lock(lanes_mutex_);
+
+            wanted = lanes_[move].wanted;
+        }
+
+        open_lane(pool, move, wanted);
+    }
 }
 
 bool Client::progress(uint64_t request, uint64_t &done, uint64_t &total)
