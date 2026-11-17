@@ -147,6 +147,7 @@ int main(int argc, char **argv)
     options.game_key = argv[2];
     options.ca_pem = ca;
     options.timeout_ms = 10000;
+    options.threads = 1; /* Calls wait in one line, so a stopped upload is surely still waiting when it is stopped */
     client = ansekai_create(&options);
 
     if (!client)
@@ -291,9 +292,12 @@ int main(int argc, char **argv)
         return failed("the replaced bytes", out.error);
     }
 
-    /* The game stops an upload, it ends with aborted and the call after it works */
+    /* The game stops an upload that waits behind another one, it ends with aborted and the one in front goes on */
+    answer first = {0};
+
     reset(&out);
 
+    uint64_t front = ansekai_upload_file(client, path, "{\"name\":\"front.bin\"}", heard, &first);
     uint64_t stopped = ansekai_upload_file(client, path, "{\"name\":\"stopped.bin\"}", heard, &out);
 
     ansekai_cancel_transfer(client, stopped);
@@ -302,6 +306,13 @@ int main(int argc, char **argv)
     {
         return failed("stop an upload", out.error);
     }
+
+    if (!wait_for(front, &first, NULL, NULL))
+    {
+        return failed("the upload in front of a stopped one", first.error);
+    }
+
+    reset(&first);
 
     /* A file that isn't there: its error, and no file at the path */
     snprintf(back, sizeof(back), "%s/missing.bin", argv[6]);
@@ -323,7 +334,7 @@ int main(int argc, char **argv)
     reset(&out);
 
     if (!wait_for(ansekai_call(client, "storage.list", "{}", heard, &out), &out, NULL, NULL) || !strstr(out.body, "level.bin") || !strstr(out.body, "note.bin") ||
-        strstr(out.body, "stopped.bin"))
+        !strstr(out.body, "front.bin") || strstr(out.body, "stopped.bin"))
     {
         return failed("storage.list", out.error[0] ? out.error : out.body);
     }
