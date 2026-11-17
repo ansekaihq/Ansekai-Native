@@ -95,6 +95,8 @@ target_include_directories(ansekai_quic
     PRIVATE "${ngtcp2_SOURCE_DIR}/crypto" "${ngtcp2_SOURCE_DIR}/lib" "${ngtcp2_BINARY_DIR}"
 )
 target_compile_definitions(ansekai_quic PRIVATE HAVE_CONFIG_H)
+# The log of picotls keeps a state for the whole process that its threads touch without a lock, the SDK never reads it
+target_compile_definitions(ansekai_quic PUBLIC PTLS_HAVE_LOG=0)
 target_link_libraries(ansekai_quic PUBLIC ngtcp2_static nghttp3_static mbedtls mbedx509 mbedcrypto)
 set_target_properties(ansekai_quic PROPERTIES C_VISIBILITY_PRESET hidden)
 
@@ -129,6 +131,7 @@ set(sources
     src/kem.cpp
     src/link.cpp
     src/net.cpp
+    src/pico.cpp
     src/realtime.cpp
     src/rooms.cpp
     src/siv.cpp
@@ -197,6 +200,15 @@ if(ANSEKAI_EXAMPLES)
 
         add_library(ansekai_netfault SHARED tests/netfault.c)
         target_link_libraries(ansekai_netfault PRIVATE ${CMAKE_DL_LIBS})
+    endif()
+
+    # Which key exchange a connection agreed on, it reaches inside the library
+    add_executable(ansekai_tls_group tests/tls_group.cpp src/tls.cpp src/pico.cpp src/net.cpp src/kem.cpp src/webtransport.cpp "${CMAKE_CURRENT_BINARY_DIR}/generated/roots.cpp")
+    target_include_directories(ansekai_tls_group PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src" "${CMAKE_CURRENT_BINARY_DIR}/generated")
+    target_link_libraries(ansekai_tls_group PRIVATE ansekai_quic mbedtls mbedx509 mbedcrypto ansekai_mlkem nlohmann_json::nlohmann_json Threads::Threads)
+
+    if(WIN32)
+        target_link_libraries(ansekai_tls_group PRIVATE ws2_32 bcrypt)
     endif()
 
     # The mode of RFC 8452 against vectors of another implementation, it reaches inside the library

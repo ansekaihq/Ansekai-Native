@@ -1,10 +1,8 @@
 #include "webtransport.hpp"
 
 #include "net.hpp"
+#include "pico.hpp"
 
-#include <mbedtls/md.h>
-#include <mbedtls/pk.h>
-#include <mbedtls/x509_crt.h>
 #include <nghttp3/nghttp3.h>
 #include <ngtcp2/ngtcp2.h>
 #include <ngtcp2/ngtcp2_crypto.h>
@@ -43,9 +41,6 @@ constexpr uint64_t kWebTransportBidi = 0x41;
 namespace
 {
     constexpr uint8_t kAlpn[] = {'h', '3'};
-
-    // What a server may sign the handshake with, Mbed TLS checks each of them
-    constexpr uint16_t kSignatures[] = {0x0403, 0x0503, 0x0603, 0x0804, 0x0805, 0x0806, UINT16_MAX};
 
     ngtcp2_tstamp now_ns()
     {
@@ -135,108 +130,6 @@ namespace
         }
     };
 
-    // The TLS of QUIC checks the certificate with the roots of the client, the same way its TLS over TCP does
-    struct Verifier
-    {
-        ptls_verify_certificate_t super;
-        const ansekai::tls::Config *tls;
-        std::string host;
-    };
-
-    // The handshake is signed with the key of the certificate, the chain was checked already
-    int verify_signature(void *context, uint16_t algorithm, ptls_iovec_t data, ptls_iovec_t signature)
-    {
-        auto *chain = static_cast<mbedtls_x509_crt *>(context);
-        int result = PTLS_ALERT_DECRYPT_ERROR;
-
-        if (data.base != nullptr)
-        {
-            mbedtls_md_type_t md = MBEDTLS_MD_NONE;
-            bool pss = (algorithm & 0xff00) == 0x0800;
-
-            switch (algorithm)
-            {
-            case 0x0403:
-            case 0x0804:
-                md = MBEDTLS_MD_SHA256;
-                break;
-            case 0x0503:
-            case 0x0805:
-                md = MBEDTLS_MD_SHA384;
-                break;
-            case 0x0603:
-            case 0x0806:
-                md = MBEDTLS_MD_SHA512;
-                break;
-            default:
-                break;
-            }
-
-            const mbedtls_md_info_t *info = mbedtls_md_info_from_type(md);
-            unsigned char hash[MBEDTLS_MD_MAX_SIZE];
-
-            if (info != nullptr && mbedtls_md(info, data.base, data.len, hash) == 0)
-            {
-                std::size_t size = mbedtls_md_get_size(info);
-                int checked;
-
-                if (pss)
-                {
-                    mbedtls_pk_rsassa_pss_options options{md, MBEDTLS_RSA_SALT_LEN_ANY};
-
-                    checked = mbedtls_pk_get_type(&chain->pk) == MBEDTLS_PK_RSA
-                                  ? mbedtls_pk_verify_ext(MBEDTLS_PK_RSASSA_PSS, &options, &chain->pk, md, hash, size, signature.base, signature.len)
-                                  : -1;
-                }
-                else
-                {
-                    checked = mbedtls_pk_can_do(&chain->pk, MBEDTLS_PK_ECDSA) ? mbedtls_pk_verify(&chain->pk, md, hash, size, signature.base, signature.len) : -1;
-                }
-
-                result = checked == 0 ? 0 : PTLS_ALERT_DECRYPT_ERROR;
-            }
-        }
-
-        // picotls calls this once, or once with nothing to let go
-        mbedtls_x509_crt_free(chain);
-        delete chain;
-        return result;
-    }
-
-    int verify_certificate(ptls_verify_certificate_t *self, ptls_t *, const char *, int (**verify_sign)(void *, uint16_t, ptls_iovec_t, ptls_iovec_t), void **verify_data,
-                           ptls_iovec_t *certificates, std::size_t count)
-    {
-        auto &verifier = *reinterpret_cast<Verifier *>(self);
-        auto *chain = new mbedtls_x509_crt;
-
-        mbedtls_x509_crt_init(chain);
-
-        bool parsed = count > 0;
-
-        for (std::size_t index = 0; index < count && parsed; index++)
-        {
-            parsed = mbedtls_x509_crt_parse_der(chain, certificates[index].base, certificates[index].len) == 0;
-        }
-
-        uint32_t flags = 0;
-
-        // An address is checked against the addresses of the certificate, a name against its names
-        if (!parsed || (!verifier.tls->insecure() && mbedtls_x509_crt_verify(chain, verifier.tls->roots(), nullptr, verifier.host.c_str(), &flags, nullptr, nullptr) != 0))
-        {
-            mbedtls_x509_crt_free(chain);
-            delete chain;
-            return PTLS_ALERT_BAD_CERTIFICATE;
-        }
-
-        *verify_sign = verify_signature;
-        *verify_data = chain;
-        return 0;
-    }
-
-    bool numeric(const std::string &host)
-    {
-        return host.find(':') != std::string::npos || host.find_first_not_of("0123456789.") == std::string::npos;
-    }
 } // namespace
 
 namespace ansekai::wt
@@ -259,7 +152,7 @@ namespace ansekai::wt
         ngtcp2_conn *conn = nullptr;
         nghttp3_conn *h3 = nullptr;
         ptls_context_t context{};
-        Verifier verifier{};
+        pico::Verifier verifier{};
         ngtcp2_crypto_picotls_ctx crypto{};
         std::array<ptls_raw_extension_t, 2> extensions{}; // The transport parameters of QUIC go in the first, the second ends the list
         ngtcp2_crypto_conn_ref ref{};
@@ -666,13 +559,7 @@ namespace
 
         ngtcp2_conn_set_keep_alive_timeout(state.conn, static_cast<ngtcp2_duration>(std::chrono::duration_cast<std::chrono::nanoseconds>(kKeepAlive).count()));
 
-        state.verifier = {{verify_certificate, kSignatures}, &tls, host};
-        state.context.random_bytes = ptls_mbedtls_random_bytes;
-        state.context.get_time = &ptls_get_time;
-        state.context.key_exchanges = ptls_mbedtls_key_exchanges;
-        state.context.cipher_suites = ptls_mbedtls_cipher_suites;
-        state.context.verify_certificate = &state.verifier.super;
-        state.context.require_dhe_on_psk = 1;
+        ansekai::pico::configure(state.context, state.verifier, tls, host);
 
         if (ngtcp2_crypto_picotls_configure_client_context(&state.context) != 0)
         {
@@ -704,7 +591,7 @@ namespace
         state.crypto.handshake_properties.client.negotiated_protocols.count = 1;
 
         // An address never goes as a name
-        if (!numeric(host))
+        if (!ansekai::pico::numeric(host))
         {
             ptls_set_server_name(state.crypto.ptls, host.c_str(), host.size());
         }
@@ -1220,6 +1107,13 @@ void Transport::lose()
     {
         lost();
     }
+}
+
+std::string Transport::group()
+{
+    std::lock_guard lock(state_->mutex);
+
+    return state_->crypto.ptls ? ansekai::pico::group_name(ptls_get_negotiated_group(state_->crypto.ptls)) : "";
 }
 
 void Transport::shutdown()

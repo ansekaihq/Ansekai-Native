@@ -126,6 +126,8 @@ CMake 3.24 or newer and a C++20 compiler. Mbed TLS 3.6, mlkem-native 2.0, ngtcp2
 
 WebTransport is QUIC from ngtcp2 and HTTP/3 from nghttp3, both plain C that never touch a socket, the SDK hands them its UDP packets. The TLS 1.3 of QUIC is picotls with its Mbed TLS backend, so there is one crypto library inside and no OpenSSL. The QUIC glue of ngtcp2 for picotls names its OpenSSL backend, CMake writes a copy with the names of the Mbed TLS one. The certificate is checked by Mbed TLS against the same roots as HTTPS.
 
+HTTPS and WebSockets speak TLS 1.3 through the same picotls. Every connection, these and the QUIC of WebTransport, offers X25519MLKEM768 first: ML-KEM-768 from mlkem-native and X25519 from Mbed TLS joined as draft-ietf-tls-ecdhe-mlkem says, so a key recorded today stays closed to a quantum computer later and still rests on X25519 if ML-KEM is ever broken. A server without it asks again for X25519 and the connection is classic, a server that only speaks TLS 1.2 is reached again with Mbed TLS. `src/pico.cpp` holds the group and the check of the certificate, `ansekai_tls_group` prints the group a server agreed on and the end to end tests run it against servers of OpenSSL that take only some groups.
+
 ```sh
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build

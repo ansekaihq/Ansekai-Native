@@ -364,7 +364,7 @@ std::optional<Response> Pool::send(const Url &url, const Request &request, std::
             {
                 connection->session = std::make_unique<tls::Session>(tls_, connection->socket);
 
-                if (!connection->session->handshake(url.host, error))
+                if (!connection->session->handshake(url.host, url.port, error))
                 {
                     open_.erase(key);
                     return std::nullopt;

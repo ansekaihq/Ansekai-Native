@@ -76,7 +76,7 @@ bool Socket::open(const http::Url &url, const std::string &target, std::string &
     {
         session_ = std::make_unique<tls::Session>(tls_, socket_);
 
-        if (!session_->handshake(url.host, error))
+        if (!session_->handshake(url.host, url.port, error))
         {
             return false;
         }

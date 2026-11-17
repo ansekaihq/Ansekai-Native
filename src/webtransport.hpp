@@ -62,6 +62,9 @@ namespace ansekai::wt
         // Stop without waiting for the reader, safe from its own thread, close() still frees it later
         void shutdown();
 
+        // The key exchange the TLS of QUIC agreed on, like X25519MLKEM768
+        std::string group();
+
         struct State;
 
     private:

@@ -1,5 +1,6 @@
 #include "tls.hpp"
 
+#include "pico.hpp"
 #include "roots.hpp"
 
 #include <mbedtls/error.h>
@@ -7,6 +8,9 @@
 #include <mbedtls/threading.h>
 #include <psa/crypto.h>
 
+#include <algorithm>
+#include <chrono>
+#include <cstring>
 #include <mutex>
 
 /**
@@ -98,6 +102,39 @@ namespace
 
         return read >= 0 ? read : MBEDTLS_ERR_NET_RECV_FAILED;
     }
+
+    // A read of Mbed TLS, for a server that only speaks TLS 1.2
+    int receive_classic(mbedtls_ssl_context *context, unsigned char *data, std::size_t size, bool waiting)
+    {
+        while (true)
+        {
+            int read = mbedtls_ssl_read(context, data, size);
+
+            // Nothing is there yet, a session that doesn't wait says so instead of trying again
+            if (read == MBEDTLS_ERR_SSL_WANT_READ && !waiting)
+            {
+                return ansekai::net::kTimeout;
+            }
+
+            // TLS 1.3 sends tickets after the handshake, they aren't data
+            if (read == MBEDTLS_ERR_SSL_WANT_READ || read == MBEDTLS_ERR_SSL_WANT_WRITE || read == MBEDTLS_ERR_SSL_RECEIVED_NEW_SESSION_TICKET)
+            {
+                continue;
+            }
+
+            if (read == MBEDTLS_ERR_SSL_TIMEOUT)
+            {
+                return ansekai::net::kTimeout;
+            }
+
+            if (read == 0 || read == MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY)
+            {
+                return ansekai::net::kClosed;
+            }
+
+            return read < 0 ? ansekai::net::kFailed : read;
+        }
+    }
 } // namespace
 
 /**
@@ -116,7 +153,7 @@ void ansekai::tls::start()
 /**
  * Constructor
  */
-Config::Config(const std::string &extra_pem, bool insecure, int timeout_ms) : insecure_(insecure)
+Config::Config(const std::string &extra_pem, bool insecure, int timeout_ms) : insecure_(insecure), timeout_ms_(timeout_ms)
 {
     start();
     mbedtls_entropy_init(&entropy_);
@@ -177,14 +214,53 @@ bool Config::insecure() const
     return insecure_;
 }
 
+int Config::timeout_ms() const
+{
+    return timeout_ms_;
+}
+
+namespace ansekai::tls
+{
+    // A connection of picotls: what came from the socket and isn't read yet, and what it decrypted and the caller hasn't taken
+    struct Session::Modern
+    {
+        ptls_context_t context{};
+        pico::Verifier verifier{};
+        ptls_t *tls = nullptr;
+        ptls_handshake_properties_t properties{};
+        std::string in;
+        std::string plain;
+
+        ~Modern()
+        {
+            if (tls)
+            {
+                ptls_free(tls);
+            }
+        }
+    };
+} // namespace ansekai::tls
+
+namespace
+{
+    constexpr int kPeerAlert = PTLS_ERROR_CLASS_PEER_ALERT;
+
+    // Write what picotls put in a buffer, all of it or nothing
+    bool flush(ansekai::net::Socket &socket, ptls_buffer_t &buffer)
+    {
+        bool sent = buffer.off == 0 || socket.send(buffer.base, buffer.off) == static_cast<int>(buffer.off);
+
+        ptls_buffer_dispose(&buffer);
+        return sent;
+    }
+} // namespace
+
 /**
  * Constructor
  */
-Session::Session(const Config &config, net::Socket &socket) : socket_(socket)
+Session::Session(const Config &config, net::Socket &socket) : config_(config), socket_(socket)
 {
     mbedtls_ssl_init(&context_);
-    mbedtls_ssl_setup(&context_, config.get());
-    mbedtls_ssl_set_bio(&context_, &socket_, send_bio, nullptr, receive_bio);
 }
 
 /**
@@ -192,15 +268,101 @@ Session::Session(const Config &config, net::Socket &socket) : socket_(socket)
  */
 Session::~Session()
 {
-    mbedtls_ssl_close_notify(&context_);
+    if (classic_)
+    {
+        mbedtls_ssl_close_notify(&context_);
+    }
+    else if (modern_ && modern_->tls && ptls_handshake_is_complete(modern_->tls))
+    {
+        ptls_buffer_t buffer;
+
+        ptls_buffer_init(&buffer, const_cast<char *>(""), 0);
+        ptls_send_alert(modern_->tls, &buffer, PTLS_ALERT_LEVEL_WARNING, PTLS_ALERT_CLOSE_NOTIFY);
+        flush(socket_, buffer);
+    }
+
     mbedtls_ssl_free(&context_);
 }
 
 /**
  * Agree on keys and check the certificate
  */
-bool Session::handshake(const std::string &host, std::string &error)
+bool Session::handshake(const std::string &host, int port, std::string &error)
 {
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(config_.timeout_ms());
+    auto left = [&deadline] { return std::max(0, static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now()).count())); };
+
+    modern_ = std::make_unique<Modern>();
+    pico::configure(modern_->context, modern_->verifier, config_, host);
+    modern_->tls = ptls_client_new(&modern_->context);
+
+    if (!modern_->tls)
+    {
+        error = "tls_error";
+        return false;
+    }
+
+    if (!pico::numeric(host))
+    {
+        ptls_set_server_name(modern_->tls, host.c_str(), host.size());
+    }
+
+    for (;;)
+    {
+        ptls_buffer_t buffer;
+        std::size_t used = modern_->in.size();
+
+        ptls_buffer_init(&buffer, const_cast<char *>(""), 0);
+
+        int result = ptls_handshake(modern_->tls, &buffer, modern_->in.data(), &used, &modern_->properties);
+
+        modern_->in.erase(0, used);
+
+        if (!flush(socket_, buffer))
+        {
+            error = "network_error";
+            return false;
+        }
+
+        // What came after the handshake in the same read is data, it waits in the buffer for receive
+        if (result == 0)
+        {
+            return true;
+        }
+
+        if (result != PTLS_ERROR_IN_PROGRESS)
+        {
+            // A server of TLS 1.2 refuses the version, it is reached again and Mbed TLS speaks its version
+            if (result == kPeerAlert + PTLS_ALERT_PROTOCOL_VERSION || result == kPeerAlert + PTLS_ALERT_HANDSHAKE_FAILURE)
+            {
+                modern_.reset();
+                socket_.close();
+
+                return socket_.connect(host, port, left(), error) && classic_handshake(host, error);
+            }
+
+            error = result == PTLS_ALERT_BAD_CERTIFICATE ? "certificate_error" : "tls_error";
+            return false;
+        }
+
+        unsigned char chunk[16384];
+        int read = socket_.receive(chunk, sizeof(chunk), left());
+
+        if (read <= 0)
+        {
+            error = read == net::kTimeout ? "timeout" : "network_error";
+            return false;
+        }
+
+        modern_->in.append(reinterpret_cast<const char *>(chunk), static_cast<std::size_t>(read));
+    }
+}
+
+bool Session::classic_handshake(const std::string &host, std::string &error)
+{
+    classic_ = true;
+    mbedtls_ssl_setup(&context_, config_.get());
+    mbedtls_ssl_set_bio(&context_, &socket_, send_bio, nullptr, receive_bio);
     mbedtls_ssl_set_hostname(&context_, host.c_str());
 
     int result;
@@ -219,14 +381,38 @@ bool Session::handshake(const std::string &host, std::string &error)
     return false;
 }
 
+std::string Session::group() const
+{
+    return classic_ ? "TLS 1.2" : modern_ && modern_->tls ? pico::group_name(ptls_get_negotiated_group(modern_->tls)) : "";
+}
+
 void Session::stop_waiting()
 {
     waiting_ = false;
-    mbedtls_ssl_set_bio(&context_, &socket_, send_bio, receive_now, nullptr);
+
+    if (classic_)
+    {
+        mbedtls_ssl_set_bio(&context_, &socket_, send_bio, receive_now, nullptr);
+    }
 }
 
 int Session::send(const unsigned char *data, std::size_t size)
 {
+    if (!classic_)
+    {
+        ptls_buffer_t buffer;
+
+        ptls_buffer_init(&buffer, const_cast<char *>(""), 0);
+
+        if (!modern_ || ptls_send(modern_->tls, &buffer, data, size) != 0)
+        {
+            ptls_buffer_dispose(&buffer);
+            return net::kFailed;
+        }
+
+        return flush(socket_, buffer) ? static_cast<int>(size) : net::kFailed;
+    }
+
     std::size_t sent = 0;
 
     while (sent < size)
@@ -251,32 +437,58 @@ int Session::send(const unsigned char *data, std::size_t size)
 
 int Session::receive(unsigned char *data, std::size_t size)
 {
-    while (true)
+    if (classic_)
     {
-        int read = mbedtls_ssl_read(&context_, data, size);
+        return receive_classic(&context_, data, size, waiting_);
+    }
 
-        // Nothing is there yet, a session that doesn't wait says so instead of trying again
-        if (read == MBEDTLS_ERR_SSL_WANT_READ && !waiting_)
+    if (!modern_)
+    {
+        return net::kFailed;
+    }
+
+    for (;;)
+    {
+        if (!modern_->plain.empty())
         {
-            return net::kTimeout;
+            std::size_t count = std::min(size, modern_->plain.size());
+
+            std::memcpy(data, modern_->plain.data(), count);
+            modern_->plain.erase(0, count);
+            return static_cast<int>(count);
         }
 
-        // TLS 1.3 sends tickets after the handshake, they aren't data
-        if (read == MBEDTLS_ERR_SSL_WANT_READ || read == MBEDTLS_ERR_SSL_WANT_WRITE || read == MBEDTLS_ERR_SSL_RECEIVED_NEW_SESSION_TICKET)
+        // Records that came already, a ticket after the handshake decrypts to nothing and the loop reads on
+        if (!modern_->in.empty())
         {
-            continue;
+            ptls_buffer_t buffer;
+            std::size_t used = modern_->in.size();
+
+            ptls_buffer_init(&buffer, const_cast<char *>(""), 0);
+
+            int result = ptls_receive(modern_->tls, &buffer, modern_->in.data(), &used);
+
+            modern_->in.erase(0, used);
+
+            if (result == 0)
+            {
+                modern_->plain.append(reinterpret_cast<const char *>(buffer.base), buffer.off);
+                ptls_buffer_dispose(&buffer);
+                continue;
+            }
+
+            ptls_buffer_dispose(&buffer);
+            return result == kPeerAlert + PTLS_ALERT_CLOSE_NOTIFY ? net::kClosed : net::kFailed;
         }
 
-        if (read == MBEDTLS_ERR_SSL_TIMEOUT)
+        unsigned char chunk[16384];
+        int read = socket_.receive(chunk, sizeof(chunk), waiting_ ? config_.timeout_ms() : 0);
+
+        if (read <= 0)
         {
-            return net::kTimeout;
+            return read == 0 ? net::kClosed : read;
         }
 
-        if (read == 0 || read == MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY)
-        {
-            return net::kClosed;
-        }
-
-        return read < 0 ? net::kFailed : read;
+        modern_->in.append(reinterpret_cast<const char *>(chunk), static_cast<std::size_t>(read));
     }
 }

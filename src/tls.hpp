@@ -7,6 +7,7 @@
 #include <mbedtls/ssl.h>
 #include <mbedtls/x509_crt.h>
 
+#include <memory>
 #include <string>
 
 namespace ansekai::tls
@@ -29,9 +30,10 @@ namespace ansekai::tls
         // Why the roots couldn't be read, empty when they could
         const std::string &error() const;
 
-        // For checks of certificates outside a TLS connection of Mbed TLS, like the TLS of QUIC
+        // For checks of certificates outside a TLS connection of Mbed TLS, like the one of picotls
         mbedtls_x509_crt *roots() const;
         bool insecure() const;
+        int timeout_ms() const;
 
     private:
         mbedtls_entropy_context entropy_;
@@ -40,9 +42,11 @@ namespace ansekai::tls
         mbedtls_ssl_config config_;
         std::string error_;
         bool insecure_;
+        int timeout_ms_;
     };
 
-    // One TLS connection over a socket
+    // One TLS connection over a socket: TLS 1.3 of picotls with X25519MLKEM768 first, so the key stays safe from a quantum computer later
+    // A server that only speaks TLS 1.2 is reached again with Mbed TLS
     class Session
     {
     public:
@@ -54,8 +58,8 @@ namespace ansekai::tls
         Session(const Session &) = delete;
         Session &operator=(const Session &) = delete;
 
-        // Agree on keys and check that the certificate belongs to the host
-        bool handshake(const std::string &host, std::string &error);
+        // Agree on keys and check that the certificate belongs to the host, the port is for reaching it again with TLS 1.2
+        bool handshake(const std::string &host, int port, std::string &error);
 
         // From now on a read never waits, it gives net::kTimeout when nothing is there, for a socket another thread watches
         void stop_waiting();
@@ -65,9 +69,19 @@ namespace ansekai::tls
         // A count of bytes, or one of the results of net
         int receive(unsigned char *data, std::size_t size);
 
+        // The key exchange the connection agreed on, like X25519MLKEM768, or TLS 1.2
+        std::string group() const;
+
+        struct Modern;
+
     private:
-        mbedtls_ssl_context context_;
+        bool classic_handshake(const std::string &host, std::string &error);
+
+        const Config &config_;
         net::Socket &socket_;
+        std::unique_ptr<Modern> modern_;
+        mbedtls_ssl_context context_;
+        bool classic_ = false;
         bool waiting_ = true;
     };
 
