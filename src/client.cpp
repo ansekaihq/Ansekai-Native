@@ -264,6 +264,15 @@ Client::~Client()
         }
     }
 
+    {
+        std::lock_guard lock(lanes_mutex_);
+
+        if (file_session_)
+        {
+            roads.push_back(std::move(file_session_));
+        }
+    }
+
     for (auto &road : roads)
     {
         road->close();
@@ -506,6 +515,8 @@ void Client::work()
         std::string move;
         Result result = job.task ? job.task(pool) : run(pool, job, move);
 
+        heard_files(result);
+
         after(job, result);
         finish(job, std::move(result));
 
@@ -672,6 +683,7 @@ Result Client::exchange(http::Pool &pool, http::Request request, const std::stri
 
     result.status = response->status;
     result.lane = response->header("x-ansekai-lane");
+    result.files = response->header("x-ansekai-files");
     result.browser = browser_modes(response->header("x-ansekai-browser"));
 
     if (protocol == "http" || protocol == "websocket" || protocol == "webtransport" || protocol == "tcp" || protocol == "udp")
@@ -740,6 +752,7 @@ Result Client::over_road(Road &road, const std::string &method, const json &para
     result.body = body.dump();
     result.protocol = text_of(*reply, "protocol");
     result.lane = text_of(*reply, "lane");
+    result.files = text_of(*reply, "files");
 
     if (reply->contains("browser") && (*reply)["browser"].is_array())
     {
@@ -1533,65 +1546,171 @@ uint64_t Client::download(const std::string &id, uint64_t offset, uint64_t lengt
         std::move(done));
 }
 
-// A file on the road of storage: a WebSocket of its own or a stream of WebTransport, taken is false when HTTP has to carry it
-Result Client::over_road(http::Pool &, const json &head, http::Source *body, const http::Request &request, bool &taken)
+// A file on the road the server named for files: a stream of WebTransport with a WebSocket of its own behind it, taken is false when HTTP has to carry it
+Result Client::over_road(http::Pool &pool, const json &head, http::Source *body, const http::Request &request, bool &taken)
 {
-    auto road = road_of("storage");
+    auto lane = road_of("storage");
+    std::string road;
 
-    taken = false;
-
-    if (!road || !road->carries_files())
     {
-        return {};
+        std::lock_guard lock(lanes_mutex_);
+
+        road = file_road_;
+    }
+
+    if (road.empty())
+    {
+        road = lane && lane->carries_files() ? lane->protocol() : "http";
+    }
+
+    http::Url url;
+
+    {
+        std::lock_guard lock(state_);
+
+        url = home_;
     }
 
     FileMove move{head.dump(), body, request.sink, request.progress};
-    std::string error;
-    auto reply = road->file(move, error);
+    std::vector<std::function<std::optional<json>(std::string &)>> tries;
 
-    // A road that broke gives the file to HTTP from its first byte, what the game stopped or couldn't read stays stopped
-    if (!reply)
+    // WebTransport takes a stream of the session of storage, or a session of its own when storage is on another connection
+    if (road == "webtransport" && url.secure)
     {
-        if (error == "aborted" || error == "read_failed" || error == "write_failed")
+        if (lane && lane->protocol() == "webtransport")
         {
-            taken = true;
-            return failed(error);
+            tries.emplace_back([&](std::string &error) { return lane->file(move, error); });
         }
-
-        if ((body && !body->rewind()) || (request.reset && !request.reset()))
+        else if (!webtransport_blocked_)
         {
-            taken = true;
-            return failed(body ? "read_failed" : "write_failed");
-        }
+            tries.emplace_back([&](std::string &error) -> std::optional<json> {
+                auto session = file_session(pool);
 
-        return {};
-    }
+                if (!session)
+                {
+                    error = "network_error";
+                    return std::nullopt;
+                }
 
-    taken = true;
-
-    Result result;
-    json answer = reply->value("body", json());
-
-    result.status = reply->value("status", 0);
-    result.body = answer.is_null() ? "null" : answer.dump();
-
-    if (result.status >= 400)
-    {
-        result.error = answer.is_object() && !text_of(answer, "error").empty() ? text_of(answer, "error") : "server_error";
-
-        if (answer.is_object() && answer.contains("retryAfter") && answer["retryAfter"].is_number_integer())
-        {
-            result.retry_after = answer["retryAfter"].get<int>();
+                return session->file(move, error);
+            });
         }
     }
 
-    return result;
+    if (road == "webtransport" || road == "websocket")
+    {
+        tries.emplace_back([&](std::string &error) { return ws::Socket::send_file(tls_, timeout_ms(), url, move, error); });
+    }
+
+    taken = false;
+
+    for (auto &attempt : tries)
+    {
+        std::string error;
+        auto reply = attempt(error);
+
+        // A road that broke gives the file to the next one from its first byte, what the game stopped or couldn't read stays stopped
+        if (!reply)
+        {
+            if (error == "aborted" || error == "read_failed" || error == "write_failed")
+            {
+                taken = true;
+                return failed(error);
+            }
+
+            if ((body && !body->rewind()) || (request.reset && !request.reset()))
+            {
+                taken = true;
+                return failed(body ? "read_failed" : "write_failed");
+            }
+
+            continue;
+        }
+
+        taken = true;
+
+        Result result;
+        json answer = reply->value("body", json());
+
+        result.status = reply->value("status", 0);
+        result.body = answer.is_null() ? "null" : answer.dump();
+
+        if (result.status >= 400)
+        {
+            result.error = answer.is_object() && !text_of(answer, "error").empty() ? text_of(answer, "error") : "server_error";
+
+            if (answer.is_object() && answer.contains("retryAfter") && answer["retryAfter"].is_number_integer())
+            {
+                result.retry_after = answer["retryAfter"].get<int>();
+            }
+        }
+
+        return result;
+    }
+
+    return {};
+}
+
+// A session of WebTransport for files alone, one that broke is opened again the next time
+std::shared_ptr<ansekai::Road> Client::file_session(http::Pool &pool)
+{
+    {
+        std::lock_guard lock(lanes_mutex_);
+
+        if (file_session_ && file_session_->alive())
+        {
+            return file_session_;
+        }
+    }
+
+    http::Url url;
+
+    {
+        std::lock_guard lock(state_);
+
+        url = home_;
+    }
+
+    int port = webtransport_port(pool, url);
+    auto transport = port > 0 ? open_webtransport(url, port, "/api/webtransport?key=" + encode(options_.game_key) + "&module=storage") : nullptr;
+
+    if (!transport)
+    {
+        return nullptr;
+    }
+
+    transport->listen([](const std::string &) {}, [] {});
+
+    std::shared_ptr<Road> old;
+    std::lock_guard lock(lanes_mutex_);
+
+    old = std::exchange(file_session_, transport);
+
+    if (old)
+    {
+        old->close();
+    }
+
+    return transport;
+}
+
+// Every call of storage says where the bytes of its files go
+void Client::heard_files(const Result &result)
+{
+    if (result.files == "http" || result.files == "websocket" || result.files == "webtransport")
+    {
+        std::lock_guard lock(lanes_mutex_);
+
+        file_road_ = result.files;
+    }
 }
 
 // The bytes went over HTTP, the answer still says where the module wants them, the next file goes there
 void Client::hint(http::Pool &pool, const std::string &key, const Result &result)
 {
     std::string move;
+
+    heard_files(result);
 
     follow(key, result.protocol, result.browser, move);
 

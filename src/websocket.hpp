@@ -60,6 +60,9 @@ namespace ansekai::ws
         bool carries_files() const override;
         std::optional<nlohmann::json> file(const FileMove &move, std::string &error) override;
 
+        // One file on a WebSocket of its own to a server, without a socket of calls
+        static std::optional<nlohmann::json> send_file(const tls::Config &tls, int timeout_ms, const http::Url &url, const FileMove &move, std::string &error);
+
         // Say goodbye to the server, waiting calls end with network_error
         void close() override;
 

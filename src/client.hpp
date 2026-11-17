@@ -48,6 +48,7 @@ namespace ansekai
         std::string protocol; // The connection the module asks for, empty when the one in use is right
         std::string lane;     // The road of its own the server named for this call, empty for the road of its module
         std::vector<std::string> browser; // What stands in when its TCP or UDP can't open, in order: webtransport, websocket
+        std::string files;                // Where the bytes of files go, said by every call of storage: http, websocket or webtransport
     };
 
     using Done = std::function<void(const Result &)>;
@@ -188,6 +189,8 @@ namespace ansekai
         Result exchange(http::Pool &pool, http::Request request, const std::string &token, bool again = false);
         bool retry(const http::Request &request, std::string &error);
         Result over_road(http::Pool &pool, const nlohmann::json &head, http::Source *body, const http::Request &request, bool &taken);
+        std::shared_ptr<Road> file_session(http::Pool &pool);
+        void heard_files(const Result &result);
         void hint(http::Pool &pool, const std::string &key, const Result &result);
         uint64_t transfer(std::function<Result(http::Pool &, Transfer &)> task, Done done);
         Result over_road(Road &road, const std::string &method, const nlohmann::json &params, const std::string &token);
@@ -219,6 +222,8 @@ namespace ansekai
         std::map<std::string, Lane> lanes_;
         std::map<std::string, std::string> plugin_lanes_; // The road the server named for a function of a plugin
         std::map<std::string, int> webtransport_ports_;   // By server, 0 where it has none
+        std::string file_road_;                           // Where the bytes of files go, empty until a call of storage said
+        std::shared_ptr<Road> file_session_;              // WebTransport for files alone, when storage is on another connection
         std::atomic<bool> webtransport_blocked_{false};   // The network let no QUIC through, the WebSocket stands in from then on
         std::mutex lanes_mutex_;
 

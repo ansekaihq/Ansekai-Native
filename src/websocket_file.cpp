@@ -27,9 +27,14 @@ bool Socket::carries_files() const
 
 std::optional<json> Socket::file(const FileMove &move, std::string &error)
 {
-    auto own = std::make_unique<Socket>(tls_, timeout_ms_);
+    return send_file(tls_, timeout_ms_, url_, move, error);
+}
 
-    if (!own->open(url_, "/api/socket/file", error))
+std::optional<json> Socket::send_file(const tls::Config &tls, int timeout_ms, const http::Url &url, const FileMove &move, std::string &error)
+{
+    auto own = std::make_unique<Socket>(tls, timeout_ms);
+
+    if (!own->open(url, "/api/socket/file", error))
     {
         return std::nullopt;
     }
