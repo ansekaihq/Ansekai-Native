@@ -7,6 +7,7 @@
 #include <chrono>
 #include <cstdio>
 #include <filesystem>
+#include <fstream>
 #include <map>
 #include <optional>
 #include <set>
@@ -72,6 +73,7 @@ namespace
     };
 
     constexpr int kMatchPollMs = 1000;
+    constexpr std::chrono::seconds kAssignedEvery(2); // How often a listener of assigned rooms asks
     constexpr int kPingRounds = 3;
 
     // Methods only a connection that stays open carries
@@ -333,6 +335,7 @@ uint64_t Client::call(const std::string &method, json params, Session session, D
         }
 
         job.id = next_id_++;
+        active_.insert(job.id);
     }
 
     // Nobody to ask about or nobody to sign out: the answer is already known
@@ -363,6 +366,46 @@ uint64_t Client::call(const std::string &method, json params, Session session, D
 int Client::poll()
 {
     std::deque<std::function<void()>> ready;
+
+    // Code may send this player to a room any time, a question goes out every few seconds while someone listens
+    {
+        std::lock_guard lock(assigned_mutex_);
+        auto now = std::chrono::steady_clock::now();
+
+        if (assigned_ && !assigned_asking_ && now >= assigned_next_ && !token().empty())
+        {
+            assigned_asking_ = true;
+            assigned_next_ = now + kAssignedEvery;
+
+            uint64_t asked = start([this](http::Pool &pool) { return rooms_call(pool, "current", json::object()); },
+                                   [this](const Result &result) {
+                                       std::function<void(const std::string &)> listener;
+                                       std::string room;
+
+                                       {
+                                           std::lock_guard lock(assigned_mutex_);
+                                           json answer = json::parse(result.body, nullptr, false);
+
+                                           assigned_asking_ = false;
+
+                                           if (result.error.empty() && answer.is_object() && answer.contains("room") && answer["room"].is_object() &&
+                                               text_of(answer["room"], "id") != assigned_room_)
+                                           {
+                                               assigned_room_ = text_of(answer["room"], "id");
+                                               room = answer["room"].dump();
+                                               listener = assigned_;
+                                           }
+                                       }
+
+                                       if (listener)
+                                       {
+                                           listener(room);
+                                       }
+                                   });
+
+            assigned_asking_ = asked != 0;
+        }
+    }
 
     {
         std::lock_guard lock(finished_mutex_);
@@ -1316,6 +1359,18 @@ void Client::session_changed(SessionChange change, const std::string &error)
 
 void Client::finish(Job &job, Result result)
 {
+    {
+        std::lock_guard lock(jobs_mutex_);
+
+        active_.erase(job.id);
+        matches_.erase(job.id);
+
+        if (cancelled_.erase(job.id) > 0)
+        {
+            result = failed("aborted");
+        }
+    }
+
     result.request = job.id;
     later([done = std::move(job.done), result = std::move(result)] {
         if (done)
@@ -1344,6 +1399,7 @@ uint64_t Client::start(std::function<Result(http::Pool &)> task, Done done)
         }
 
         id = next_id_++;
+        active_.insert(id);
         jobs_.push_back(Job{id, "", nullptr, Session::None, "", std::move(done), std::move(task)});
     }
 
@@ -1447,27 +1503,81 @@ uint64_t Client::download(const std::string &id, uint64_t offset, uint64_t lengt
 {
     return transfer(
         [this, id, offset, length, path](http::Pool &pool, Transfer &state) {
-            // A file comes in next to its path and takes its name only when every byte is there, a broken download leaves nothing behind
+            // A file comes in next to its path as path.part and takes its name only when every byte is there
+            // A download the network broke keeps its part and the etag of the file, the next one to the same path goes on from there
             std::string part = path + ".part";
+            std::string tag = part + ".etag";
             std::unique_ptr<std::FILE, int (*)(std::FILE *)> file(nullptr, std::fclose);
             std::string memory;
             uint64_t written = 0;
+            uint64_t have = 0;
+            uint64_t whole = 0;
+            uint64_t from = offset;
+            std::error_code problem;
+
+            locate(pool);
+
+            auto forget = [&] {
+                std::filesystem::remove(part, problem);
+                std::filesystem::remove(tag, problem);
+            };
 
             if (!path.empty())
             {
-                file.reset(std::fopen(part.c_str(), "wb"));
+                // The etag of the file now, on the road storage takes like every call of it
+                json params = {{"id", id}};
+                Result info = send(pool, lane_key("storage.info", params), "storage.info", params, token());
+                json answer = json::parse(info.body, nullptr, false);
+
+                if (!info.error.empty() || !answer.is_object() || !answer.contains("file") || !answer["file"].is_object())
+                {
+                    if (info.status != 0)
+                    {
+                        forget();
+                    }
+
+                    return info.error.empty() ? failed("file_not_found") : info;
+                }
+
+                std::string etag = text_of(answer["file"], "etag");
+                std::string saved;
+
+                whole = answer["file"].value("size", uint64_t{0});
+
+                if (std::ifstream in(tag); in)
+                {
+                    std::getline(in, saved);
+                }
+
+                // The same bytes as before go on where they stopped, another version of the file starts again
+                have = saved == etag && std::filesystem::exists(part) ? std::filesystem::file_size(part, problem) : 0;
+
+                if (problem || have > whole)
+                {
+                    have = 0;
+                }
+
+                if (have == 0 && !(std::ofstream(tag) << etag))
+                {
+                    return failed("write_failed");
+                }
+
+                file.reset(std::fopen(part.c_str(), have > 0 ? "ab" : "wb"));
 
                 if (!file)
                 {
                     return failed("write_failed");
                 }
+
+                from = have;
             }
 
             http::Request request{"GET", "/api/storage/file?id=" + encode(id), {}, ""};
+            bool ranged = from > 0 || length > 0;
 
-            if (offset > 0 || length > 0)
+            if (ranged)
             {
-                request.headers.emplace_back("Range", "bytes=" + std::to_string(offset) + "-" + (length > 0 ? std::to_string(offset + length - 1) : ""));
+                request.headers.emplace_back("Range", "bytes=" + std::to_string(from) + "-" + (length > 0 ? std::to_string(from + length - 1) : ""));
             }
 
             request.sink = [&](const char *data, std::size_t size) {
@@ -1485,31 +1595,43 @@ uint64_t Client::download(const std::string &id, uint64_t offset, uint64_t lengt
                 written = 0;
                 memory.clear();
 
-                return !file || (std::fflush(file.get()) == 0 && std::freopen(part.c_str(), "wb", file.get()) != nullptr);
+                if (!file)
+                {
+                    return true;
+                }
+
+                // A call that goes again starts where this one started
+                std::error_code cut;
+
+                return std::fflush(file.get()) == 0 && (std::filesystem::resize_file(part, have, cut), !cut) && std::fseek(file.get(), 0, SEEK_END) == 0;
             };
-            request.progress = [&state](uint64_t done, uint64_t total) {
-                state.done = done;
-                state.total = total;
+            request.progress = [&state, have, whole](uint64_t done, uint64_t total) {
+                state.done = have + done;
+                state.total = whole > 0 ? whole : total;
                 return !state.cancelled.load();
             };
 
-            locate(pool);
-
-            json head = {{"method", "download"}, {"key", options_.game_key}, {"token", token()}, {"id", id}};
-
-            if (offset > 0 || length > 0)
-            {
-                head["offset"] = offset;
-                head["length"] = length;
-            }
-
+            Result result;
             bool taken = false;
-            Result result = over_road(pool, head, nullptr, request, taken);
 
-            if (!taken)
+            // Nothing is left when the part already holds the whole file
+            if (path.empty() || have < whole)
             {
-                result = exchange(pool, std::move(request), token());
-                hint(pool, "storage", result);
+                json head = {{"method", "download"}, {"key", options_.game_key}, {"token", token()}, {"id", id}};
+
+                if (ranged)
+                {
+                    head["offset"] = from;
+                    head["length"] = length;
+                }
+
+                result = over_road(pool, head, nullptr, request, taken);
+
+                if (!taken)
+                {
+                    result = exchange(pool, std::move(request), token());
+                    hint(pool, "storage", result);
+                }
             }
 
             bool closed = !file || std::fclose(file.release()) == 0;
@@ -1519,22 +1641,36 @@ uint64_t Client::download(const std::string &id, uint64_t offset, uint64_t lengt
                 result = failed("write_failed");
             }
 
+            // A server that sent the whole file for a part would have doubled what came before
+            if (result.error.empty() && have > 0 && have < whole && result.status != 206)
+            {
+                result = failed("network_error");
+                forget();
+                return result;
+            }
+
             if (!path.empty())
             {
-                std::error_code problem;
-
                 if (result.error.empty())
                 {
                     std::filesystem::rename(part, path, problem);
                 }
 
+                // Only the network or the game stopped it, the part waits for the next download
+                bool again = result.error == "network_error" || result.error == "timeout" || result.error == "aborted";
+
                 if (!result.error.empty() || problem)
                 {
-                    std::filesystem::remove(part, problem);
+                    if (!again || problem)
+                    {
+                        forget();
+                    }
+
                     return result.error.empty() ? failed("write_failed") : result;
                 }
 
-                result.body = json{{"path", path}, {"size", written}}.dump();
+                std::filesystem::remove(tag, problem);
+                result.body = json{{"path", path}, {"size", have + written}}.dump();
             }
             else if (result.error.empty())
             {
@@ -1745,12 +1881,52 @@ bool Client::progress(uint64_t request, uint64_t &done, uint64_t &total)
 
 void Client::cancel(uint64_t request)
 {
-    std::lock_guard lock(transfers_mutex_);
-
-    if (auto found = transfers_.find(request); found != transfers_.end())
     {
-        found->second->cancelled = true;
+        std::lock_guard lock(transfers_mutex_);
+
+        if (auto found = transfers_.find(request); found != transfers_.end())
+        {
+            found->second->cancelled = true;
+        }
     }
+
+    std::optional<Job> waiting;
+    bool match = false;
+
+    {
+        std::lock_guard lock(jobs_mutex_);
+        auto queued = std::ranges::find_if(jobs_, [request](const Job &job) { return job.id == request; });
+
+        if (queued != jobs_.end())
+        {
+            waiting = std::move(*queued);
+            jobs_.erase(queued);
+        }
+        else if (active_.contains(request))
+        {
+            cancelled_.insert(request);
+            match = matches_.contains(request);
+        }
+    }
+
+    // A wait in line holds a thread, it stops at once like cancel_matches does
+    if (match)
+    {
+        match_round_++;
+    }
+
+    if (waiting)
+    {
+        finish(*waiting, failed("aborted"));
+    }
+}
+
+void Client::on_assigned(std::function<void(const std::string &)> listener)
+{
+    std::lock_guard lock(assigned_mutex_);
+
+    assigned_ = std::move(listener);
+    assigned_next_ = {};
 }
 
 // The calls of rooms always need a player and always go over HTTP
@@ -1848,7 +2024,7 @@ uint64_t Client::match(const std::string &template_name, const std::string &regi
 {
     uint64_t round = match_round_;
 
-    return start(
+    uint64_t id = start(
         [this, template_name, region, round](http::Pool &pool) {
             auto stopped = [this, round] { return stopping_ || match_round_ != round; };
             std::string where = region.empty() ? nearest_region(pool) : region;
@@ -1907,6 +2083,18 @@ uint64_t Client::match(const std::string &template_name, const std::string &regi
             }
         },
         std::move(done));
+
+    // A cancel of this call stops the wait, only a match holds a thread this long
+    {
+        std::lock_guard lock(jobs_mutex_);
+
+        if (active_.contains(id))
+        {
+            matches_.insert(id);
+        }
+    }
+
+    return id;
 }
 
 void Client::cancel_matches()

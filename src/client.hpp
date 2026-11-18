@@ -20,6 +20,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <string>
 #include <thread>
 #include <vector>
@@ -131,8 +132,12 @@ namespace ansekai
         // How far an upload or a download went, false when it isn't running
         bool progress(uint64_t request, uint64_t &done, uint64_t &total);
 
-        // Stop an upload or a download, it ends with "aborted"
+        // Stop any call: one that waits in line never goes out, one on its way ends with "aborted" though the server may have done it
+        // An upload, a download or a wait in line stops for real
         void cancel(uint64_t request);
+
+        // Hear when code sends this player to a room, it asks every 2 seconds through poll, an empty listener stops it
+        void on_assigned(std::function<void(const std::string &room)> listener);
 
         // Why the client can't work, empty when it can
         const std::string &problem() const;
@@ -246,5 +251,16 @@ namespace ansekai
 
         std::map<uint64_t, std::shared_ptr<Transfer>> transfers_;
         std::mutex transfers_mutex_;
+
+        std::set<uint64_t> active_;    // Calls from their start to their end, under jobs_mutex_
+        std::set<uint64_t> cancelled_; // Calls on their way that the game stopped, under jobs_mutex_
+        std::set<uint64_t> matches_;   // Waits in line, under jobs_mutex_
+
+        // The room code sent this player to, asked through poll
+        std::function<void(const std::string &)> assigned_;
+        std::string assigned_room_;
+        bool assigned_asking_ = false;
+        std::chrono::steady_clock::time_point assigned_next_{};
+        std::mutex assigned_mutex_;
     };
 } // namespace ansekai

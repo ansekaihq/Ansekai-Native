@@ -209,6 +209,30 @@ mbedtls_x509_crt *Config::roots() const
     return const_cast<mbedtls_x509_crt *>(&roots_);
 }
 
+std::string Config::take_ticket(const std::string &server) const
+{
+    std::lock_guard lock(tickets_mutex_);
+    auto found = tickets_.find(server);
+
+    if (found == tickets_.end())
+    {
+        return "";
+    }
+
+    std::string ticket = found->second.until > std::chrono::steady_clock::now() ? std::move(found->second.data) : "";
+
+    tickets_.erase(found);
+    return ticket;
+}
+
+void Config::keep_ticket(const std::string &server, std::string ticket, uint32_t lifetime) const
+{
+    std::lock_guard lock(tickets_mutex_);
+
+    // A day at most, whatever the server says, a ticket that old is a key nobody should lean on
+    tickets_[server] = {std::move(ticket), std::chrono::steady_clock::now() + std::chrono::seconds(std::min<uint32_t>(lifetime == 0 ? 3600 : lifetime, 86400))};
+}
+
 bool Config::insecure() const
 {
     return insecure_;
@@ -224,8 +248,18 @@ namespace ansekai::tls
     // A connection of picotls: what came from the socket and isn't read yet, and what it decrypted and the caller hasn't taken
     struct Session::Modern
     {
+        // Tickets the server sends after the handshake go to the config, the next connection to it comes back with one
+        struct Saver
+        {
+            ptls_save_ticket_t super;
+            const Config *config;
+            std::string server;
+        };
+
         ptls_context_t context{};
         pico::Verifier verifier{};
+        Saver saver{};
+        std::string ticket;
         ptls_t *tls = nullptr;
         ptls_handshake_properties_t properties{};
         std::string in;
@@ -244,6 +278,14 @@ namespace ansekai::tls
 namespace
 {
     constexpr int kPeerAlert = PTLS_ERROR_CLASS_PEER_ALERT;
+
+    int save_ticket(ptls_save_ticket_t *self, ptls_t *, ptls_iovec_t input, const ptls_save_ticket_properties_t *properties)
+    {
+        auto &saver = *reinterpret_cast<ansekai::tls::Session::Modern::Saver *>(self);
+
+        saver.config->keep_ticket(saver.server, std::string(reinterpret_cast<const char *>(input.base), input.len), properties ? properties->lifetime : 0);
+        return 0;
+    }
 
     // Write what picotls put in a buffer, all of it or nothing
     bool flush(ansekai::net::Socket &socket, ptls_buffer_t &buffer)
@@ -294,6 +336,19 @@ bool Session::handshake(const std::string &host, int port, std::string &error)
 
     modern_ = std::make_unique<Modern>();
     pico::configure(modern_->context, modern_->verifier, config_, host);
+
+    // A ticket of an earlier connection skips the certificate, the key exchange still runs so the key stays new and quantum safe
+    std::string server = host + ":" + std::to_string(port);
+
+    modern_->saver = {{save_ticket}, &config_, server};
+    modern_->context.save_ticket = &modern_->saver.super;
+    modern_->ticket = config_.take_ticket(server);
+
+    if (!modern_->ticket.empty())
+    {
+        modern_->properties.client.session_ticket = ptls_iovec_init(modern_->ticket.data(), modern_->ticket.size());
+    }
+
     modern_->tls = ptls_client_new(&modern_->context);
 
     if (!modern_->tls)
@@ -379,6 +434,11 @@ bool Session::classic_handshake(const std::string &host, std::string &error)
 
     error = result == MBEDTLS_ERR_SSL_TIMEOUT ? "timeout" : result == MBEDTLS_ERR_X509_CERT_VERIFY_FAILED ? "certificate_error" : "tls_error";
     return false;
+}
+
+bool Session::resumed() const
+{
+    return !classic_ && modern_ && modern_->tls && ptls_is_psk_handshake(modern_->tls);
 }
 
 std::string Session::group() const

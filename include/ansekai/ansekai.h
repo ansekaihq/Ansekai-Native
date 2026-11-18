@@ -83,6 +83,13 @@ ANSEKAI_API uint64_t ansekai_call(ansekai_client *client, const char *method, co
 /* Create a player and sign them in, the session stays on the device */
 ANSEKAI_API uint64_t ansekai_register(ansekai_client *client, const char *email, const char *password, ansekai_callback callback, void *user);
 
+/*
+ * Stop a call by the id it returned, its callback runs with "aborted" through ansekai_poll.
+ * One that still waits in line never goes out. One already on the network may have run on the server, its answer is dropped.
+ * An upload, a download or a wait in line stops for real.
+ */
+ANSEKAI_API void ansekai_cancel(ansekai_client *client, uint64_t request);
+
 /* Sign a player in */
 ANSEKAI_API uint64_t ansekai_login(ansekai_client *client, const char *email, const char *password, ansekai_callback callback, void *user);
 
@@ -172,6 +179,14 @@ typedef void (*ansekai_room_callback)(void *user, const ansekai_room_event *even
  */
 ANSEKAI_API uint64_t ansekai_match(ansekai_client *client, const char *template_name, const char *region, ansekai_callback callback, void *user);
 
+/*
+ * Hear when code of the game sends this player to a room, like a plugin that calls ansekai.rooms.create with the player in it.
+ * The client asks every 2 seconds while a listener is set, room is the JSON of the room, join it with its "id". NULL stops it.
+ */
+typedef void (*ansekai_assigned_callback)(void *user, const char *room);
+
+ANSEKAI_API void ansekai_on_assigned(ansekai_client *client, ansekai_assigned_callback callback, void *user);
+
 /* Stop every wait in line of this client, those calls end with "aborted" */
 ANSEKAI_API void ansekai_cancel_match(ansekai_client *client);
 
@@ -200,8 +215,37 @@ ANSEKAI_API double ansekai_room_time(ansekai_client *client, uint64_t room);
 /* Seconds a message takes to the room and back, negative before the room measured it */
 ANSEKAI_API double ansekai_room_ping(ansekai_client *client, uint64_t room);
 
+/*
+ * The moment others are drawn at: the clock of the room a little in the past, delay seconds, 0.1 when it is 0 or less.
+ * Draw others at this time from a timeline and send it with a shot, the room checks the shot against the same moment.
+ */
+ANSEKAI_API double ansekai_room_render_time(ansekai_client *client, uint64_t room, double delay);
+
 /* Everything the code wrote with ansekai.room.state, as one JSON object, written like ansekai_player */
 ANSEKAI_API size_t ansekai_room_state(ansekai_client *client, uint64_t room, char *buffer, size_t size);
+
+/*
+ * Snapshots of numbers by the time of a room, like x, y, z and the turn of another player from the state of the room.
+ * Push them with the time of each state change, sample them at ansekai_room_render_time and the player moves smoothly.
+ * A timeline belongs to the thread that uses it, it needs no client.
+ */
+typedef struct ansekai_timeline ansekai_timeline;
+
+/* Count numbers in every snapshot, kept_seconds of them stay behind the newest, 1 when it is 0 or less */
+ANSEKAI_API ansekai_timeline *ansekai_timeline_create(size_t count, double kept_seconds);
+
+ANSEKAI_API void ansekai_timeline_destroy(ansekai_timeline *timeline);
+
+/* Add a snapshot of count numbers, one older than the newest goes in its place */
+ANSEKAI_API void ansekai_timeline_push(ansekai_timeline *timeline, double time, const double *values);
+
+/*
+ * Write the count numbers at a time to out, blended between the two snapshots around it, 0 while there is none.
+ * Bit i of angles marks number i as an angle in radians, it turns the short way around.
+ */
+ANSEKAI_API int ansekai_timeline_sample(const ansekai_timeline *timeline, double time, uint32_t angles, double *out);
+
+ANSEKAI_API void ansekai_timeline_clear(ansekai_timeline *timeline);
 
 /*
  * Files of storage. The bytes follow the storage module: a WebSocket of their own or a stream of WebTransport, HTTPS otherwise.
@@ -222,14 +266,16 @@ ANSEKAI_API uint64_t ansekai_download(ansekai_client *client, const char *file_i
 
 /*
  * Write the bytes of a file to a path a piece at a time, the body is {"path":"...","size":n}.
- * They go to path.part first, the path appears only when every byte is there and a broken download leaves nothing.
+ * They go to path.part first, the path appears only when every byte is there.
+ * A download the network broke or the game stopped keeps path.part and path.part.etag: the next download of the same file
+ * to the same path goes on where it stopped, a file that changed meanwhile starts again. Other failures leave nothing.
  */
 ANSEKAI_API uint64_t ansekai_download_file(ansekai_client *client, const char *file_id, const char *path, ansekai_callback callback, void *user);
 
 /* How far an upload or a download went in bytes, 1 while it runs and 0 when it ended or never was; total is 0 while it isn't known */
 ANSEKAI_API int ansekai_transfer_progress(ansekai_client *client, uint64_t request, uint64_t *done, uint64_t *total);
 
-/* Stop an upload or a download, its callback runs with "aborted" */
+/* Stop an upload or a download, its callback runs with "aborted", the same as ansekai_cancel */
 ANSEKAI_API void ansekai_cancel_transfer(ansekai_client *client, uint64_t request);
 
 /* The connection the calls of a module use now: "http", "websocket", "webtransport", "tcp" or "udp" */

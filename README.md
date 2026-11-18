@@ -104,6 +104,45 @@ A room whose template asks for TCP, UDP or WebTransport is joined over it when t
 
 `ansekai_destroy` drops calls that are still waiting. A call already on the network finishes first, it waits at most `timeout_ms`.
 
+### Drawing others smoothly
+
+```c
+ansekai_timeline *enemy = ansekai_timeline_create(4, 1.0); /* x, y, z and the turn */
+
+/* In ANSEKAI_ROOM_STATE, with the "time" of the change */
+double at[4] = {x, y, z, yaw};
+ansekai_timeline_push(enemy, time, at);
+
+/* Every frame */
+double now[4];
+double moment = ansekai_room_render_time(client, room, 0);
+
+if (ansekai_timeline_sample(enemy, moment, 1u << 3, now)) {
+    /* draw the enemy at now[0], now[1], now[2] turned by now[3], the bit says the fourth number is an angle */
+}
+
+/* A shot goes with the same moment, the room checks it against what the player saw */
+```
+
+`ansekai_room_render_time` is the clock of the room a tenth of a second back, or the delay it gets. A timeline keeps a second of snapshots of numbers and blends the two around a moment, an angle turns the short way around. It belongs to the thread that uses it.
+
+### Sent to a room
+
+```c
+static void assigned(void *user, const char *room)
+{
+    /* room is the JSON of the room code sent this player to, join it with its "id" */
+}
+
+ansekai_on_assigned(client, assigned, NULL);
+```
+
+Code of the game can put a player in a room, like a plugin that calls `ansekai.rooms.create` with the player in it or matching that found a room. The client asks every 2 seconds through `ansekai_poll` while a listener is set.
+
+### Stopping a call
+
+Every call returns an id, `ansekai_cancel` stops it and its callback runs with `aborted`. A call that still waits in line never goes out. One already on the network may have run on the server, only its answer is dropped. An upload, a download and a wait in line stop for real.
+
 ### Files
 
 ```c
@@ -124,7 +163,7 @@ ansekai_download_file(client, "<id of the file>", "saves/slot1.bin", downloaded,
 ansekai_download(client, "<id of the file>", 0, 0, in_memory, NULL); /* result->body and result->body_size hold the bytes */
 ```
 
-`ansekai_upload_file` and `ansekai_download_file` move a file a piece at a time, a file of any size never sits whole in memory. A download goes to `path.part` and takes its name only when every byte came, a broken one leaves nothing. `ansekai_upload` saves bytes of memory, `ansekai_download` reads a file or a part of it into memory with an offset and a length. Options of an upload are JSON: `name`, `access` (private, players or public), `folder` and `contentType`, or `id` to put new bytes under a file that keeps its id. `ansekai_cancel_transfer` stops one, it ends with `aborted`.
+`ansekai_upload_file` and `ansekai_download_file` move a file a piece at a time, a file of any size never sits whole in memory. A download goes to `path.part` and takes its name only when every byte came. One the network broke or the game stopped keeps `path.part` with the etag of the file in `path.part.etag`, and the next download of that file to that path goes on where it stopped, a file that changed meanwhile starts again. `ansekai_upload` saves bytes of memory, `ansekai_download` reads a file or a part of it into memory with an offset and a length. Options of an upload are JSON: `name`, `access` (private, players or public), `folder` and `contentType`, or `id` to put new bytes under a file that keeps its id. `ansekai_cancel` stops one, it ends with `aborted`.
 
 The bytes follow the connection of the storage module. On a WebSocket every file takes a WebSocket of its own, on WebTransport a stream of its own in the session, each with the flow control of TCP or QUIC, so a big file never holds the calls up. On HTTP the bytes go over HTTPS, and so does the first file before a call of storage named the road, its answer moves the next ones. The Files tab of the panel can send them on another road than the calls, WebTransport then takes a session of its own for files. Storage takes no TCP or UDP. A road that breaks hands the file to HTTPS from its first byte. HTTP stays open for the bytes under Only this connection: a download picks up in the middle, a CDN can keep it and a signed link works without headers. Every other call of storage, `storage.list`, `storage.info`, `storage.update`, `storage.delete` and `storage.url`, goes through `ansekai_call` on the connection of the module.
 
@@ -150,7 +189,7 @@ CMake 3.24 or newer and a C++20 compiler. Mbed TLS 3.6, mlkem-native 2.0, ngtcp2
 
 WebTransport is QUIC from ngtcp2 and HTTP/3 from nghttp3, both plain C that never touch a socket, the SDK hands them its UDP packets. The TLS 1.3 of QUIC is picotls with its Mbed TLS backend, so there is one crypto library inside and no OpenSSL. The QUIC glue of ngtcp2 for picotls names its OpenSSL backend, CMake writes a copy with the names of the Mbed TLS one. The certificate is checked by Mbed TLS against the same roots as HTTPS.
 
-HTTPS and WebSockets speak TLS 1.3 through the same picotls. Every connection, these and the QUIC of WebTransport, offers X25519MLKEM768 first: ML-KEM-768 from mlkem-native and X25519 from Mbed TLS joined as draft-ietf-tls-ecdhe-mlkem says, so a key recorded today stays closed to a quantum computer later and still rests on X25519 if ML-KEM is ever broken. A server without it asks again for X25519 and the connection is classic, a server that only speaks TLS 1.2 is reached again with Mbed TLS. `src/pico.cpp` holds the group and the check of the certificate, `ansekai_tls_group` prints the group a server agreed on and the end to end tests run it against servers of OpenSSL that take only some groups.
+HTTPS and WebSockets speak TLS 1.3 through the same picotls. A server gives tickets after the handshake, the client keeps them in memory by host and port and the next connection comes back with one: no certificate to send and check, and with the key exchange still required, so the key stays new and quantum safe. A ticket is used once. Every connection, these and the QUIC of WebTransport, offers X25519MLKEM768 first: ML-KEM-768 from mlkem-native and X25519 from Mbed TLS joined as draft-ietf-tls-ecdhe-mlkem says, so a key recorded today stays closed to a quantum computer later and still rests on X25519 if ML-KEM is ever broken. A server without it asks again for X25519 and the connection is classic, a server that only speaks TLS 1.2 is reached again with Mbed TLS. `src/pico.cpp` holds the group and the check of the certificate, `ansekai_tls_group` prints the group a server agreed on and the end to end tests run it against servers of OpenSSL that take only some groups.
 
 ```sh
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
@@ -182,7 +221,9 @@ Mbed TLS has no AES-GCM-SIV, `src/siv.cpp` builds it from AES of Mbed TLS as RFC
 | ML-KEM 512, 768 and 1024 key exchange on top of TLS | Done |
 | WebTransport for modules and rooms, over HTTP/3 and QUIC | Done |
 | X25519MLKEM768 first on every TLS: HTTPS, WebSockets and QUIC | Done |
-| Uploads and downloads of files, streamed from and to the disk, with progress and cancel | Done |
+| Uploads and downloads of files, streamed from and to the disk, with progress, cancel and downloads that go on where they broke | Done |
+| Render time and timelines to draw others smoothly, rooms code sends a player to, stopping any call | Done |
+| TLS 1.3 tickets: a second connection to a server skips its certificate, the hybrid key exchange still runs | Done |
 
 A module whose TCP or UDP can't be reached takes what its settings name for browsers, WebTransport then the WebSocket by default, and a module that only takes TCP or UDP still lets those in. It tries TCP or UDP again a minute later, not on every call. A module that asks for WebTransport takes the WebSocket where UDP is blocked. `result->protocol` names the connection a module wants and `ansekai_protocol` the one in use.
 

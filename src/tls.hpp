@@ -7,7 +7,11 @@
 #include <mbedtls/ssl.h>
 #include <mbedtls/x509_crt.h>
 
+#include <chrono>
+#include <cstdint>
+#include <map>
 #include <memory>
+#include <mutex>
 #include <string>
 
 namespace ansekai::tls
@@ -35,6 +39,10 @@ namespace ansekai::tls
         bool insecure() const;
         int timeout_ms() const;
 
+        // A ticket a server gave to come back without its certificate, by host and port, each one is used once
+        std::string take_ticket(const std::string &server) const;
+        void keep_ticket(const std::string &server, std::string ticket, uint32_t lifetime) const;
+
     private:
         mbedtls_entropy_context entropy_;
         mbedtls_ctr_drbg_context random_;
@@ -43,6 +51,15 @@ namespace ansekai::tls
         std::string error_;
         bool insecure_;
         int timeout_ms_;
+
+        struct Ticket
+        {
+            std::string data;
+            std::chrono::steady_clock::time_point until;
+        };
+
+        mutable std::map<std::string, Ticket> tickets_;
+        mutable std::mutex tickets_mutex_;
     };
 
     // One TLS connection over a socket: TLS 1.3 of picotls with X25519MLKEM768 first, so the key stays safe from a quantum computer later
@@ -71,6 +88,9 @@ namespace ansekai::tls
 
         // The key exchange the connection agreed on, like X25519MLKEM768, or TLS 1.2
         std::string group() const;
+
+        // The connection came back with a ticket of an earlier one, the server sent no certificate
+        bool resumed() const;
 
         struct Modern;
 

@@ -135,6 +135,11 @@ static int wait_state(uint64_t room, const char *text, int ms)
     return 0;
 }
 
+static void assigned_to(void *user, const char *room)
+{
+    snprintf((char *)user, 256, "%s", room);
+}
+
 static int failed(const char *step, const char *detail)
 {
     printf("FAILED %s: %s\n", step, detail ? detail : "");
@@ -226,6 +231,11 @@ int main(int argc, char **argv)
 
     ansekai_player(client, player, sizeof(player));
 
+    /* A listener of assigned rooms hears the room matching sends this player to */
+    char assigned[256] = {0};
+
+    ansekai_on_assigned(client, assigned_to, assigned);
+
     /* Matching opens a room for one player at once, the closest region is the only one */
     memset(&out, 0, sizeof(out));
 
@@ -233,6 +243,19 @@ int main(int argc, char **argv)
     {
         return failed("match", out.error[0] ? out.error : out.body);
     }
+
+    for (int waited = 0; waited < 8000 && !strstr(assigned, id); waited += 10)
+    {
+        ansekai_poll(client);
+        pause_ms(10);
+    }
+
+    if (!strstr(assigned, id))
+    {
+        return failed("assigned room", assigned);
+    }
+
+    ansekai_on_assigned(client, NULL, NULL);
 
     /* The binary format: the state carries a vector */
     room_log duel = {0};
@@ -291,6 +314,13 @@ int main(int argc, char **argv)
 
     double ping = ansekai_room_ping(client, room);
     double drift = fabs(ansekai_room_time(client, room) - (double)time(NULL));
+    double behind = ansekai_room_time(client, room) - ansekai_room_render_time(client, room, 0);
+
+    /* Others are drawn a tenth of a second behind the clock of the room unless the game says otherwise */
+    if (fabs(behind - 0.1) > 0.01 || fabs(ansekai_room_time(client, room) - ansekai_room_render_time(client, room, 0.25) - 0.25) > 0.01)
+    {
+        return failed("render time", NULL);
+    }
 
     if (ping < 0 || ping > 1 || drift > 5)
     {
@@ -353,16 +383,18 @@ int main(int argc, char **argv)
         return failed("a room that was left is gone", NULL);
     }
 
-    /* A wait in line for two players stops when the game says so */
+    /* A wait in line for two players stops when the game stops that call */
     memset(&out, 0, sizeof(out));
 
-    if (!ansekai_match(client, "native_pair", NULL, heard, &out))
+    uint64_t out_request = ansekai_match(client, "native_pair", NULL, heard, &out);
+
+    if (!out_request)
     {
         return failed("match for two", NULL);
     }
 
     pause_ms(1500);
-    ansekai_cancel_match(client);
+    ansekai_cancel(client, out_request);
 
     if (!wait_answer(&out, 10000) || strcmp(out.error, "aborted") != 0)
     {

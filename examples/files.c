@@ -111,18 +111,41 @@ static char *read_file(const char *path, size_t *size)
     return bytes;
 }
 
-/* The id inside {"file":{"id":"..."}} */
-static void id_of(const char *body, char *id, size_t size)
+/* A text field of the answer, like the id inside {"file":{"id":"..."}} */
+static void field_of(const char *body, const char *name, char *out, size_t size)
 {
-    const char *at = strstr(body, "\"id\":\"");
+    char key[32];
 
-    id[0] = '\0';
+    snprintf(key, sizeof(key), "\"%s\":\"", name);
+
+    const char *at = strstr(body, key);
+
+    out[0] = '\0';
 
     if (at)
     {
-        at += 6;
-        snprintf(id, size, "%.*s", (int)(strchr(at, '"') - at), at);
+        at += strlen(key);
+        snprintf(out, size, "%.*s", (int)(strchr(at, '"') - at), at);
     }
+}
+
+static void id_of(const char *body, char *id, size_t size)
+{
+    field_of(body, "id", id, size);
+}
+
+static int write_file(const char *path, const char *bytes, size_t size)
+{
+    FILE *file = fopen(path, "wb");
+
+    if (!file)
+    {
+        return 0;
+    }
+
+    int ok = fwrite(bytes, 1, size, file) == size;
+
+    return fclose(file) == 0 && ok;
 }
 
 int main(int argc, char **argv)
@@ -140,6 +163,8 @@ int main(int argc, char **argv)
     char path[1024];
     char back[1024];
     char id[64];
+    char level[64];
+    char etag[96];
     char text[256];
 
     ansekai_options_init(&options);
@@ -224,6 +249,8 @@ int main(int argc, char **argv)
     }
 
     id_of(out.body, id, sizeof(id));
+    snprintf(level, sizeof(level), "%s", id);
+    field_of(out.body, "etag", etag, sizeof(etag));
 
     /* Back to the disk, the same bytes, and nothing left beside them */
     snprintf(back, sizeof(back), "%s/level.copy", argv[6]);
@@ -313,6 +340,89 @@ int main(int argc, char **argv)
     }
 
     reset(&first);
+
+    /* A call that waits in line behind an upload never goes out when the game stops it */
+    answer queued = {0};
+
+    reset(&first);
+    reset(&out);
+
+    front = ansekai_upload_file(client, path, "{\"name\":\"front2.bin\"}", heard, &first);
+
+    uint64_t call = ansekai_call(client, "data.set", "{\"key\":\"cancelled\",\"value\":1}", heard, &queued);
+
+    ansekai_cancel(client, call);
+
+    if (wait_for(call, &queued, NULL, NULL) || strcmp(queued.error, "aborted") != 0 || !wait_for(front, &first, NULL, NULL))
+    {
+        return failed("stop a call in line", queued.error);
+    }
+
+    reset(&out);
+
+    wait_for(ansekai_call(client, "data.get", "{\"key\":\"cancelled\"}", heard, &out), &out, NULL, NULL);
+
+    if (strcmp(out.error, "key_not_found") != 0)
+    {
+        return failed("a stopped call stays home", out.body);
+    }
+
+    reset(&queued);
+    reset(&first);
+
+    /* A download the network broke goes on where it stopped: the part of a megabyte and its etag lie next to the path */
+    snprintf(back, sizeof(back), "%s/resume.bin", argv[6]);
+    snprintf(text, sizeof(text), "%s.part", back);
+
+    char tag[1100];
+
+    snprintf(tag, sizeof(tag), "%s.part.etag", back);
+
+    if (!write_file(text, bytes, 1024 * 1024) || !write_file(tag, etag, strlen(etag)))
+    {
+        return failed("a part to resume", text);
+    }
+
+    done = total = 0;
+    reset(&out);
+
+    if (!wait_for(ansekai_download_file(client, level, back, heard, &out), &out, &done, &total))
+    {
+        return failed("resume a download", out.error);
+    }
+
+    copy = read_file(back, &size);
+
+    if (!copy || size != big || memcmp(copy, bytes, big) != 0 || fopen(text, "rb") || fopen(tag, "rb"))
+    {
+        return failed("the resumed file", out.body);
+    }
+
+    free(copy);
+
+    /* A part of another version of the file starts again, its bytes would be wrong */
+    remove(back);
+
+    if (!write_file(text, "something else entirely", 23) || !write_file(tag, "an old etag", 11))
+    {
+        return failed("a part of another version", text);
+    }
+
+    reset(&out);
+
+    if (!wait_for(ansekai_download_file(client, level, back, heard, &out), &out, NULL, NULL))
+    {
+        return failed("download over an old part", out.error);
+    }
+
+    copy = read_file(back, &size);
+
+    if (!copy || size != big || memcmp(copy, bytes, big) != 0)
+    {
+        return failed("a new version starts again", out.body);
+    }
+
+    free(copy);
 
     /* A file that isn't there: its error, and no file at the path */
     snprintf(back, sizeof(back), "%s/missing.bin", argv[6]);

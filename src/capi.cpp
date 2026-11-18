@@ -1,6 +1,7 @@
 #include "ansekai/ansekai.h"
 
 #include "client.hpp"
+#include "timeline.hpp"
 
 #include <cstddef>
 #include <cstdio>
@@ -467,6 +468,13 @@ double ansekai_room_time(ansekai_client *client, uint64_t room)
     return target ? target->server_time() : 0.0;
 }
 
+double ansekai_room_render_time(ansekai_client *client, uint64_t room, double delay)
+{
+    auto target = client && client->client ? client->client->room(room) : nullptr;
+
+    return target ? target->server_time() - (delay > 0 ? delay : 0.1) : 0.0;
+}
+
 double ansekai_room_ping(ansekai_client *client, uint64_t room)
 {
     auto target = client && client->client ? client->client->room(room) : nullptr;
@@ -708,4 +716,76 @@ void ansekai_cancel_transfer(ansekai_client *client, uint64_t request)
     {
         client->client->cancel(request);
     }
+}
+
+struct ansekai_timeline
+{
+    ansekai::Timeline timeline;
+};
+
+ansekai_timeline *ansekai_timeline_create(size_t count, double kept_seconds)
+{
+    if (count == 0)
+    {
+        return nullptr;
+    }
+
+    try
+    {
+        return new ansekai_timeline{ansekai::Timeline(count, kept_seconds)};
+    }
+    catch (...)
+    {
+        return nullptr;
+    }
+}
+
+void ansekai_timeline_destroy(ansekai_timeline *timeline)
+{
+    delete timeline;
+}
+
+void ansekai_timeline_push(ansekai_timeline *timeline, double time, const double *values)
+{
+    if (timeline && values)
+    {
+        timeline->timeline.push(time, values);
+    }
+}
+
+int ansekai_timeline_sample(const ansekai_timeline *timeline, double time, uint32_t angles, double *out)
+{
+    return timeline && out && timeline->timeline.sample(time, angles, out) ? 1 : 0;
+}
+
+void ansekai_timeline_clear(ansekai_timeline *timeline)
+{
+    if (timeline)
+    {
+        timeline->timeline.clear();
+    }
+}
+
+void ansekai_cancel(ansekai_client *client, uint64_t request)
+{
+    if (client && client->client)
+    {
+        client->client->cancel(request);
+    }
+}
+
+void ansekai_on_assigned(ansekai_client *client, ansekai_assigned_callback callback, void *user)
+{
+    if (!client || !client->client)
+    {
+        return;
+    }
+
+    if (!callback)
+    {
+        client->client->on_assigned(nullptr);
+        return;
+    }
+
+    client->client->on_assigned([callback, user](const std::string &room) { callback(user, room.c_str()); });
 }

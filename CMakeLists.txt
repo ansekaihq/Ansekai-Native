@@ -136,6 +136,7 @@ set(sources
     src/rooms.cpp
     src/siv.cpp
     src/storage.cpp
+    src/timeline.cpp
     src/tls.cpp
     src/webtransport.cpp
     src/websocket.cpp
@@ -193,6 +194,14 @@ if(ANSEKAI_EXAMPLES)
             target_link_libraries(ansekai_${example} PRIVATE m)
         endif()
     endforeach()
+
+    # The timeline of the C API, it needs no server
+    add_executable(ansekai_timeline tests/timeline.c)
+    target_link_libraries(ansekai_timeline PRIVATE ansekai)
+
+    if(NOT WIN32)
+        target_link_libraries(ansekai_timeline PRIVATE m)
+    endif()
 
     # Faults of the network for the tests on Linux: a name that never resolves and ports that refuse
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux")

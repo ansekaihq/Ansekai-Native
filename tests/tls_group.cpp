@@ -1,6 +1,6 @@
 // Which key exchange a connection agreed on, the end to end tests run it against servers that take only some groups
 //
-// ansekai_tls_group tls <host> <port> <ca pem file or ->          TLS over TCP, like HTTPS and WebSockets
+// ansekai_tls_group tls <host> <port> <ca pem file or -> [twice]  TLS over TCP, like HTTPS and WebSockets, twice says if the second one resumed
 // ansekai_tls_group quic <host> <port> <ca pem file or -> <path>  WebTransport, the path with its query
 //
 // It prints the group, like X25519MLKEM768, or FAILED and why
@@ -8,9 +8,11 @@
 #include "tls.hpp"
 #include "webtransport.hpp"
 
+#include <chrono>
 #include <fstream>
 #include <iostream>
 #include <sstream>
+#include <thread>
 
 int main(int argc, char **argv)
 {
@@ -51,20 +53,37 @@ int main(int argc, char **argv)
         return 0;
     }
 
-    ansekai::net::Socket socket;
-    ansekai::tls::Session session(config, socket);
+    // twice: a second connection to the same server comes back with the ticket of the first one
+    bool twice = argc > 5 && std::string(argv[5]) == "twice";
 
-    if (!socket.connect(host, port, 5000, error) || !session.handshake(host, port, error))
+    for (int round = 0; round < (twice ? 2 : 1); round++)
     {
-        std::cout << "FAILED " << error << "\n";
-        return 1;
+        ansekai::net::Socket socket;
+        ansekai::tls::Session session(config, socket);
+
+        if (!socket.connect(host, port, 5000, error) || !session.handshake(host, port, error))
+        {
+            std::cout << "FAILED " << error << "\n";
+            return 1;
+        }
+
+        // A request the server answers, its tickets come with or right after the answer and are read with it
+        const std::string line = "GET / HTTP/1.1\r\nHost: " + host + "\r\nConnection: close\r\n\r\n";
+        unsigned char chunk[4096];
+
+        session.send(reinterpret_cast<const unsigned char *>(line.data()), line.size());
+        session.stop_waiting();
+
+        for (int wait = 0; wait < 30 && session.receive(chunk, sizeof(chunk)) != ansekai::net::kClosed; wait++)
+        {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+
+        if (round == (twice ? 1 : 0))
+        {
+            std::cout << session.group() << (twice ? (session.resumed() ? " resumed" : " full") : "") << "\n";
+        }
     }
 
-    // A round trip proves the keys work both ways, the server echoes a line
-    const std::string line = "kumi\n";
-
-    session.send(reinterpret_cast<const unsigned char *>(line.data()), line.size());
-
-    std::cout << session.group() << "\n";
     return 0;
 }
