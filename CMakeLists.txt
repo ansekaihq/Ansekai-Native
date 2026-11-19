@@ -90,7 +90,10 @@ add_library(ansekai_quic STATIC
     "${picotls_SOURCE_DIR}/lib/pembase64.c"
     "${picotls_SOURCE_DIR}/lib/mbedtls.c"
 )
-target_include_directories(ansekai_quic SYSTEM PUBLIC "${ngtcp2_SOURCE_DIR}/crypto/includes" "${picotls_SOURCE_DIR}/include")
+# nghttp3 gives its headers only to an installed copy, a machine without nghttp3 of its own needs them from here
+# and one with it must not take those of the system, they can be of another version
+target_include_directories(ansekai_quic SYSTEM PUBLIC "${ngtcp2_SOURCE_DIR}/crypto/includes" "${picotls_SOURCE_DIR}/include" "${nghttp3_BINARY_DIR}/lib/includes"
+                                                      "${nghttp3_SOURCE_DIR}/lib/includes")
 target_include_directories(ansekai_quic
     PRIVATE "${ngtcp2_SOURCE_DIR}/crypto" "${ngtcp2_SOURCE_DIR}/lib" "${ngtcp2_BINARY_DIR}"
 )
