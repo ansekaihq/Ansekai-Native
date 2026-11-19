@@ -1,7 +1,7 @@
 // Which key exchange a connection agreed on, the end to end tests run it against servers that take only some groups
 //
 // ansekai_tls_group tls <host> <port> <ca pem file or -> [twice]  TLS over TCP, like HTTPS and WebSockets, twice says if the second one resumed
-// ansekai_tls_group quic <host> <port> <ca pem file or -> <path>  WebTransport, the path with its query
+// ansekai_tls_group quic <host> <port> <ca pem file or -> <path> [twice]  WebTransport, the path with its query
 //
 // It prints the group, like X25519MLKEM768, or FAILED and why
 #include "net.hpp"
@@ -41,15 +41,30 @@ int main(int argc, char **argv)
 
     if (mode == "quic")
     {
-        ansekai::wt::Transport transport(config, 5000);
+        // twice after the path: the second session comes back with the ticket of the first
+        bool again = argc > 6 && std::string(argv[6]) == "twice";
 
-        if (!transport.open(host, port, argc > 5 ? argv[5] : "/", error))
+        for (int round = 0; round < (again ? 2 : 1); round++)
         {
-            std::cout << "FAILED " << error << "\n";
-            return 1;
+            ansekai::wt::Transport transport(config, 5000);
+
+            if (!transport.open(host, port, argc > 5 ? argv[5] : "/", error))
+            {
+                std::cout << "FAILED " << error << "\n";
+                return 1;
+            }
+
+            // The ticket comes in a packet right after the handshake, the reader takes it meanwhile
+            std::this_thread::sleep_for(std::chrono::milliseconds(again ? 300 : 0));
+
+            if (round == (again ? 1 : 0))
+            {
+                std::cout << transport.group() << (again ? (transport.resumed() ? " resumed" : " full") : "") << "\n";
+            }
+
+            transport.close();
         }
 
-        std::cout << transport.group() << "\n";
         return 0;
     }
 

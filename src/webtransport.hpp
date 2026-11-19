@@ -69,6 +69,9 @@ namespace ansekai::wt
         // The key exchange the TLS of QUIC agreed on, like X25519MLKEM768
         std::string group();
 
+        // The session came back with a ticket of an earlier one to this server, no certificate came
+        bool resumed();
+
         struct State;
 
     private:

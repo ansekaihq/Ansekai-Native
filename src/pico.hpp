@@ -21,6 +21,17 @@ namespace ansekai::pico
     // Set up a context for one connection to a host: the groups with X25519MLKEM768 first, the ciphers and the check of the certificate
     void configure(ptls_context_t &context, Verifier &verifier, const tls::Config &config, const std::string &host);
 
+    // Tickets a server sends after the handshake go to the config, the next connection to that server comes back with one
+    struct Tickets
+    {
+        ptls_save_ticket_t super;
+        const tls::Config *config;
+        std::string server;
+    };
+
+    // Keep the tickets of this connection, the server is like quic://host:port, it gives the ticket of an earlier one, empty when there is none
+    std::string remember(ptls_context_t &context, Tickets &tickets, const tls::Config &config, std::string server);
+
     // An address that is no name, it never goes as the name of the server
     bool numeric(const std::string &host);
 

@@ -233,6 +233,25 @@ void ansekai::pico::configure(ptls_context_t &context, Verifier &verifier, const
     context.require_dhe_on_psk = 1;
 }
 
+namespace
+{
+    int save_ticket(ptls_save_ticket_t *self, ptls_t *, ptls_iovec_t input, const ptls_save_ticket_properties_t *properties)
+    {
+        auto &tickets = *reinterpret_cast<ansekai::pico::Tickets *>(self);
+
+        tickets.config->keep_ticket(tickets.server, std::string(reinterpret_cast<const char *>(input.base), input.len), properties ? properties->lifetime : 0);
+        return 0;
+    }
+} // namespace
+
+std::string ansekai::pico::remember(ptls_context_t &context, Tickets &tickets, const tls::Config &config, std::string server)
+{
+    tickets = {{save_ticket}, &config, std::move(server)};
+    context.save_ticket = &tickets.super;
+
+    return config.take_ticket(tickets.server);
+}
+
 bool ansekai::pico::numeric(const std::string &host)
 {
     return host.find(':') != std::string::npos || host.find_first_not_of("0123456789.") == std::string::npos;

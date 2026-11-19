@@ -248,17 +248,9 @@ namespace ansekai::tls
     // A connection of picotls: what came from the socket and isn't read yet, and what it decrypted and the caller hasn't taken
     struct Session::Modern
     {
-        // Tickets the server sends after the handshake go to the config, the next connection to it comes back with one
-        struct Saver
-        {
-            ptls_save_ticket_t super;
-            const Config *config;
-            std::string server;
-        };
-
         ptls_context_t context{};
         pico::Verifier verifier{};
-        Saver saver{};
+        pico::Tickets tickets{};
         std::string ticket;
         ptls_t *tls = nullptr;
         ptls_handshake_properties_t properties{};
@@ -278,14 +270,6 @@ namespace ansekai::tls
 namespace
 {
     constexpr int kPeerAlert = PTLS_ERROR_CLASS_PEER_ALERT;
-
-    int save_ticket(ptls_save_ticket_t *self, ptls_t *, ptls_iovec_t input, const ptls_save_ticket_properties_t *properties)
-    {
-        auto &saver = *reinterpret_cast<ansekai::tls::Session::Modern::Saver *>(self);
-
-        saver.config->keep_ticket(saver.server, std::string(reinterpret_cast<const char *>(input.base), input.len), properties ? properties->lifetime : 0);
-        return 0;
-    }
 
     // Write what picotls put in a buffer, all of it or nothing
     bool flush(ansekai::net::Socket &socket, ptls_buffer_t &buffer)
@@ -338,11 +322,7 @@ bool Session::handshake(const std::string &host, int port, std::string &error)
     pico::configure(modern_->context, modern_->verifier, config_, host);
 
     // A ticket of an earlier connection skips the certificate, the key exchange still runs so the key stays new and quantum safe
-    std::string server = host + ":" + std::to_string(port);
-
-    modern_->saver = {{save_ticket}, &config_, server};
-    modern_->context.save_ticket = &modern_->saver.super;
-    modern_->ticket = config_.take_ticket(server);
+    modern_->ticket = pico::remember(modern_->context, modern_->tickets, config_, host + ":" + std::to_string(port));
 
     if (!modern_->ticket.empty())
     {

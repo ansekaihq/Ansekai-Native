@@ -241,6 +241,8 @@ namespace ansekai::wt
         ptls_context_t context{};
         pico::Verifier verifier{};
         ngtcp2_crypto_picotls_ctx crypto{};
+        pico::Tickets tickets{};
+        std::string ticket; // Of an earlier session to this server, the handshake skips the certificate with it
         std::array<ptls_raw_extension_t, 2> extensions{}; // The transport parameters of QUIC go in the first, the second ends the list
         ngtcp2_crypto_conn_ref ref{};
         std::string authority;
@@ -630,7 +632,7 @@ namespace
         return 0;
     }
 
-    bool start_quic(State &state, const ansekai::tls::Config &tls, const std::string &host)
+    bool start_quic(State &state, const ansekai::tls::Config &tls, const std::string &host, int port)
     {
         ngtcp2_callbacks callbacks{};
 
@@ -690,6 +692,7 @@ namespace
         ngtcp2_conn_set_keep_alive_timeout(state.conn, static_cast<ngtcp2_duration>(std::chrono::duration_cast<std::chrono::nanoseconds>(kKeepAlive).count()));
 
         ansekai::pico::configure(state.context, state.verifier, tls, host);
+        state.ticket = ansekai::pico::remember(state.context, state.tickets, tls, "quic://" + host + ":" + std::to_string(port));
 
         if (ngtcp2_crypto_picotls_configure_client_context(&state.context) != 0)
         {
@@ -719,6 +722,12 @@ namespace
 
         state.crypto.handshake_properties.client.negotiated_protocols.list = protocols;
         state.crypto.handshake_properties.client.negotiated_protocols.count = 1;
+
+        // No early data: a call of a game sent again by someone on the path must not run twice
+        if (!state.ticket.empty())
+        {
+            state.crypto.handshake_properties.client.session_ticket = ptls_iovec_init(state.ticket.data(), state.ticket.size());
+        }
 
         // An address never goes as a name
         if (!ansekai::pico::numeric(host))
@@ -944,7 +953,7 @@ bool Transport::open(const std::string &host, int port, const std::string &targe
     {
         std::lock_guard lock(state.mutex);
 
-        if (!start_quic(state, tls_, host) || !flush(state))
+        if (!start_quic(state, tls_, host, port) || !flush(state))
         {
             error = "network_error";
             return false;
@@ -1485,6 +1494,13 @@ void Transport::lose()
     {
         lost();
     }
+}
+
+bool Transport::resumed()
+{
+    std::lock_guard lock(state_->mutex);
+
+    return state_->crypto.ptls && ptls_is_psk_handshake(state_->crypto.ptls);
 }
 
 std::string Transport::group()
