@@ -101,7 +101,15 @@ target_compile_definitions(ansekai_quic PRIVATE HAVE_CONFIG_H)
 # The log of picotls keeps a state for the whole process that its threads touch without a lock, the SDK never reads it
 target_compile_definitions(ansekai_quic PUBLIC PTLS_HAVE_LOG=0)
 target_link_libraries(ansekai_quic PUBLIC ngtcp2_static nghttp3_static mbedtls mbedx509 mbedcrypto)
-set_target_properties(ansekai_quic PROPERTIES C_VISIBILITY_PRESET hidden)
+# The glue of ngtcp2 picks its max and min with _Generic, Visual Studio needs C11 for it
+set_target_properties(ansekai_quic PROPERTIES C_STANDARD 11 C_VISIBILITY_PRESET hidden)
+
+# On Windows picotls keeps what it misses of POSIX next to its Visual Studio project, its headers bring windows.h along
+if(WIN32)
+    target_sources(ansekai_quic PRIVATE "${picotls_SOURCE_DIR}/picotlsvs/picotls/wintimeofday.c")
+    target_include_directories(ansekai_quic SYSTEM PUBLIC "${picotls_SOURCE_DIR}/picotlsvs/picotls")
+    target_compile_definitions(ansekai_quic PUBLIC _WINDOWS WIN32_LEAN_AND_MEAN NOMINMAX)
+endif()
 
 foreach(part ngtcp2_static nghttp3_static)
     set_target_properties(${part} PROPERTIES C_VISIBILITY_PRESET hidden)
