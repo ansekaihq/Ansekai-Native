@@ -1,6 +1,6 @@
 # Ansekai native SDK
 
-The C++ core of the engine SDKs. It speaks [the client protocol](../PROTOCOL.md) and shows one C header, `include/ansekai/ansekai.h`, so any engine can wrap it: Unity through P/Invoke, Unreal as a plugin, Godot as a GDExtension, or a game with its own engine directly.
+The C++ core of the engine SDKs. It speaks [the client protocol](PROTOCOL.md) and shows one C header, `include/ansekai/ansekai.h`, so any engine can wrap it: Unity through P/Invoke, Unreal as a plugin, Godot as a GDExtension, or a game with its own engine directly.
 
 It runs on Windows, macOS, Linux, Android and iOS. TLS comes from Mbed TLS built into the library, with the Mozilla roots inside, so a game checks certificates the same way on every platform and needs nothing installed.
 

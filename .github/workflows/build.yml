@@ -1,0 +1,39 @@
+# The SDK on every desktop platform with its test that needs no server, the end to end tests of Ansekai run the rest against a real one
+
+name: Build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: Linux x86_64, os: ubuntu-24.04 }
+          - { name: Linux arm64, os: ubuntu-24.04-arm }
+          - { name: Windows x86_64, os: windows-2025 }
+          - { name: macOS, os: macos-15 }
+    steps:
+      - uses: actions/checkout@v4
+
+      # Four files at a time, make without a number starts every file at once and the runner runs out of processes
+      - name: Build
+        shell: bash
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release ${{ runner.os == 'Windows' && '-A x64' || '' }} ${{ runner.os == 'macOS' && '-DCMAKE_OSX_ARCHITECTURES="arm64;x86_64"' || '' }}
+          cmake --build build --config Release --parallel 4
+
+      - name: Test the timeline
+        shell: bash
+        run: |
+          test=$(find build -name "ansekai_timeline" -type f -o -name "ansekai_timeline.exe" -type f | head -1)
+          "$test"

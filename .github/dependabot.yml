@@ -1,0 +1,7 @@
+# Updates of the actions come as pull requests, the libraries are pinned in CMakeLists.txt and watched by hand
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
