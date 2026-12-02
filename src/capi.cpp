@@ -86,7 +86,7 @@ namespace
 
 const char *ansekai_version(void)
 {
-    return "0.1.0";
+    return ANSEKAI_SDK_VERSION;
 }
 
 void ansekai_options_init(ansekai_options *options)

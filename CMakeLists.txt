@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.24)
 
-project(ansekai_native VERSION 0.1.0 LANGUAGES C CXX)
+project(ansekai_native VERSION 1.0.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -162,6 +162,8 @@ if(ANSEKAI_SHARED)
 else()
     add_library(ansekai STATIC ${sources})
 endif()
+
+target_compile_definitions(ansekai PRIVATE ANSEKAI_SDK_VERSION="${PROJECT_VERSION}")
 
 target_include_directories(ansekai
     PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include"

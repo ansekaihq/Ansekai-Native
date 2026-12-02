@@ -58,7 +58,7 @@ typedef struct ansekai_result
 
 typedef void (*ansekai_callback)(void *user, const ansekai_result *result);
 
-/* The version of the SDK, like "0.1.0" */
+/* The version of the SDK, like "1.0.0" */
 ANSEKAI_API const char *ansekai_version(void);
 
 /* Fill the options with their defaults */
