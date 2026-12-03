@@ -173,6 +173,14 @@ namespace
 } // namespace
 
 /**
+ * The name and the version this client tells the server
+ */
+std::string Client::sdk_name() const
+{
+    return options_.sdk + "/" + ANSEKAI_SDK_VERSION;
+}
+
+/**
  * Constructor
  */
 Client::Client(Options options)
@@ -699,6 +707,7 @@ Result Client::exchange(http::Pool &pool, http::Request request, const std::stri
     http::Request sent = request;
 
     sent.headers.emplace_back("X-Ansekai-Key", options_.game_key);
+    sent.headers.emplace_back("X-Ansekai-SDK", sdk_name());
 
     if (!token.empty())
     {
@@ -877,7 +886,7 @@ std::shared_ptr<ansekai::link::Link> Client::open_link(http::Pool &pool, const h
             body["publicKey"] = hex_of(pair->public_key);
         }
 
-        http::Request request{"POST", path, {{"X-Ansekai-Key", options_.game_key}, {"Content-Type", "application/json"}}, body.dump()};
+        http::Request request{"POST", path, {{"X-Ansekai-Key", options_.game_key}, {"X-Ansekai-SDK", sdk_name()}, {"Content-Type", "application/json"}}, body.dump()};
         auto response = pool.send(url, request, error);
 
         answer = response ? json::parse(response->body, nullptr, false) : json();
@@ -940,7 +949,7 @@ int Client::webtransport_port(http::Pool &pool, const http::Url &url)
     }
 
     std::string error;
-    auto response = pool.send(url, http::Request{"GET", "/api/link/webtransport", {{"X-Ansekai-Key", options_.game_key}}, ""}, error);
+    auto response = pool.send(url, http::Request{"GET", "/api/link/webtransport", {{"X-Ansekai-Key", options_.game_key}, {"X-Ansekai-SDK", sdk_name()}}, ""}, error);
 
     if (!response)
     {
@@ -1234,7 +1243,7 @@ void Client::locate(http::Pool &pool)
     }
 
     std::string error;
-    auto response = pool.send(origin, {"GET", "/api/network/home", {{"X-Ansekai-Key", options_.game_key}}, ""}, error);
+    auto response = pool.send(origin, {"GET", "/api/network/home", {{"X-Ansekai-Key", options_.game_key}, {"X-Ansekai-SDK", sdk_name()}}, ""}, error);
     json answer = response && response->status == 200 ? json::parse(response->body, nullptr, false) : json();
     auto home = http::Url::parse(text_of(answer.is_object() ? answer : json::object(), "home"));
 

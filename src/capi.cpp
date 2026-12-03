@@ -141,6 +141,11 @@ ansekai_client *ansekai_create(const ansekai_options *options)
             settings.insecure_tls = options->insecure_tls != 0;
         }
 
+        if (has(options, &options->sdk) && options->sdk && *options->sdk)
+        {
+            settings.sdk = options->sdk;
+        }
+
         auto client = std::make_unique<Client>(std::move(settings));
 
         if (!client->problem().empty())

@@ -36,6 +36,7 @@ namespace ansekai
         int threads = 3;
         std::string ca_pem;
         bool insecure_tls = false;
+        std::string sdk = "native"; // Told to the server in X-Ansekai-SDK with the version
     };
 
     // How a call ended
@@ -151,6 +152,9 @@ namespace ansekai
         int timeout_ms() const;
 
     private:
+        // What X-Ansekai-SDK says, like godot/1.0.1
+        std::string sdk_name() const;
+
         struct Job
         {
             uint64_t id;
