@@ -35,7 +35,7 @@ typedef struct ansekai_client ansekai_client;
 typedef struct ansekai_options
 {
     uint32_t size;            /* sizeof(ansekai_options), set by ansekai_options_init */
-    const char *url;          /* Address of the Ansekai server, like https://play.example.com */
+    const char *url;          /* Address of the Ansekai server, like https://ansekai.dev */
     const char *game_key;     /* From the SDK page of the panel */
     const char *storage_path; /* A file where the session and the home of the game stay, NULL keeps them in memory */
     int timeout_ms;           /* For one call, 10000 by default */

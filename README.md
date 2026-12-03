@@ -21,7 +21,7 @@ static void signed_in(void *user, const ansekai_result *result)
 
 ansekai_options options;
 ansekai_options_init(&options);
-options.url = "https://play.example.com";
+options.url = "https://ansekai.dev";
 options.game_key = "key from the SDK page of the panel";
 options.storage_path = "<a folder of the game>/ansekai.json";
 

@@ -22,7 +22,7 @@ namespace ansekai::http
         int port = 0;
         std::string base; // Like /game, empty for the root
 
-        // Read an address like https://play.example.com:8443/base, nothing when it isn't one
+        // Read an address like https://ansekai.dev:8443/base, nothing when it isn't one
         static std::optional<Url> parse(const std::string &text);
 
         // The address again without a slash at the end
