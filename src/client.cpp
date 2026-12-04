@@ -6,10 +6,12 @@
 #include <cctype>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <map>
 #include <optional>
+#include <random>
 #include <set>
 #include <utility>
 
@@ -26,6 +28,7 @@ using json = nlohmann::json;
 constexpr int kMaxThreads = 16;
 
 constexpr std::chrono::seconds kLinkRetry(60); // A TCP or UDP that failed is tried again after this, the road standing in works meanwhile
+constexpr int kBusyTries = 3; // A full server is asked again this many times before its busy reaches the game
 
 namespace
 {
@@ -694,7 +697,7 @@ Result Client::request(http::Pool &pool, const std::string &verb, const std::str
 }
 
 // A request that is ready, with the key and the token of the player added, a body for a sink stays out of the result
-Result Client::exchange(http::Pool &pool, http::Request request, const std::string &token, bool again)
+Result Client::exchange(http::Pool &pool, http::Request request, const std::string &token, bool again, int busy)
 {
     http::Url url;
 
@@ -723,7 +726,7 @@ Result Client::exchange(http::Pool &pool, http::Request request, const std::stri
         if (!again && error != "aborted" && error != "read_failed" && error != "write_failed" && forget_home())
         {
             locate(pool);
-            return retry(request, error) ? exchange(pool, std::move(request), token, true) : failed(error);
+            return retry(request, error) ? exchange(pool, std::move(request), token, true, busy) : failed(error);
         }
 
         return failed(error);
@@ -756,8 +759,20 @@ Result Client::exchange(http::Pool &pool, http::Request request, const std::stri
             }
 
             storage_.set("home", home->text());
-            return retry(request, error) ? exchange(pool, std::move(request), token, true) : failed(error);
+            return retry(request, error) ? exchange(pool, std::move(request), token, true, busy) : failed(error);
         }
+    }
+
+    // A full server didn't run the call, it goes again after the wait it named
+    // The wait is spread so a crowd that was turned away together, like at a launch, doesn't come back together
+    if (response->status == 503 && text_of(answer, "error") == "busy" && busy < kBusyTries)
+    {
+        double seconds = std::atof(response->header("retry-after").c_str());
+        thread_local std::mt19937 random{std::random_device{}()};
+        std::uniform_real_distribution<double> spread(0.5, 1.5);
+
+        std::this_thread::sleep_for(std::chrono::duration<double>((seconds > 0 ? seconds : 1) * spread(random)));
+        return retry(request, error) ? exchange(pool, std::move(request), token, again, busy + 1) : failed(error);
     }
 
     if (response->status >= 400)
