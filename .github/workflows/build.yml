@@ -1,4 +1,5 @@
-# The SDK on every desktop platform with its test that needs no server, the end to end tests of Ansekai run the rest against a real one
+# The SDK on every platform it ships for, desktop and phones, with its test that needs no server on the desktop, the end to end tests of Ansekai run the rest against a real one
+# A tag like v1.0.3 makes a release with every library, the packages of the engines take them from there
 
 name: Build
 
@@ -18,10 +19,12 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: Linux x86_64, os: ubuntu-24.04 }
-          - { name: Linux arm64, os: ubuntu-24.04-arm }
-          - { name: Windows x86_64, os: windows-2025 }
-          - { name: macOS, os: macos-15 }
+          - { name: Linux x86_64, os: ubuntu-24.04, flags: "", asset: libansekai-linux-x86_64.so, test: true }
+          - { name: Linux arm64, os: ubuntu-24.04-arm, flags: "", asset: libansekai-linux-arm64.so, test: true }
+          - { name: Windows x86_64, os: windows-2025, flags: "-A x64", asset: ansekai-windows-x86_64.dll, test: true }
+          - { name: macOS, os: macos-15, flags: '-DCMAKE_OSX_ARCHITECTURES="arm64;x86_64"', asset: libansekai-macos.dylib, test: true }
+          - { name: Android arm64, os: ubuntu-24.04, flags: android, asset: libansekai-android-arm64.so, test: false }
+          - { name: iOS arm64, os: macos-15, flags: ios, asset: libansekai-ios-arm64.a, test: false }
     steps:
       - uses: actions/checkout@v4
 
@@ -29,11 +32,60 @@ jobs:
       - name: Build
         shell: bash
         run: |
-          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release ${{ runner.os == 'Windows' && '-A x64' || '' }} ${{ runner.os == 'macOS' && '-DCMAKE_OSX_ARCHITECTURES="arm64;x86_64"' || '' }}
+          flags='${{ matrix.flags }}'
+
+          # The NDK of the runner, arm64 of Android 7 and newer, one shared library
+          if [[ "$flags" == android ]]; then
+            flags="-G Ninja -DCMAKE_TOOLCHAIN_FILE=$ANDROID_NDK_LATEST_HOME/build/cmake/android.toolchain.cmake -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=24"
+          fi
+
+          # An iOS app links the SDK in, so it is one static library; make finds the SDK of the iPhone only by its path
+          # iOS 13 is the first with std::filesystem, which the files of the SDK use
+          if [[ "$flags" == ios ]]; then
+            flags="-DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=13.0 -DCMAKE_OSX_SYSROOT=$(xcrun --sdk iphoneos --show-sdk-path) -DANSEKAI_SHARED=OFF -DANSEKAI_EXAMPLES=OFF"
+          fi
+
+          eval cmake -S . -B build -DCMAKE_BUILD_TYPE=Release $flags
           cmake --build build --config Release --parallel 4
 
       - name: Test the timeline
+        if: matrix.test
         shell: bash
         run: |
           test=$(find build -name "ansekai_timeline" -type f -o -name "ansekai_timeline.exe" -type f | head -1)
           "$test"
+
+      # The library under the name of its platform, the one file an engine takes
+      - name: Collect the library
+        shell: bash
+        run: |
+          mkdir dist
+          library=$(find build \( -name "libansekai.so" -o -name "libansekai.dylib" -o -name "ansekai.dll" -o -name "libansekai.a" \) -type f | head -1)
+          test -n "$library"
+          cp "$library" "dist/${{ matrix.asset }}"
+          ls -l dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.asset }}
+          path: dist/${{ matrix.asset }}
+
+  release:
+    name: Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Make the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ls -l dist
+          gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --title "Ansekai Native ${GITHUB_REF_NAME#v}" --generate-notes
