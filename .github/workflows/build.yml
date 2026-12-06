@@ -63,6 +63,11 @@ jobs:
           library=$(find build \( -name "libansekai.so" -o -name "libansekai.dylib" -o -name "ansekai.dll" -o -name "libansekai.a" \) -type f | head -1)
           test -n "$library"
           cp "$library" "dist/${{ matrix.asset }}"
+
+          # The toolchain of Android keeps the debug symbols in the library, a game doesn't ship them: 31 MB become a few
+          if [[ "${{ matrix.asset }}" == *android* ]]; then
+            "$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip" --strip-unneeded "dist/${{ matrix.asset }}"
+          fi
           ls -l dist
 
       - uses: actions/upload-artifact@v4
