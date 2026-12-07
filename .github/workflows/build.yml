@@ -21,7 +21,7 @@ jobs:
         include:
           - { name: Linux x86_64, os: ubuntu-24.04, flags: "", asset: libansekai-linux-x86_64.so, test: true }
           - { name: Linux arm64, os: ubuntu-24.04-arm, flags: "", asset: libansekai-linux-arm64.so, test: true }
-          - { name: Windows x86_64, os: windows-2025, flags: "-A x64", asset: ansekai-windows-x86_64.dll, test: true }
+          - { name: Windows x86_64, os: windows-2025, flags: "-A x64 -DCMAKE_POLICY_DEFAULT_CMP0091=NEW -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded", asset: ansekai-windows-x86_64.dll, test: true }
           - { name: macOS, os: macos-15, flags: '-DCMAKE_OSX_ARCHITECTURES="arm64;x86_64"', asset: libansekai-macos.dylib, test: true }
           - { name: Android arm64, os: ubuntu-24.04, flags: android, asset: libansekai-android-arm64.so, test: false }
           - { name: iOS arm64, os: macos-15, flags: ios, asset: libansekai-ios-arm64.a, test: false }
@@ -35,11 +35,12 @@ jobs:
           flags='${{ matrix.flags }}'
 
           # The NDK of the runner, arm64 of Android 7 and newer, one shared library
+          # Windows takes the runtime of C++ into the dll, a player needs no Visual C++ redistributable
           if [[ "$flags" == android ]]; then
             flags="-G Ninja -DCMAKE_TOOLCHAIN_FILE=$ANDROID_NDK_LATEST_HOME/build/cmake/android.toolchain.cmake -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=24"
           fi
 
-          # An iOS app links the SDK in, so it is one static library; make finds the SDK of the iPhone only by its path
+          # An iOS app links the SDK in, so it is one static library, with its libraries put in after the build; make finds the SDK of the iPhone only by its path
           # iOS 13 is the first with std::filesystem, which the files of the SDK use
           if [[ "$flags" == ios ]]; then
             flags="-DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=13.0 -DCMAKE_OSX_SYSROOT=$(xcrun --sdk iphoneos --show-sdk-path) -DANSEKAI_SHARED=OFF -DANSEKAI_EXAMPLES=OFF"
@@ -47,6 +48,20 @@ jobs:
 
           eval cmake -S . -B build -DCMAKE_BUILD_TYPE=Release $flags
           cmake --build build --config Release --parallel 4
+
+      # A static library carries only its own objects, an app would miss Mbed TLS, ngtcp2, nghttp3 and ML-KEM: every library of the build goes into one
+      # A small program that calls the C API is linked against it, a symbol that is missing fails here and not in the Xcode of a game
+      - name: Make one library for iOS
+        if: matrix.flags == 'ios'
+        shell: bash
+        run: |
+          find build -name "*.a" -type f | sort
+          libtool -static -o build/libansekai-all.a $(find build -name "*.a" -type f)
+          mv build/libansekai-all.a build/libansekai.a
+          find build -name "*.a" -type f ! -path build/libansekai.a -delete
+          printf '#include <ansekai/ansekai.h>\nint main(void) { ansekai_options o; ansekai_options_init(&o); ansekai_client *c = ansekai_create(&o); ansekai_poll(c); ansekai_destroy(c); return ansekai_version()[0]; }\n' > link.c
+          xcrun -sdk iphoneos clang -arch arm64 -miphoneos-version-min=13.0 -Iinclude link.c build/libansekai.a -lc++ -o link-check
+          ls -l build/libansekai.a
 
       - name: Test the timeline
         if: matrix.test
