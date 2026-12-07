@@ -26,7 +26,7 @@ jobs:
           - { name: Android arm64, os: ubuntu-24.04, flags: android, asset: libansekai-android-arm64.so, test: false }
           - { name: iOS arm64, os: macos-15, flags: ios, asset: libansekai-ios-arm64.a, test: false }
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       # Four files at a time, make without a number starts every file at once and the runner runs out of processes
       - name: Build
@@ -85,7 +85,7 @@ jobs:
           fi
           ls -l dist
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.asset }}
           path: dist/${{ matrix.asset }}
@@ -98,7 +98,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           path: dist
           merge-multiple: true
