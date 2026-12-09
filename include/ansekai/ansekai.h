@@ -59,7 +59,7 @@ typedef struct ansekai_result
 
 typedef void (*ansekai_callback)(void *user, const ansekai_result *result);
 
-/* The version of the SDK, like "1.0.0" */
+/* The version of the SDK, like "1.1.0" */
 ANSEKAI_API const char *ansekai_version(void);
 
 /* Fill the options with their defaults */
@@ -100,6 +100,13 @@ ANSEKAI_API uint64_t ansekai_guest(ansekai_client *client, ansekai_callback call
 /* Give the guest of this device an email and a password, it keeps its id and everything it saved */
 ANSEKAI_API uint64_t ansekai_upgrade(ansekai_client *client, const char *email, const char *password, ansekai_callback callback, void *user);
 
+/* Sign in with the ID token that Google gave the game, the game must have Google on and the client ID in the panel
+   A new Google account becomes a player, a player who registered its email gets it */
+ANSEKAI_API uint64_t ansekai_google(ansekai_client *client, const char *id_token, ansekai_callback callback, void *user);
+
+/* Give the guest of this device a Google account, it keeps its id and everything it saved */
+ANSEKAI_API uint64_t ansekai_upgrade_google(ansekai_client *client, const char *id_token, ansekai_callback callback, void *user);
+
 /* Sign out, the player is gone from this device even when the server can't be reached */
 ANSEKAI_API uint64_t ansekai_logout(ansekai_client *client, ansekai_callback callback, void *user);
 
@@ -112,7 +119,7 @@ typedef enum ansekai_session_reason
     ANSEKAI_SIGNED_IN = 1,     /* register, login or guest gave a session */
     ANSEKAI_SIGNED_OUT = 2,    /* the game logged out, on the device at once */
     ANSEKAI_SESSION_ENDED = 3, /* the server ended it, error says why: "not_signed_in" or "token_expired" */
-    ANSEKAI_UPGRADED = 4       /* the guest got an email and stays the same player */
+    ANSEKAI_UPGRADED = 4       /* the guest got an email or Google and stays the same player */
 } ansekai_session_reason;
 
 typedef struct ansekai_session_change

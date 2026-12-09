@@ -13,6 +13,7 @@ A call is a method of a module, like `data.set`, with a JSON object of parameter
 | `auth.register` | POST | `/api/players/register` |
 | `auth.login` | POST | `/api/players/login` |
 | `auth.guest` | POST | `/api/players/guest` |
+| `auth.google` | POST | `/api/players/google` |
 | `auth.upgrade` | POST | `/api/players/upgrade` |
 | `auth.logout` | POST | `/api/players/logout` |
 | `auth.me` | GET | `/api/players/me` |
@@ -54,9 +55,9 @@ Three headers can come with any answer:
 
 ## The session
 
-`register`, `login` and `guest` answer `{ "token", "player", "expiresAt" }`. `player` is `{ "id", "email", "guest" }`, `email` is null for a guest, `expiresAt` is null for a session that never ends. The SDK keeps the session on the device and sends the token with every call.
+`google` takes `{ "idToken" }`, the ID token Google gave the game on its platform. `register`, `login`, `guest` and `google` answer `{ "token", "player", "expiresAt" }`. `player` is `{ "id", "email", "guest" }`, `email` is null for a guest, `expiresAt` is null for a session that never ends. The SDK keeps the session on the device and sends the token with every call.
 
-`upgrade` answers `{ "player" }`, the guest keeps its id and its token. `me` answers `{ "player" }`.
+`upgrade` takes `{ "email", "password" }` or `{ "idToken" }` and answers `{ "player" }`, the guest keeps its id and its token. `me` answers `{ "player" }`.
 
 A call that gets `not_signed_in` or `token_expired` ends the session on the device. `logout` ends it on the device first and tells the server after, so signing out works without a network. `me` with nobody signed in answers `{ "player": null }` without asking the server.
 

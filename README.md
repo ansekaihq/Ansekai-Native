@@ -41,6 +41,8 @@ Calls never block. Each one returns a request id and the network work happens on
 
 `ansekai_call` reaches every method of the protocol with its JSON parameters. Auth has its own functions too because the session belongs to the core: it is saved in `storage_path` and read back on the next run, the token goes with every call, and a session the server ended is gone from the device. Without `storage_path` the session lives in memory until the client is destroyed.
 
+Google sign in takes the ID token the game got from the Google SDK of its platform: `ansekai_google(client, id_token, done, NULL)`. The game must have Google on and the client ID of that platform in the panel. `ansekai_upgrade_google` gives a guest the Google account instead of an email and a password.
+
 ### When the player changes
 
 ```c

@@ -43,6 +43,7 @@ namespace
         {"auth.register", {"POST", "/api/players/register"}},
         {"auth.login", {"POST", "/api/players/login"}},
         {"auth.guest", {"POST", "/api/players/guest"}},
+        {"auth.google", {"POST", "/api/players/google"}},
         {"auth.upgrade", {"POST", "/api/players/upgrade"}},
         {"auth.logout", {"POST", "/api/players/logout"}},
         {"auth.me", {"GET", "/api/players/me"}},

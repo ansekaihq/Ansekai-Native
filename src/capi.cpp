@@ -195,11 +195,11 @@ uint64_t ansekai_call(ansekai_client *client, const char *method, const char *pa
     std::string name = method;
 
     // The calls of auth change the session, they take the same road as their own functions
-    Session session = name == "auth.register" || name == "auth.login" || name == "auth.guest" ? Session::Start
-                      : name == "auth.upgrade"                                                ? Session::Upgrade
-                      : name == "auth.logout"                                                 ? Session::End
-                      : name == "auth.me"                                                     ? Session::Me
-                                                                                              : Session::None;
+    Session session = name == "auth.register" || name == "auth.login" || name == "auth.guest" || name == "auth.google" ? Session::Start
+                      : name == "auth.upgrade"                                                                        ? Session::Upgrade
+                      : name == "auth.logout"                                                                         ? Session::End
+                      : name == "auth.me"                                                                             ? Session::Me
+                                                                                                                      : Session::None;
 
     return start(client, method, std::move(body), session, callback, user);
 }
@@ -222,6 +222,16 @@ uint64_t ansekai_guest(ansekai_client *client, ansekai_callback callback, void *
 uint64_t ansekai_upgrade(ansekai_client *client, const char *email, const char *password, ansekai_callback callback, void *user)
 {
     return start(client, "auth.upgrade", account(email, password), Session::Upgrade, callback, user);
+}
+
+uint64_t ansekai_google(ansekai_client *client, const char *id_token, ansekai_callback callback, void *user)
+{
+    return start(client, "auth.google", json{{"idToken", id_token ? id_token : ""}}, Session::Start, callback, user);
+}
+
+uint64_t ansekai_upgrade_google(ansekai_client *client, const char *id_token, ansekai_callback callback, void *user)
+{
+    return start(client, "auth.upgrade", json{{"idToken", id_token ? id_token : ""}}, Session::Upgrade, callback, user);
 }
 
 uint64_t ansekai_logout(ansekai_client *client, ansekai_callback callback, void *user)
