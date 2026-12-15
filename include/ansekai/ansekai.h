@@ -113,6 +113,15 @@ ANSEKAI_API uint64_t ansekai_logout(ansekai_client *client, ansekai_callback cal
 /* Ask the server who is signed in, the body is {"player":null} when nobody is */
 ANSEKAI_API uint64_t ansekai_me(ansekai_client *client, ansekai_callback callback, void *user);
 
+/*
+ * Get the texts in a language and the remote config that the panel published, NULL or "" is the default language of the game.
+ * The body is {"version", "language", "texts": {key: text}, "config": {key: value}}: the same language, then its base like tr for tr-TR,
+ * then the default one, and a text missing in a language holds the one of the default language.
+ * The device keeps the last version: when nothing changed or the server can't be reached the kept one comes back without an error.
+ * The error is "no_content" while the game published nothing, it then shows its own texts. No player has to be signed in.
+ */
+ANSEKAI_API uint64_t ansekai_content(ansekai_client *client, const char *language, ansekai_callback callback, void *user);
+
 /* Why the signed in player changed */
 typedef enum ansekai_session_reason
 {

@@ -349,6 +349,23 @@ namespace
     }
 } // namespace
 
+uint64_t ansekai_content(ansekai_client *client, const char *language, ansekai_callback callback, void *user)
+{
+    if (!client || !client->client)
+    {
+        return 0;
+    }
+
+    try
+    {
+        return client->client->content(text(language), adapt(callback, user));
+    }
+    catch (...)
+    {
+        return 0;
+    }
+}
+
 uint64_t ansekai_match(ansekai_client *client, const char *template_name, const char *region, ansekai_callback callback, void *user)
 {
     if (!client || !client->client || !template_name)

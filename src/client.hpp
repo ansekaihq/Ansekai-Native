@@ -51,6 +51,7 @@ namespace ansekai
         std::string lane;     // The road of its own the server named for this call, empty for the road of its module
         std::vector<std::string> browser; // What stands in when its TCP or UDP can't open, in order: webtransport, websocket
         std::string files;                // Where the bytes of files go, said by every call of storage: http, websocket or webtransport
+        std::string etag;                 // Of an answer that can be asked for again with If-None-Match, without its quotes
     };
 
     using Done = std::function<void(const Result &)>;
@@ -136,6 +137,10 @@ namespace ansekai
         // Stop any call: one that waits in line never goes out, one on its way ends with "aborted" though the server may have done it
         // An upload, a download or a wait in line stops for real
         void cancel(uint64_t request);
+
+        // The texts and remote config the panel published, in a language: the version kept on the device when the server says it is the same,
+        // or when the server can't be reached. The answer is {version, language, texts, config}, "no_content" while the game published nothing
+        uint64_t content(const std::string &language, Done done);
 
         // Hear when code sends this player to a room, it asks every 2 seconds through poll, an empty listener stops it
         void on_assigned(std::function<void(const std::string &room)> listener);

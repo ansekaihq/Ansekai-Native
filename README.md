@@ -145,6 +145,21 @@ Code of the game can put a player in a room, like a plugin that calls `ansekai.r
 
 Every call returns an id, `ansekai_cancel` stops it and its callback runs with `aborted`. A call that still waits in line never goes out. One already on the network may have run on the server, only its answer is dropped. An upload, a download and a wait in line stop for real.
 
+### Texts and remote config
+
+```c
+static void loaded(void *user, const ansekai_result *result)
+{
+    /* {"version":3,"language":"tr","texts":{"menu.play":"Oyna"},"config":{"shop.gems":120}} */
+    if (!result->error)
+        read_content(result->body);
+}
+
+ansekai_content(client, "tr-TR", loaded, NULL);
+```
+
+`ansekai_content` gets what the Content page of the panel published: the same language, then its base like `tr` for `tr-TR`, then the default one of the game, and a text missing in a language holds the default one. The device keeps the last version in the session file, a start with nothing new is one small request and a start without a connection gets the kept version without an error. The error is `no_content` while the game published nothing. No player has to be signed in.
+
 ### Files
 
 ```c

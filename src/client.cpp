@@ -741,6 +741,14 @@ Result Client::exchange(http::Pool &pool, http::Request request, const std::stri
     result.lane = response->header("x-ansekai-lane");
     result.files = response->header("x-ansekai-files");
     result.browser = browser_modes(response->header("x-ansekai-browser"));
+    result.etag = response->header("etag");
+
+    if (result.etag.starts_with("W/"))
+    {
+        result.etag.erase(0, 2);
+    }
+
+    std::erase(result.etag, '"');
 
     if (protocol == "http" || protocol == "websocket" || protocol == "webtransport" || protocol == "tcp" || protocol == "udp")
     {
@@ -2045,6 +2053,55 @@ std::string Client::nearest_region(http::Pool &pool)
 }
 
 // Waiting in line holds one thread of the client, it looks every second whether matching opened a room
+uint64_t Client::content(const std::string &language, Done done)
+{
+    // Only what a language can hold goes into the address, like tr-TR or the tr_TR of a device
+    std::string asked;
+
+    for (char letter : language)
+    {
+        if (std::isalnum(static_cast<unsigned char>(letter)) || letter == '-' || letter == '_')
+        {
+            asked += letter;
+        }
+    }
+
+    return start(
+        [this, asked](http::Pool &pool) {
+            // One language stays on the device, the last one the game asked for
+            json kept = storage_.get("content");
+            bool same = kept.is_object() && text_of(kept, "language") == asked && kept.contains("body") && kept["body"].is_string();
+            http::Request request{"GET", "/api/content?language=" + asked, {}, ""};
+
+            if (same)
+            {
+                request.headers.emplace_back("If-None-Match", "\"" + text_of(kept, "etag") + "\"");
+            }
+
+            locate(pool);
+
+            Result result = exchange(pool, request, "");
+
+            if (same && (result.status == 304 || result.error == "network_error" || result.error == "timeout"))
+            {
+                result.status = result.status == 304 ? 200 : result.status;
+                result.error.clear();
+                result.body = kept["body"].get<std::string>();
+            }
+            else if (result.error.empty() && result.status == 200)
+            {
+                storage_.set("content", {{"language", asked}, {"etag", result.etag}, {"body", result.body}});
+            }
+            else if (result.error == "no_content")
+            {
+                storage_.set("content", nullptr);
+            }
+
+            return result;
+        },
+        std::move(done));
+}
+
 uint64_t Client::match(const std::string &template_name, const std::string &region, Done done)
 {
     uint64_t round = match_round_;

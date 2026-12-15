@@ -76,6 +76,20 @@ The SDK remembers the home on the device and sends every call there. An older se
 
 A server that doesn't hold the game answers `421` with `{ "home": "<address>" }`, the SDK moves there and sends the same call once more. A remembered home that can't be reached may be a stale note: the SDK forgets it, asks the given address again and tries the call once more.
 
+## Content
+
+The texts and remote config the panel published come over HTTP alone, with the game key and no token:
+
+```
+GET /api/content?language=tr-TR
+X-Ansekai-Key: <game key>
+If-None-Match: "<etag the device has>"
+
+{ "version": 3, "language": "tr", "texts": { "menu.play": "Oyna" }, "config": { "shop.gems": 120 } }
+```
+
+The server picks the same language, then its base like `tr`, then any of that base, then the default one, and a text missing in a language holds the default one. The answer has an `ETag`; the SDK keeps it with the body in the session file and sends it next time, `304` with no body means the kept version is still live. A device language like `tr_TR` is read as its base. `404` with `no_content` means the game published nothing.
+
 ## WebSocket
 
 A module that asks for `websocket` gets its own socket, and the Realtime Database always hears changes on one. The SDK opens it at the home of the game:

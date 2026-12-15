@@ -413,6 +413,21 @@ int main(int argc, char **argv)
         return failed("wrong password", &out);
     }
 
+    /* The tests published Oyna for tr, tr-TR gets it and the second start gets the same from the device after a 304 */
+    CALL("content", ansekai_content(client, "tr-TR", heard, &out));
+
+    if (out.error[0] || !strstr(out.body, "\"language\":\"tr\"") || !strstr(out.body, "Oyna"))
+    {
+        return failed("content", &out);
+    }
+
+    CALL("content kept", ansekai_content(client, "tr-TR", heard, &out));
+
+    if (out.error[0] || out.status != 200 || !strstr(out.body, "Oyna"))
+    {
+        return failed("content kept", &out);
+    }
+
     ansekai_destroy(client);
     free(ca);
     printf("ok\n");
