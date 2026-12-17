@@ -10,6 +10,10 @@ on:
   pull_request:
   workflow_dispatch:
 
+# Read only, a job that writes asks for it on its own
+permissions:
+  contents: read
+
 jobs:
   build:
     name: ${{ matrix.name }}
@@ -27,6 +31,8 @@ jobs:
           - { name: iOS arm64, os: macos-15, flags: ios, asset: libansekai-ios-arm64.a, test: false }
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       # Four files at a time, make without a number starts every file at once and the runner runs out of processes
       - name: Build
