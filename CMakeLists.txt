@@ -238,4 +238,11 @@ if(ANSEKAI_EXAMPLES)
     add_executable(ansekai_siv tests/siv.cpp src/siv.cpp)
     target_include_directories(ansekai_siv PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
     target_link_libraries(ansekai_siv PRIVATE mbedcrypto)
+
+    # Who can read the session file, it reaches inside the library
+    if(NOT WIN32)
+        add_executable(ansekai_storage tests/storage.cpp src/storage.cpp)
+        target_include_directories(ansekai_storage PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+        target_link_libraries(ansekai_storage PRIVATE nlohmann_json::nlohmann_json)
+    endif()
 endif()

@@ -76,6 +76,13 @@ jobs:
           test=$(find build -name "ansekai_timeline" -type f -o -name "ansekai_timeline.exe" -type f | head -1)
           "$test"
 
+      - name: Test who reads the session file
+        if: matrix.test && runner.os != 'Windows'
+        shell: bash
+        run: |
+          test=$(find build -name "ansekai_storage" -type f | head -1)
+          "$test"
+
       # The library under the name of its platform, the one file an engine takes
       - name: Collect the library
         shell: bash
