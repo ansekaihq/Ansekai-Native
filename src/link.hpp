@@ -108,7 +108,7 @@ namespace ansekai::link
         bool stale() const;
 
     private:
-        std::string seal(uint32_t id, const std::string &body);
+        std::string seal(uint32_t id, const std::string &body, unsigned char kind = 1); // A request unless it says otherwise
         bool write(const std::string &packet);
         void read();
         void take(const std::string &packet);

@@ -20,9 +20,10 @@ constexpr std::size_t kIdSize = 16;
 constexpr std::size_t kHeaderSize = 1 + kIdSize + 8;
 constexpr std::size_t kTagSize = 16;
 constexpr std::size_t kMessageHead = 1 + 4;
-constexpr unsigned char kRequest = 1;
 constexpr unsigned char kResponse = 2;
 constexpr unsigned char kPush = 3;
+constexpr unsigned char kProbe = 4;     // The server asks a new address of the session to prove it is this client
+constexpr unsigned char kProbeBack = 5; // Its body goes back from the same address
 constexpr unsigned char kFromServer = 1;
 constexpr std::size_t kMaxDatagram = 1400;    // One packet that crosses any network without being cut
 constexpr std::size_t kMaxFrame = 16 * 1024;  // The server takes no bigger frame over TCP
@@ -304,7 +305,7 @@ std::optional<json> Link::call(const std::string &method, const json &params, co
 }
 
 // Every packet counts up, a counter the server saw before is refused, so a packet sent again is sealed again
-std::string Link::seal(uint32_t id, const std::string &body)
+std::string Link::seal(uint32_t id, const std::string &body, unsigned char kind)
 {
     std::string header;
     uint64_t counter = ++counter_;
@@ -321,7 +322,7 @@ std::string Link::seal(uint32_t id, const std::string &body)
     std::string message;
     std::string sealed;
 
-    message += static_cast<char>(kRequest);
+    message += static_cast<char>(kind);
     put_u32(message, id);
     message += body;
 
@@ -575,6 +576,13 @@ void Link::take(const std::string &packet)
             push_(body);
         }
 
+        return;
+    }
+
+    // The network of the device changed, a Wi-Fi to a mobile network: until the server hears its probe back it sends little to the new address
+    if (kind == kProbe)
+    {
+        write(seal(0, body, kProbeBack));
         return;
     }
 

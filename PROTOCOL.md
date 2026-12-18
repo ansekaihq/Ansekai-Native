@@ -243,8 +243,12 @@ The header is checked by the tag but not hidden. The nonce is 12 bytes: `00 00 0
 | 1, request | client | A call: `{ method, params, token }` like on a WebSocket, or a packet of the binary format of rooms |
 | 2, response | server | The answer to the request with the same id: `{ status, body, protocol, lane }`, or the reply packet of a room |
 | 3, push | server | A change or an event: JSON text, or a packet of a room when its first byte is `0x80` or more |
+| 4, probe | server | 16 hex characters, to an address of the session that didn't prove itself yet |
+| 5, probe back | client | The body of the probe, sent back from the address it went to, with id 0 |
 
 Over TCP every packet goes after its length as 4 bytes big endian, the server takes frames up to 16 KB. Over UDP a packet is one datagram, nothing cuts a message into parts, so a call that doesn't fit in about 1400 bytes goes over HTTP. UDP may lose a request or its response: the client sends the request again every 250 milliseconds, sealed again, and the server answers the same id again without running the call twice.
+
+Over UDP anyone can write any address in a packet, so the server only sends freely to an address that proved to be the client's: the one that asked for the session over TLS, one a TCP link came from, or one that sent a probe back. A packet of the session from another address, a phone that left its Wi-Fi, gets a probe, and until the probe comes back that address gets at most three times the bytes it sent, like QUIC. What doesn't fit is dropped like a lost packet, the client's next try brings more room. A client sends the probe back as soon as it comes; one that doesn't still works, its answers come slower on the new address. The server keeps the last four addresses that proved themselves.
 
 A room over a link speaks like on its socket: in the binary format the body of a request is the call packet and the response is the reply packet, in JSON a request is `{ method: <type>, params: { data } }`. Inputs and pongs are requests whose response nobody waits for.
 

@@ -3,12 +3,14 @@
  *
  * A name that ends with .slow never answers in time, like a DNS server on a bad network.
  * A connect to a port listed in ANSEKAI_TEST_BLOCKED_PORTS, with commas, is refused, like a network that blocks it.
+ * A UDP socket of IPv4 sends from ANSEKAI_TEST_UDP_FROM when it is set, like a device whose network changed after its session was made.
  */
 #define _GNU_SOURCE
 
 #include <dlfcn.h>
 #include <errno.h>
 #include <netdb.h>
+#include <arpa/inet.h>
 #include <netinet/in.h>
 #include <stdlib.h>
 #include <string.h>
@@ -78,6 +80,20 @@ int connect(int fd, const struct sockaddr *address, socklen_t size)
     {
         errno = ECONNREFUSED;
         return -1;
+    }
+
+    const char *from = getenv("ANSEKAI_TEST_UDP_FROM");
+    int type = 0;
+    socklen_t type_size = sizeof(type);
+
+    if (from && address && address->sa_family == AF_INET && getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &type_size) == 0 && type == SOCK_DGRAM)
+    {
+        struct sockaddr_in local;
+
+        memset(&local, 0, sizeof(local));
+        local.sin_family = AF_INET;
+        inet_pton(AF_INET, from, &local.sin_addr);
+        bind(fd, (const struct sockaddr *)&local, sizeof(local));
     }
 
     return real(fd, address, size);
