@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.2.1
 
 - Security: a UDP link sends the probe of the server back when the network of the device changed, the server sends a new address little until it proves to be the client's (PROTOCOL.md).
 - Security: the session file holds the token of the player and is written for its user alone (0600) on Linux, macOS and Android, it was readable by every user of the machine; a file of an older version is closed with the next write.
