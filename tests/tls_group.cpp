@@ -3,6 +3,8 @@
 // ansekai_tls_group tls <host> <port> <ca pem file or -> [twice]  TLS over TCP, like HTTPS and WebSockets, twice says if the second one resumed
 // ansekai_tls_group quic <host> <port> <ca pem file or -> <path> [twice]  WebTransport, the path with its query
 //
+// The ca "insecure" is insecure_tls of the SDK, it only skips the check of a server on this machine
+//
 // It prints the group, like X25519MLKEM768, or FAILED and why
 #include "net.hpp"
 #include "tls.hpp"
@@ -27,7 +29,9 @@ int main(int argc, char **argv)
     int port = std::stoi(argv[3]);
     std::string ca;
 
-    if (std::string(argv[4]) != "-")
+    bool insecure = std::string(argv[4]) == "insecure";
+
+    if (std::string(argv[4]) != "-" && !insecure)
     {
         std::ifstream file(argv[4]);
         std::stringstream text;
@@ -36,7 +40,7 @@ int main(int argc, char **argv)
         ca = text.str();
     }
 
-    ansekai::tls::Config config(ca, false, 5000);
+    ansekai::tls::Config config(ca, insecure, 5000);
     std::string error;
 
     if (mode == "quic")

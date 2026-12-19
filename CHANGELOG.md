@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Security: `insecure_tls` skips the check of a certificate only for localhost and 127.x, a home on another host is always checked; it trusted any server the game was sent to.
+- Security: a game given over HTTPS never takes a home over plain HTTP, from an answer or from the session file.
+
 ## 1.2.1
 
 - Security: a UDP link sends the probe of the server back when the network of the device changed, the server sends a new address little until it proves to be the client's (PROTOCOL.md).

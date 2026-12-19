@@ -102,7 +102,7 @@ namespace
         uint32_t flags = 0;
 
         // An address is checked against the addresses of the certificate, a name against its names
-        if (!parsed || (!verifier.tls->insecure() && mbedtls_x509_crt_verify(chain, verifier.tls->roots(), nullptr, verifier.host.c_str(), &flags, nullptr, nullptr) != 0))
+        if (!parsed || (!verifier.tls->insecure(verifier.host) && mbedtls_x509_crt_verify(chain, verifier.tls->roots(), nullptr, verifier.host.c_str(), &flags, nullptr, nullptr) != 0))
         {
             mbedtls_x509_crt_free(chain);
             delete chain;

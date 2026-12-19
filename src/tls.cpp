@@ -176,7 +176,8 @@ Config::Config(const std::string &extra_pem, bool insecure, int timeout_ms) : in
 
     mbedtls_ssl_config_defaults(&config_, MBEDTLS_SSL_IS_CLIENT, MBEDTLS_SSL_TRANSPORT_STREAM, MBEDTLS_SSL_PRESET_DEFAULT);
     mbedtls_ssl_conf_min_tls_version(&config_, MBEDTLS_SSL_VERSION_TLS1_2);
-    mbedtls_ssl_conf_authmode(&config_, insecure ? MBEDTLS_SSL_VERIFY_NONE : MBEDTLS_SSL_VERIFY_REQUIRED);
+    // Optional keeps the result of the check for the handshake to read: only a server on this machine goes on without it
+    mbedtls_ssl_conf_authmode(&config_, insecure ? MBEDTLS_SSL_VERIFY_OPTIONAL : MBEDTLS_SSL_VERIFY_REQUIRED);
     mbedtls_ssl_conf_ca_chain(&config_, &roots_, nullptr);
     mbedtls_ssl_conf_rng(&config_, mbedtls_ctr_drbg_random, &random_);
     mbedtls_ssl_conf_read_timeout(&config_, static_cast<uint32_t>(timeout_ms));
@@ -233,9 +234,9 @@ void Config::keep_ticket(const std::string &server, std::string ticket, uint32_t
     tickets_[server] = {std::move(ticket), std::chrono::steady_clock::now() + std::chrono::seconds(std::min<uint32_t>(lifetime == 0 ? 3600 : lifetime, 86400))};
 }
 
-bool Config::insecure() const
+bool Config::insecure(const std::string &host) const
 {
-    return insecure_;
+    return insecure_ && (host == "localhost" || host == "::1" || host == "[::1]" || host.starts_with("127."));
 }
 
 int Config::timeout_ms() const
@@ -406,6 +407,12 @@ bool Session::classic_handshake(const std::string &host, std::string &error)
     {
         result = mbedtls_ssl_handshake(&context_);
     } while (result == MBEDTLS_ERR_SSL_WANT_READ || result == MBEDTLS_ERR_SSL_WANT_WRITE);
+
+    if (result == 0 && mbedtls_ssl_get_verify_result(&context_) != 0 && !config_.insecure(host))
+    {
+        error = "certificate_error";
+        return false;
+    }
 
     if (result == 0)
     {

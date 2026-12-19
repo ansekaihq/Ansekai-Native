@@ -216,7 +216,7 @@ Client::Client(Options options)
     // A home and a session from an earlier run of the game
     auto saved = storage_.get("home");
 
-    if (auto home = saved.is_string() ? http::Url::parse(saved.get<std::string>()) : std::nullopt)
+    if (auto home = saved.is_string() ? http::Url::parse(saved.get<std::string>()) : std::nullopt; home && (home->secure || !origin_.secure))
     {
         home_ = *home;
         located_ = true;
@@ -758,7 +758,8 @@ Result Client::exchange(http::Pool &pool, http::Request request, const std::stri
     // The game lives on another server, the call goes there once
     if (response->status == 421 && !again)
     {
-        if (auto home = http::Url::parse(text_of(answer, "home")))
+        // A game given over HTTPS never goes on over plain HTTP, whoever names the home
+        if (auto home = http::Url::parse(text_of(answer, "home")); home && (home->secure || !origin_.secure))
         {
             {
                 std::lock_guard lock(state_);
@@ -1270,6 +1271,12 @@ void Client::locate(http::Pool &pool)
     auto response = pool.send(origin, {"GET", "/api/network/home", {{"X-Ansekai-Key", options_.game_key}, {"X-Ansekai-SDK", sdk_name()}}, ""}, error);
     json answer = response && response->status == 200 ? json::parse(response->body, nullptr, false) : json();
     auto home = http::Url::parse(text_of(answer.is_object() ? answer : json::object(), "home"));
+
+    // A game given over HTTPS never goes on over plain HTTP, the calls stay where they were
+    if (home && !home->secure && origin_.secure)
+    {
+        home.reset();
+    }
 
     // A server from before networks or one that is down: the calls stay on the address the game was given
     {

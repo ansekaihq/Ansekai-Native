@@ -36,7 +36,8 @@ namespace ansekai::tls
 
         // For checks of certificates outside a TLS connection of Mbed TLS, like the one of picotls
         mbedtls_x509_crt *roots() const;
-        bool insecure() const;
+        // Insecure is for a server on this machine only: a home somewhere else is checked however the game was set up
+        bool insecure(const std::string &host) const;
         int timeout_ms() const;
 
         // A ticket a server gave to come back without its certificate, by host and port, each one is used once

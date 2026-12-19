@@ -41,7 +41,7 @@ typedef struct ansekai_options
     int timeout_ms;           /* For one call, 10000 by default */
     int threads;              /* Calls that can wait on the network at once, 3 by default */
     const char *ca_pem;       /* More roots to trust in PEM, for a server with a certificate of its own */
-    int insecure_tls;         /* 1 skips the certificate check, only for a server on your own machine */
+    int insecure_tls;         /* 1 skips the certificate check of localhost and 127.x, other hosts are always checked */
     const char *sdk;          /* The plugin of an engine that wraps this SDK, like "godot", the server refuses it while the game has it off; NULL is "native" */
 } ansekai_options;
 
