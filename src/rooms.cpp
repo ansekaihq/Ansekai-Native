@@ -861,6 +861,38 @@ void Room::event(const std::string &name, const json &data)
 
         emit(RoomEvent::SyncCorrected, data.dump());
     }
+    else if (name == "sync.authority" && data.is_object() && whole(data["object"]) && whole(data["epoch"]))
+    {
+        // An object of the world this player touched is ours to move until the room says otherwise, its moves start at the epoch of the event;
+        // one that went to the server or another player is drawn from the snapshots again
+        auto object = data["object"].get<uint32_t>();
+        json player = json::parse(client_.player(), nullptr, false);
+        bool mine = data["owner"].is_string() && player.is_object() && data["owner"] == player.value("id", "");
+
+        {
+            std::lock_guard lock(mutex_);
+
+            if (mine)
+            {
+                others_.erase(object);
+                own_[object] = {data["epoch"].get<uint32_t>(), 0};
+            }
+            else
+            {
+                own_.erase(object);
+            }
+        }
+
+        if (!mine)
+        {
+            json drawn = data;
+
+            drawn["owner"] = "";
+            adopt(drawn);
+        }
+
+        emit(RoomEvent::SyncAuthority, data.dump());
+    }
     else if (name == "room.message")
     {
         emit(RoomEvent::Message, data.dump());

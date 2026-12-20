@@ -34,7 +34,8 @@ namespace ansekai
         Failed = 7, // Joining didn't work, the error says why
         SyncSpawned = 8,   // {"object", "owner", "prefab", "data", "position", "rotation"}: an object of another player
         SyncDespawned = 9, // {"object"}
-        SyncCorrected = 10 // {"object", "position", "rotation", "velocity"}: the room took a move of one of ours back
+        SyncCorrected = 10, // {"object", "position", "rotation", "velocity"}: the room took a move of one of ours back
+        SyncAuthority = 11  // {"object", "owner", "epoch", "position", "rotation", "velocity"}: who holds an object of the world now, null for the server
     };
 
     using RoomListener = std::function<void(uint64_t room, RoomEvent event, const std::string &data, const std::string &error)>;

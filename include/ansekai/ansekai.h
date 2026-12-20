@@ -178,9 +178,13 @@ typedef enum ansekai_room_event_type
     ANSEKAI_ROOM_KICKED = 5,  /* The code sent this player out, it can join again */
     ANSEKAI_ROOM_LOST = 6,    /* The connection dropped without the room ending */
     ANSEKAI_ROOM_FAILED = 7,  /* Joining didn't work, error says why */
-    ANSEKAI_ROOM_SYNC_SPAWNED = 8,   /* {"object", "owner", "prefab", "data", "position", "rotation"}: an object of another player, draw it with ansekai_sync_sample */
+    ANSEKAI_ROOM_SYNC_SPAWNED = 8,   /* {"object", "owner", "prefab", "data", "authority", "position", "rotation"}: an object of another player, draw it with
+                                        ansekai_sync_sample. An object of the world has "authority": "server" and its "key", the id its editor gave it */
     ANSEKAI_ROOM_SYNC_DESPAWNED = 9, /* {"object"}: it is gone, also when its player left */
-    ANSEKAI_ROOM_SYNC_CORRECTED = 10 /* {"object", "position", "rotation", "velocity"}: the room took a move of one of yours back, put it there */
+    ANSEKAI_ROOM_SYNC_CORRECTED = 10, /* {"object", "position", "rotation", "velocity"}: the room took a move of one of yours back, put it there */
+    ANSEKAI_ROOM_SYNC_AUTHORITY = 11  /* {"object", "owner", "epoch", "position", "rotation", "velocity"}: who holds an object of the world now.
+                                         Owner is this player: move it with ansekai_sync_move from there with your own physics until the next one.
+                                         Anyone else or null for the server: draw it with ansekai_sync_sample again */
 } ansekai_room_event_type;
 
 typedef struct ansekai_room_event

@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Objects of the world: a world may have objects the room moves, like a ball or a door, they come with `ANSEKAI_ROOM_SYNC_SPAWNED` and their `key`. `ANSEKAI_ROOM_SYNC_AUTHORITY` says who holds one: a player that touches a ball holds it, its client moves it with `ansekai_sync_move` until the room gives it back to the server, then draws it with `ansekai_sync_sample` again.
+
 ## 1.3.0
 
 - Synced objects: `ansekai_sync_spawn`, `ansekai_sync_move` every frame, `ansekai_sync_despawn` and `ansekai_sync_sample` to draw the objects of others between their snapshots. The room events `ANSEKAI_ROOM_SYNC_SPAWNED`, `ANSEKAI_ROOM_SYNC_DESPAWNED` and `ANSEKAI_ROOM_SYNC_CORRECTED`: a move the room took back starts a new epoch, the next moves count from where the room put the object (PROTOCOL.md). Nothing waits on an event that UDP may lose: an object a snapshot names that the client was never told of comes with `sync.list`, and one a full snapshot doesn't have is despawned.

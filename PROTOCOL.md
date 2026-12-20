@@ -211,6 +211,8 @@ An event pushed over UDP may get lost, so nothing depends on one arriving:
 
 In a room with a world the room checks each move against it: through a wall, inside one, faster than `maxSpeed` or a jump. Such a move is taken back with the event `sync.correction` to the owner, with `object`, `epoch`, `seq` and where the object is. Its epoch goes up by one: the client sends its next moves with that epoch and from that place, the room drops moves of an older epoch since they were made before the client knew. docs/worlds.md of Ansekai has the rules.
 
+A world may have objects that move, like a ball or a door. The room moves them with physics and they come like the objects of others: `sync.spawned` with `authority` `"server"`, an empty `owner` and the `key` the editor gave the object, then in the snapshots. A player whose object touches a dynamic one holds it: everyone gets the event `sync.authority` with `object`, `owner`, `epoch` and where the object is. The holder moves it from there with `0x85` at that epoch and the room checks those moves with the shape of the object; a second after its last touch, or when another player takes it, a new `sync.authority` gives it to the server (`owner` is `null`) or to that player, and the client draws it from the snapshots again.
+
 ## TCP and UDP Self
 
 A module or a room template can ask for `tcp` or `udp`. Its packets are sealed with a key the client gets over TLS, the server refuses to hand one out over plain HTTP:
