@@ -27,6 +27,14 @@ namespace
 {
     // A field of the options is read only when the game that filled them knew about it
     template <typename Field>
+    bool has(const ansekai_sync_options *options, const Field *field)
+    {
+        auto end = reinterpret_cast<const char *>(field) - reinterpret_cast<const char *>(options) + sizeof(Field);
+
+        return options->size >= static_cast<std::size_t>(end);
+    }
+
+    template <typename Field>
     bool has(const ansekai_options *options, const Field *field)
     {
         auto end = reinterpret_cast<const char *>(field) - reinterpret_cast<const char *>(options) + sizeof(Field);
@@ -429,6 +437,129 @@ uint64_t ansekai_room_send(ansekai_client *client, uint64_t room, const char *me
     try
     {
         return client->client->room_send(room, std::move(*value), adapt(callback, user));
+    }
+    catch (...)
+    {
+        return 0;
+    }
+}
+
+void ansekai_sync_options_init(ansekai_sync_options *options)
+{
+    if (!options)
+    {
+        return;
+    }
+
+    std::memset(options, 0, sizeof(*options));
+    options->size = sizeof(*options);
+    options->shape = ANSEKAI_SHAPE_CAPSULE;
+    options->radius = 0.4f;
+    options->height = 1;
+    options->box[0] = options->box[1] = options->box[2] = 1;
+    options->step = 0.3f;
+    options->skin = 0.08f;
+    options->rotation[3] = 1;
+}
+
+uint64_t ansekai_sync_spawn(ansekai_client *client, uint64_t room, const ansekai_sync_options *options, ansekai_callback callback, void *user)
+{
+    if (!client || !client->client || !options || !has(options, &options->rotation))
+    {
+        return 0;
+    }
+
+    const char *kinds[] = {"capsule", "sphere", "box"};
+    json spawn = {{"shape", {{"kind", kinds[options->shape >= 0 && options->shape <= 2 ? options->shape : 0]},
+                             {"radius", options->radius},
+                             {"height", options->height},
+                             {"size", {options->box[0], options->box[1], options->box[2]}},
+                             {"center", {options->center[0], options->center[1], options->center[2]}}}},
+                  {"maxSpeed", options->max_speed},
+                  {"step", options->step},
+                  {"skin", options->skin},
+                  {"position", {options->position[0], options->position[1], options->position[2]}},
+                  {"rotation", {options->rotation[0], options->rotation[1], options->rotation[2], options->rotation[3]}}};
+
+    if (options->prefab)
+    {
+        spawn["prefab"] = options->prefab;
+    }
+
+    if (options->data)
+    {
+        auto data = parsed(options->data);
+
+        if (!data)
+        {
+            return 0;
+        }
+
+        spawn["data"] = std::move(*data);
+    }
+
+    try
+    {
+        return client->client->sync_spawn(room, std::move(spawn), adapt(callback, user));
+    }
+    catch (...)
+    {
+        return 0;
+    }
+}
+
+uint64_t ansekai_sync_despawn(ansekai_client *client, uint64_t room, uint32_t object, ansekai_callback callback, void *user)
+{
+    if (!client || !client->client)
+    {
+        return 0;
+    }
+
+    try
+    {
+        return client->client->sync_despawn(room, object, adapt(callback, user));
+    }
+    catch (...)
+    {
+        return 0;
+    }
+}
+
+int ansekai_sync_move(ansekai_client *client, uint64_t room, uint32_t object, const float position[3], const float rotation[4], const float velocity[3])
+{
+    const float still[3] = {0, 0, 0};
+
+    if (!client || !client->client || !position || !rotation)
+    {
+        return 0;
+    }
+
+    try
+    {
+        auto target = client->client->room(room);
+
+        return target && target->move(object, position, rotation, velocity ? velocity : still) ? 1 : 0;
+    }
+    catch (...)
+    {
+        return 0;
+    }
+}
+
+int ansekai_sync_sample(ansekai_client *client, uint64_t room, uint32_t object, double time, float position[3], float rotation[4], float velocity[3])
+{
+    float ignored[3];
+
+    if (!client || !client->client || !position || !rotation)
+    {
+        return 0;
+    }
+
+    try
+    {
+        auto target = client->client->room(room);
+
+        return target && target->sample(object, time, position, rotation, velocity ? velocity : ignored) ? 1 : 0;
     }
     catch (...)
     {

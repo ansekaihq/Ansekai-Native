@@ -16,10 +16,12 @@ namespace ansekai::wire
     inline constexpr unsigned char kInput = 0x82;
     inline constexpr unsigned char kAck = 0x83;
     inline constexpr unsigned char kPong = 0x84;
+    inline constexpr unsigned char kMove = 0x85;
     inline constexpr unsigned char kReply = 0x91;
     inline constexpr unsigned char kEvent = 0x92;
     inline constexpr unsigned char kState = 0x93;
     inline constexpr unsigned char kPing = 0x94;
+    inline constexpr unsigned char kSync = 0x95;
 
     // A packet that doesn't follow the format
     struct Broken : std::runtime_error

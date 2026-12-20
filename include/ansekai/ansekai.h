@@ -177,7 +177,10 @@ typedef enum ansekai_room_event_type
     ANSEKAI_ROOM_CLOSED = 4,  /* {"reason", "result"}: the room ended */
     ANSEKAI_ROOM_KICKED = 5,  /* The code sent this player out, it can join again */
     ANSEKAI_ROOM_LOST = 6,    /* The connection dropped without the room ending */
-    ANSEKAI_ROOM_FAILED = 7   /* Joining didn't work, error says why */
+    ANSEKAI_ROOM_FAILED = 7,  /* Joining didn't work, error says why */
+    ANSEKAI_ROOM_SYNC_SPAWNED = 8,   /* {"object", "owner", "prefab", "data", "position", "rotation"}: an object of another player, draw it with ansekai_sync_sample */
+    ANSEKAI_ROOM_SYNC_DESPAWNED = 9, /* {"object"}: it is gone, also when its player left */
+    ANSEKAI_ROOM_SYNC_CORRECTED = 10 /* {"object", "position", "rotation", "velocity"}: the room took a move of one of yours back, put it there */
 } ansekai_room_event_type;
 
 typedef struct ansekai_room_event
@@ -237,6 +240,55 @@ ANSEKAI_API double ansekai_room_ping(ansekai_client *client, uint64_t room);
  * Draw others at this time from a timeline and send it with a shot, the room checks the shot against the same moment.
  */
 ANSEKAI_API double ansekai_room_render_time(ansekai_client *client, uint64_t room, double delay);
+
+/*
+ * Synced objects, in the binary format of rooms only. An object this player moves goes to every other client of the room, in a room
+ * with a world the server checks each move against it: through a wall, inside one, too fast or a jump comes back as ANSEKAI_ROOM_SYNC_CORRECTED.
+ */
+typedef enum ansekai_shape_kind
+{
+    ANSEKAI_SHAPE_CAPSULE = 0, /* Upright, radius and the height of its straight part */
+    ANSEKAI_SHAPE_SPHERE = 1,  /* radius */
+    ANSEKAI_SHAPE_BOX = 2      /* size */
+} ansekai_shape_kind;
+
+/* What an object is, fill it after ansekai_sync_options_init so fields added later keep their defaults */
+typedef struct ansekai_sync_options
+{
+    uint32_t size;       /* sizeof(ansekai_sync_options), set by ansekai_sync_options_init */
+    const char *prefab;  /* What other clients make for it, like the name of a prefab, NULL for none */
+    const char *data;    /* JSON up to 1 KB other clients get with it, NULL for none */
+    int shape;           /* An ansekai_shape_kind, the shape the server checks moves with: a capsule by default */
+    float radius;        /* 0.4 */
+    float height;        /* The straight part of a capsule, 1 */
+    float box[3];        /* The size of a box, 1 x 1 x 1 */
+    float center[3];     /* Of the shape, from the place of the object, 0 0 0 */
+    float max_speed;     /* Meters a second at most, 0 checks no speed */
+    float step;          /* Stairs as high as this are no wall, 0.3 */
+    float skin;          /* Touching a wall this close is no hit, 0.08 */
+    float position[3];   /* Where it starts */
+    float rotation[4];   /* x, y, z, w */
+} ansekai_sync_options;
+
+ANSEKAI_API void ansekai_sync_options_init(ansekai_sync_options *options);
+
+/* Make an object this player moves, the body of the answer is {"object": number} */
+ANSEKAI_API uint64_t ansekai_sync_spawn(ansekai_client *client, uint64_t room, const ansekai_sync_options *options, ansekai_callback callback, void *user);
+
+/* Take one of its objects away, the others hear ANSEKAI_ROOM_SYNC_DESPAWNED */
+ANSEKAI_API uint64_t ansekai_sync_despawn(ansekai_client *client, uint64_t room, uint32_t object, ansekai_callback callback, void *user);
+
+/*
+ * Where one of its objects is now, every frame, without waiting for anything: rotation is x, y, z, w, velocity may be NULL.
+ * 0 for an object that isn't its own or a room that is gone.
+ */
+ANSEKAI_API int ansekai_sync_move(ansekai_client *client, uint64_t room, uint32_t object, const float position[3], const float rotation[4], const float velocity[3]);
+
+/*
+ * Where an object of another player was at a time of the room, blended between the snapshots around it: sample it at
+ * ansekai_room_render_time and it moves smoothly. 0 before its first snapshot; velocity may be NULL.
+ */
+ANSEKAI_API int ansekai_sync_sample(ansekai_client *client, uint64_t room, uint32_t object, double time, float position[3], float rotation[4], float velocity[3]);
 
 /* Everything the code wrote with ansekai.room.state, as one JSON object, written like ansekai_player */
 ANSEKAI_API size_t ansekai_room_state(ansekai_client *client, uint64_t room, char *buffer, size_t size);

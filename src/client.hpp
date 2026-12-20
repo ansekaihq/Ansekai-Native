@@ -125,6 +125,10 @@ namespace ansekai
         // A message to a room that waits for the room to take it
         uint64_t room_send(uint64_t handle, nlohmann::json message, Done done);
 
+        // Make or take away an object this player moves in a room, the body of a spawn has its number
+        uint64_t sync_spawn(uint64_t handle, nlohmann::json options, Done done);
+        uint64_t sync_despawn(uint64_t handle, uint32_t object, Done done);
+
         // Save bytes as a file of the signed in player: name, access, folder and contentType in options, or id to put new bytes under a file
         uint64_t upload(std::shared_ptr<http::Source> source, nlohmann::json options, Done done);
 

@@ -358,6 +358,114 @@ std::string Room::state_json()
     return state_.dump();
 }
 
+namespace
+{
+    // A number of the binary format comes as a signed integer, the JSON format may give an unsigned one
+    bool whole(const json &value)
+    {
+        return value.is_number_integer() && value.get<int64_t>() >= 0 && value.get<int64_t>() <= UINT32_MAX;
+    }
+} // namespace
+
+ansekai::Result Room::spawn(const json &options)
+{
+    // Moves and snapshots are packets of the binary format, the room refuses a player of JSON
+    if (!binary_)
+    {
+        Result refused;
+
+        refused.status = 400;
+        refused.error = "sync_needs_binary";
+        return refused;
+    }
+
+    Result result = say("sync.spawn", options);
+    json body = json::parse(result.body, nullptr, false);
+
+    if (result.error.empty() && body.is_object() && whole(body["object"]))
+    {
+        std::lock_guard lock(mutex_);
+
+        own_.try_emplace(body["object"].get<uint32_t>());
+    }
+
+    return result;
+}
+
+ansekai::Result Room::despawn(uint32_t object)
+{
+    Result result = say("sync.despawn", {{"object", object}});
+
+    if (result.error.empty())
+    {
+        std::lock_guard lock(mutex_);
+
+        own_.erase(object);
+    }
+
+    return result;
+}
+
+bool Room::move(uint32_t object, const float *position, const float *rotation, const float *velocity)
+{
+    double time = server_time();
+    wire::Writer writer;
+
+    {
+        std::lock_guard lock(mutex_);
+        auto found = own_.find(object);
+
+        if (found == own_.end() || ended_)
+        {
+            return false;
+        }
+
+        // The epoch says which corrections the client took: a move made before the last one is dropped by the room
+        writer.byte(wire::kMove).varint(object).varint(found->second.epoch).varint(++found->second.seq).f64(time);
+    }
+
+    for (const float *values : {position, rotation, velocity})
+    {
+        for (int index = 0; index < (values == rotation ? 4 : 3); index++)
+        {
+            writer.f32(values[index]);
+        }
+    }
+
+    return post("sync.move", nullptr, writer.bytes());
+}
+
+bool Room::sample(uint32_t object, double time, float *position, float *rotation, float *velocity)
+{
+    double values[10];
+
+    {
+        std::lock_guard lock(mutex_);
+        auto found = others_.find(object);
+
+        if (found == others_.end() || !found->second.sample(time, 0, values))
+        {
+            return false;
+        }
+    }
+
+    // The rotation is blended by its numbers, made a whole quaternion again
+    double length = std::sqrt(values[3] * values[3] + values[4] * values[4] + values[5] * values[5] + values[6] * values[6]);
+
+    for (int index = 0; index < 3; index++)
+    {
+        position[index] = static_cast<float>(values[index]);
+        velocity[index] = static_cast<float>(values[7 + index]);
+    }
+
+    for (int index = 0; index < 4; index++)
+    {
+        rotation[index] = static_cast<float>(length > 0 ? values[3 + index] / length : (index == 3 ? 1 : 0));
+    }
+
+    return true;
+}
+
 void Room::emit(RoomEvent event, const std::string &data, const std::string &error)
 {
     client_.later([listener = listener_, handle = handle_, event, data, error] {
@@ -426,6 +534,43 @@ void Room::bytes(const std::string &packet)
             double rtt = reader.f64();
 
             clock(time, std::isnan(rtt) ? std::nullopt : std::optional<double>(rtt));
+        }
+        else if (kind == wire::kSync)
+        {
+            double time = reader.f64();
+            std::lock_guard lock(mutex_);
+
+            for (uint64_t count = reader.varint(); count > 0; count--)
+            {
+                auto object = static_cast<uint32_t>(reader.varint());
+                double values[10];
+
+                for (double &value : values)
+                {
+                    value = reader.f32();
+                }
+
+                // Only objects the room told of, a snapshot that comes before its spawn waits for the next one
+                auto found = others_.find(object);
+
+                if (found == others_.end())
+                {
+                    continue;
+                }
+
+                // q and -q are the same turn, the blend takes the one on the side of the last snapshot so it turns the short way
+                double last[10];
+
+                if (found->second.sample(time + 1.0e6, 0, last) && last[3] * values[3] + last[4] * values[4] + last[5] * values[5] + last[6] * values[6] < 0)
+                {
+                    for (int index = 3; index < 7; index++)
+                    {
+                        values[index] = -values[index];
+                    }
+                }
+
+                found->second.push(time, values);
+            }
         }
         else if (kind == wire::kState)
         {
@@ -575,7 +720,70 @@ void Room::change(const json &set, const json &removed, bool full, double time)
 
 void Room::event(const std::string &name, const json &data)
 {
-    if (name == "room.message")
+    if (name == "sync.spawned" && data.is_object() && whole(data["object"]))
+    {
+        auto object = data["object"].get<uint32_t>();
+        json player = json::parse(client_.player(), nullptr, false);
+        bool mine = player.is_object() && data.value("owner", "") == player.value("id", "");
+
+        {
+            std::lock_guard lock(mutex_);
+
+            // Ours is in own_ already, an object of another player gets a second of snapshots, the first one where it spawned
+            if (mine || own_.contains(object) || others_.contains(object))
+            {
+                return;
+            }
+
+            Timeline &timeline = others_.try_emplace(object, 10, 1.0).first->second;
+            double values[10] = {0, 0, 0, 0, 0, 0, 1, 0, 0, 0};
+
+            for (int index = 0; index < 3 && data["position"].is_array() && data["position"].size() == 3; index++)
+            {
+                values[index] = data["position"][index].get<double>();
+            }
+
+            for (int index = 0; index < 4 && data["rotation"].is_array() && data["rotation"].size() == 4; index++)
+            {
+                values[3 + index] = data["rotation"][index].get<double>();
+            }
+
+            timeline.push(offset_ ? local_seconds() + *offset_ : local_seconds(), values);
+        }
+
+        emit(RoomEvent::SyncSpawned, data.dump());
+    }
+    else if (name == "sync.despawned" && data.is_object() && whole(data["object"]))
+    {
+        {
+            std::lock_guard lock(mutex_);
+
+            if (others_.erase(data["object"].get<uint32_t>()) == 0)
+            {
+                return;
+            }
+        }
+
+        emit(RoomEvent::SyncDespawned, data.dump());
+    }
+    else if (name == "sync.correction" && data.is_object() && whole(data["object"]) && whole(data["epoch"]))
+    {
+        {
+            std::lock_guard lock(mutex_);
+            auto found = own_.find(data["object"].get<uint32_t>());
+
+            if (found == own_.end())
+            {
+                return;
+            }
+
+            // From here the moves start from where the room put the object, the ones on their way are dropped by it
+            found->second.epoch = data["epoch"].get<uint32_t>();
+        }
+
+        emit(RoomEvent::SyncCorrected, data.dump());
+    }
+    else if (name == "room.message")
     {
         emit(RoomEvent::Message, data.dump());
     }

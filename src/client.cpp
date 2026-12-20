@@ -2379,6 +2379,20 @@ uint64_t Client::leave(uint64_t handle)
         nullptr);
 }
 
+uint64_t Client::sync_spawn(uint64_t handle, json options, Done done)
+{
+    auto target = room(handle);
+
+    return target ? start([target, options = std::move(options)](http::Pool &) { return target->spawn(options); }, std::move(done)) : 0;
+}
+
+uint64_t Client::sync_despawn(uint64_t handle, uint32_t object, Done done)
+{
+    auto target = room(handle);
+
+    return target ? start([target, object](http::Pool &) { return target->despawn(object); }, std::move(done)) : 0;
+}
+
 uint64_t Client::room_send(uint64_t handle, json message, Done done)
 {
     auto target = room(handle);

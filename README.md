@@ -141,6 +141,28 @@ ansekai_on_assigned(client, assigned, NULL);
 
 Code of the game can put a player in a room, like a plugin that calls `ansekai.rooms.create` with the player in it or matching that found a room. The client asks every 2 seconds through `ansekai_poll` while a listener is set.
 
+### Synced objects
+
+An object this player moves goes to every other client of the room, no code of the room needed. In a room whose template has a world the server checks each move against it, and takes back one through a wall, inside one, too fast or a jump.
+
+```c
+ansekai_sync_options hero;
+ansekai_sync_options_init(&hero);
+hero.prefab = "Hero";              /* What the other clients make for it */
+hero.center[1] = 0.9f;             /* A capsule of 1.8 m from the feet up */
+hero.max_speed = 6;                /* Meters a second, 0 checks no speed */
+
+ansekai_sync_spawn(client, room, &hero, spawned, NULL);   /* The body is {"object": 7} */
+
+/* Every frame, where it is now */
+ansekai_sync_move(client, room, object, position, rotation, velocity);
+
+/* Others: ANSEKAI_ROOM_SYNC_SPAWNED tells of one, then draw it at the render time */
+ansekai_sync_sample(client, room, other, ansekai_room_render_time(client, room, 0), position, rotation, NULL);
+```
+
+`ANSEKAI_ROOM_SYNC_CORRECTED` says the room took a move of one of yours back: put the object where the event says, the SDK sends the next moves from there. `ANSEKAI_ROOM_SYNC_DESPAWNED` says one of another player is gone, also when that player left. Synced objects need the binary format of `ansekai_join`.
+
 ### Stopping a call
 
 Every call returns an id, `ansekai_cancel` stops it and its callback runs with `aborted`. A call that still waits in line never goes out. One already on the network may have run on the server, only its answer is dropped. An upload, a download and a wait in line stop for real.

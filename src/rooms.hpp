@@ -2,6 +2,7 @@
 
 #include "link.hpp"
 #include "websocket.hpp"
+#include "timeline.hpp"
 #include "webtransport.hpp"
 
 #include <nlohmann/json.hpp>
@@ -30,6 +31,9 @@ namespace ansekai
         Kicked = 5,
         Lost = 6,   // The connection dropped without the room ending
         Failed = 7, // Joining didn't work, the error says why
+        SyncSpawned = 8,   // {"object", "owner", "prefab", "data", "position", "rotation"}: an object of another player
+        SyncDespawned = 9, // {"object"}
+        SyncCorrected = 10 // {"object", "position", "rotation", "velocity"}: the room took a move of one of ours back
     };
 
     using RoomListener = std::function<void(uint64_t room, RoomEvent event, const std::string &data, const std::string &error)>;
@@ -75,6 +79,18 @@ namespace ansekai
 
         std::string state_json();
 
+        // Make an object this player moves, the body has its number; the binary format only
+        Result spawn(const nlohmann::json &options);
+
+        // Take one of its objects away
+        Result despawn(uint32_t object);
+
+        // Where one of its objects is now, without waiting for anything, every frame; false for an object that isn't its own
+        bool move(uint32_t object, const float *position, const float *rotation, const float *velocity);
+
+        // Where an object of another player was at a time of the room, between the snapshots around it; false before its first one
+        bool sample(uint32_t object, double time, float *position, float *rotation, float *velocity);
+
         // Tell the game something happened
         void emit(RoomEvent event, const std::string &data, const std::string &error = "");
 
@@ -106,6 +122,16 @@ namespace ansekai
         nlohmann::json state_ = nlohmann::json::object();
         std::map<uint64_t, std::string> names_; // Keys of the state by their number, the binary format names a key once
         uint64_t state_seq_ = 0;
+
+        // Synced objects: ours count their moves and the corrections they took, those of others keep a second of snapshots to draw from
+        struct Own
+        {
+            uint32_t epoch = 0;
+            uint64_t seq = 0;
+        };
+
+        std::map<uint32_t, Own> own_;
+        std::map<uint32_t, Timeline> others_; // Position, rotation and velocity, ten numbers
 
         // Replies of the binary format, a call has an id and the reply names it
         std::condition_variable answered_;

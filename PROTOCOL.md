@@ -186,14 +186,24 @@ A binary frame is one packet, its first byte says what it is:
 | `0x82` | input | value: a message nobody waits for, for every frame |
 | `0x83` | ack | varint seq, only where state may get lost |
 | `0x84` | pong | f64 time |
+| `0x85` | move | varint object, varint epoch, varint seq, f64 time of the room, ten f32: position, rotation x y z w, velocity |
 | `0x91` | reply | varint id, varint status, value body |
 | `0x92` | event | text name, value data |
 | `0x93` | state | varint seq, byte full, f64 time, the new names, the set values, the removed names |
 | `0x94` | ping | f64 time, f64 rtt (NaN when unknown) |
+| `0x95` | snapshot | f64 time, varint count, then for each object varint object and the ten f32 of a move |
 
 A value starts with a tag: 0 nil, 1 false, 2 true, 3 int, 4 float, 5 text, 6 list, 7 map, 8 vector. An int is a zigzag varint (`n * 2` for zero and up, `-n * 2 - 1` below), a float is an f64, a text and a list start with their length as a varint, a map with its count and then text keys with their values, a vector is three f32. Numbers are little endian. Nothing goes deeper than 32 levels. JSON has no vector, the SDKs write one as `{ "$v": [x, y, z] }`.
 
 A state packet names a key once: its new names are a count and then `varint id, text name`, its set values a count and then `varint id, value`, its removed names a count of ids. A full state forgets every name before it. A state with a seq that isn't newer than the last one is old and dropped. A message the code sends goes through JSON on the server, a vector inside it arrives as `{ x, y, z }`, only the state keeps vectors.
+
+### Synced objects
+
+In the binary format a player can make objects that every client of the room sees the same. The call `sync.spawn` makes one, its data is `prefab`, `data` (JSON up to 1 KB), `shape` (`kind` capsule, sphere or box, `radius`, `height` of the straight part, `size`, `center` from the place of the object), `maxSpeed`, `step`, `skin`, `position` and `rotation`, and the reply is `{ object }`. `sync.despawn` with `{ object }` takes one of its own away. A player has 8 at most, a room 256.
+
+The owner sends a move packet every frame like an input, the room sends the others a snapshot with every object that moved and once a second with all of them. The events `sync.spawned` (`object`, `owner`, `prefab`, `data`, `position`, `rotation`) and `sync.despawned` (`object`) go to everyone, a client that says hello gets every object there is.
+
+In a room with a world the room checks each move against it: through a wall, inside one, faster than `maxSpeed` or a jump. Such a move is taken back with the event `sync.correction` to the owner, with `object`, `epoch`, `seq` and where the object is. Its epoch goes up by one: the client sends its next moves with that epoch and from that place, the room drops moves of an older epoch since they were made before the client knew. docs/worlds.md of Ansekai has the rules.
 
 ## TCP and UDP Self
 

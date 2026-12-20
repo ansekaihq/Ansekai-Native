@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Synced objects: `ansekai_sync_spawn`, `ansekai_sync_move` every frame, `ansekai_sync_despawn` and `ansekai_sync_sample` to draw the objects of others between their snapshots. The room events `ANSEKAI_ROOM_SYNC_SPAWNED`, `ANSEKAI_ROOM_SYNC_DESPAWNED` and `ANSEKAI_ROOM_SYNC_CORRECTED`: a move the room took back starts a new epoch, the next moves count from where the room put the object (PROTOCOL.md).
+
 ## 1.2.2
 
 - Security: `insecure_tls` skips the check of a certificate only for localhost and 127.x, a home on another host is always checked; it trusted any server the game was sent to.
