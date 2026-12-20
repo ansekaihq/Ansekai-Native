@@ -204,6 +204,28 @@ static void walk(uint64_t room, uint32_t hero, float *at, float to_x, float spee
     }
 }
 
+/* Stand where the hero is and send it every frame like a game does, until the room corrects it or the time is over */
+static void hold(uint64_t room, uint32_t hero, float *at, int ms, const room_log *log)
+{
+    const float turn[4] = {0, 0, 0, 1};
+    int corrected = log->corrected;
+
+    for (int waited = 0; waited < ms && log->corrected == corrected; waited += 33)
+    {
+        float position[3] = {*at, 0, 0};
+
+        ansekai_sync_move(alice, room, hero, position, turn, NULL);
+        poll_both(33);
+    }
+
+    if (log->corrected > corrected)
+    {
+        const char *x = strstr(log->corrected_data, "\"position\":[");
+
+        *at = x ? strtof(x + 12, NULL) : *at;
+    }
+}
+
 /* Where bob draws the hero now, at the render time of the room */
 static float drawn_x(uint64_t room, uint32_t hero)
 {
@@ -271,7 +293,8 @@ int main(int argc, char **argv)
     const char *number = strstr(out.body, "\"object\":");
     uint32_t hero = number ? (uint32_t)strtoul(number + 9, NULL, 10) : 0;
 
-    if (!hero || !wait_flag(&theirs.spawned, 1, 5000) || !strstr(theirs.spawned_data, "\"prefab\":\"Hero\"") || !strstr(theirs.spawned_data, "Alice"))
+    /* A spawn lost on the way comes with the list the client asks for when a snapshot names the hero */
+    if (!hero || !wait_flag(&theirs.spawned, 1, 8000) || !strstr(theirs.spawned_data, "\"prefab\":\"Hero\"") || !strstr(theirs.spawned_data, "Alice"))
     {
         return failed("the other player hears of the hero", theirs.spawned_data);
     }
@@ -285,7 +308,7 @@ int main(int argc, char **argv)
     float at = 0;
 
     walk(room, hero, &at, 4.0f, 4.5f, &mine);
-    poll_both(400);
+    hold(room, hero, &at, 600, &mine);
 
     float drawn = drawn_x(watched, hero);
 
@@ -299,7 +322,13 @@ int main(int argc, char **argv)
     poll_both(1000);
     walk(room, hero, &at, 7.0f, 6.0f, &mine);
 
-    if (!wait_flag(&mine.corrected, 1, 3000) || !strstr(mine.corrected_data, "\"epoch\":1"))
+    /* A correction lost on the way comes again while the game keeps sending from the refused place */
+    if (mine.corrected == 0)
+    {
+        hold(room, hero, &at, 5000, &mine);
+    }
+
+    if (mine.corrected == 0 || !strstr(mine.corrected_data, "\"epoch\":1"))
     {
         return failed("a move through the wall comes back", mine.corrected_data);
     }
@@ -320,7 +349,7 @@ int main(int argc, char **argv)
     }
 
     walk(room, hero, &at, 3.0f, 4.5f, &mine);
-    poll_both(400);
+    hold(room, hero, &at, 600, &mine);
 
     if (!(fabsf(drawn_x(watched, hero) - 3.0f) < 0.05f) || mine.corrected != 1)
     {
@@ -331,7 +360,8 @@ int main(int argc, char **argv)
     /* Taking the hero away tells the other player */
     memset(&out, 0, sizeof(out));
 
-    if (!ansekai_sync_despawn(alice, room, hero, heard, &out) || !wait_answer(&out, 10000) || !wait_flag(&theirs.despawned, 1, 3000))
+    /* A despawn lost on the way: the next full snapshot doesn't have the hero */
+    if (!ansekai_sync_despawn(alice, room, hero, heard, &out) || !wait_answer(&out, 10000) || !wait_flag(&theirs.despawned, 1, 8000))
     {
         return failed("despawn", out.error);
     }

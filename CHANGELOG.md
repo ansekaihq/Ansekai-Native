@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- Synced objects: `ansekai_sync_spawn`, `ansekai_sync_move` every frame, `ansekai_sync_despawn` and `ansekai_sync_sample` to draw the objects of others between their snapshots. The room events `ANSEKAI_ROOM_SYNC_SPAWNED`, `ANSEKAI_ROOM_SYNC_DESPAWNED` and `ANSEKAI_ROOM_SYNC_CORRECTED`: a move the room took back starts a new epoch, the next moves count from where the room put the object (PROTOCOL.md).
+- Synced objects: `ansekai_sync_spawn`, `ansekai_sync_move` every frame, `ansekai_sync_despawn` and `ansekai_sync_sample` to draw the objects of others between their snapshots. The room events `ANSEKAI_ROOM_SYNC_SPAWNED`, `ANSEKAI_ROOM_SYNC_DESPAWNED` and `ANSEKAI_ROOM_SYNC_CORRECTED`: a move the room took back starts a new epoch, the next moves count from where the room put the object (PROTOCOL.md). Nothing waits on an event that UDP may lose: an object a snapshot names that the client was never told of comes with `sync.list`, and one a full snapshot doesn't have is despawned.
 
 ## 1.2.2
 

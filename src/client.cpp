@@ -2393,6 +2393,14 @@ uint64_t Client::sync_despawn(uint64_t handle, uint32_t object, Done done)
     return target ? start([target, object](http::Pool &) { return target->despawn(object); }, std::move(done)) : 0;
 }
 
+void Client::sync_list(uint64_t handle)
+{
+    if (auto target = room(handle))
+    {
+        start([target](http::Pool &) { return target->list(); }, [](const Result &) {});
+    }
+}
+
 uint64_t Client::room_send(uint64_t handle, json message, Done done)
 {
     auto target = room(handle);

@@ -406,6 +406,56 @@ ansekai::Result Room::despawn(uint32_t object)
     return result;
 }
 
+bool Room::adopt(const json &data)
+{
+    auto object = data["object"].get<uint32_t>();
+    json player = json::parse(client_.player(), nullptr, false);
+    bool mine = player.is_object() && data.value("owner", "") == player.value("id", "");
+    std::lock_guard lock(mutex_);
+
+    // Ours is in own_ already, an object of another player gets a second of snapshots, the first one where it is now
+    if (mine || own_.contains(object) || others_.contains(object))
+    {
+        return false;
+    }
+
+    Timeline &timeline = others_.try_emplace(object, 10, 1.0).first->second;
+    double values[10] = {0, 0, 0, 0, 0, 0, 1, 0, 0, 0};
+
+    for (int index = 0; index < 3 && data["position"].is_array() && data["position"].size() == 3; index++)
+    {
+        values[index] = data["position"][index].get<double>();
+    }
+
+    for (int index = 0; index < 4 && data["rotation"].is_array() && data["rotation"].size() == 4; index++)
+    {
+        values[3 + index] = data["rotation"][index].get<double>();
+    }
+
+    timeline.push(offset_ ? local_seconds() + *offset_ : local_seconds(), values);
+
+    return true;
+}
+
+ansekai::Result Room::list()
+{
+    Result result = say("sync.list", nullptr);
+    json body = json::parse(result.body, nullptr, false);
+
+    if (result.error.empty() && body.is_object() && body["objects"].is_array())
+    {
+        for (const json &object : body["objects"])
+        {
+            if (object.is_object() && whole(object["object"]) && adopt(object))
+            {
+                emit(RoomEvent::SyncSpawned, object.dump());
+            }
+        }
+    }
+
+    return result;
+}
+
 bool Room::move(uint32_t object, const float *position, const float *rotation, const float *velocity)
 {
     double time = server_time();
@@ -538,25 +588,44 @@ void Room::bytes(const std::string &packet)
         else if (kind == wire::kSync)
         {
             double time = reader.f64();
-            std::lock_guard lock(mutex_);
+            bool full = reader.byte() == 1;
+            uint64_t total = full ? reader.varint() : 0;
+            bool missing = false;
+            std::vector<uint32_t> gone;
 
-            for (uint64_t count = reader.varint(); count > 0; count--)
             {
-                auto object = static_cast<uint32_t>(reader.varint());
-                double values[10];
+                std::lock_guard lock(mutex_);
 
-                for (double &value : values)
+                // The parts of a full snapshot have the same time, every object there is comes in one of them
+                if (full && time != full_time_)
                 {
-                    value = reader.f32();
+                    full_time_ = time;
+                    full_seen_.clear();
                 }
 
-                // Only objects the room told of, a snapshot that comes before its spawn waits for the next one
-                auto found = others_.find(object);
-
-                if (found == others_.end())
+                for (uint64_t count = reader.varint(); count > 0; count--)
                 {
-                    continue;
-                }
+                    auto object = static_cast<uint32_t>(reader.varint());
+                    double values[10];
+
+                    for (double &value : values)
+                    {
+                        value = reader.f32();
+                    }
+
+                    if (full)
+                    {
+                        full_seen_.insert(object);
+                    }
+
+                    // An object the room never told of: its spawn got lost on the way, the client asks for every object
+                    auto found = others_.find(object);
+
+                    if (found == others_.end())
+                    {
+                        missing = missing || !own_.contains(object);
+                        continue;
+                    }
 
                 // q and -q are the same turn, the blend takes the one on the side of the last snapshot so it turns the short way
                 double last[10];
@@ -569,7 +638,42 @@ void Room::bytes(const std::string &packet)
                     }
                 }
 
-                found->second.push(time, values);
+                    found->second.push(time, values);
+                }
+
+                // Every part came: an object the client has and the room hasn't is gone, its despawn got lost
+                if (full && full_seen_.size() >= total)
+                {
+                    for (auto entry = others_.begin(); entry != others_.end();)
+                    {
+                        if (full_seen_.contains(entry->first))
+                        {
+                            ++entry;
+                            continue;
+                        }
+
+                        gone.push_back(entry->first);
+                        entry = others_.erase(entry);
+                    }
+
+                    full_time_ = 0;
+                    full_seen_.clear();
+                }
+
+                double now = local_seconds();
+
+                missing = missing && now - listed_at_ >= 1;
+                listed_at_ = missing ? now : listed_at_;
+            }
+
+            for (uint32_t object : gone)
+            {
+                emit(RoomEvent::SyncDespawned, json{{"object", object}}.dump());
+            }
+
+            if (missing)
+            {
+                client_.sync_list(handle_);
             }
         }
         else if (kind == wire::kState)
@@ -722,36 +826,10 @@ void Room::event(const std::string &name, const json &data)
 {
     if (name == "sync.spawned" && data.is_object() && whole(data["object"]))
     {
-        auto object = data["object"].get<uint32_t>();
-        json player = json::parse(client_.player(), nullptr, false);
-        bool mine = player.is_object() && data.value("owner", "") == player.value("id", "");
-
+        if (adopt(data))
         {
-            std::lock_guard lock(mutex_);
-
-            // Ours is in own_ already, an object of another player gets a second of snapshots, the first one where it spawned
-            if (mine || own_.contains(object) || others_.contains(object))
-            {
-                return;
-            }
-
-            Timeline &timeline = others_.try_emplace(object, 10, 1.0).first->second;
-            double values[10] = {0, 0, 0, 0, 0, 0, 1, 0, 0, 0};
-
-            for (int index = 0; index < 3 && data["position"].is_array() && data["position"].size() == 3; index++)
-            {
-                values[index] = data["position"][index].get<double>();
-            }
-
-            for (int index = 0; index < 4 && data["rotation"].is_array() && data["rotation"].size() == 4; index++)
-            {
-                values[3 + index] = data["rotation"][index].get<double>();
-            }
-
-            timeline.push(offset_ ? local_seconds() + *offset_ : local_seconds(), values);
+            emit(RoomEvent::SyncSpawned, data.dump());
         }
-
-        emit(RoomEvent::SyncSpawned, data.dump());
     }
     else if (name == "sync.despawned" && data.is_object() && whole(data["object"]))
     {

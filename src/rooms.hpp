@@ -14,6 +14,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <string>
 
 namespace ansekai
@@ -85,6 +86,9 @@ namespace ansekai
         // Take one of its objects away
         Result despawn(uint32_t object);
 
+        // Every object of the room: those of others the client wasn't told of come now, like after a spawn that got lost
+        Result list();
+
         // Where one of its objects is now, without waiting for anything, every frame; false for an object that isn't its own
         bool move(uint32_t object, const float *position, const float *rotation, const float *velocity);
 
@@ -132,6 +136,12 @@ namespace ansekai
 
         std::map<uint32_t, Own> own_;
         std::map<uint32_t, Timeline> others_; // Position, rotation and velocity, ten numbers
+        double listed_at_ = 0;                // When the client last asked for every object, once a second at most
+        double full_time_ = 0;                // The full snapshot being gathered, by its time, and the objects it had so far
+        std::set<uint32_t> full_seen_;
+
+        // An object of another player the client hears of, from its event or from a list; false when it knew it
+        bool adopt(const nlohmann::json &data);
 
         // Replies of the binary format, a call has an id and the reply names it
         std::condition_variable answered_;

@@ -129,6 +129,9 @@ namespace ansekai
         uint64_t sync_spawn(uint64_t handle, nlohmann::json options, Done done);
         uint64_t sync_despawn(uint64_t handle, uint32_t object, Done done);
 
+        // Ask a room for every synced object on a thread of the client, a snapshot named one whose spawn never came
+        void sync_list(uint64_t handle);
+
         // Save bytes as a file of the signed in player: name, access, folder and contentType in options, or id to put new bytes under a file
         uint64_t upload(std::shared_ptr<http::Source> source, nlohmann::json options, Done done);
 
