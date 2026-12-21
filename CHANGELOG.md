@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.4.0
 
 - Objects of the world: a world may have objects the room moves, like a ball or a door, they come with `ANSEKAI_ROOM_SYNC_SPAWNED` and their `key`. `ANSEKAI_ROOM_SYNC_AUTHORITY` says who holds one: a player that touches a ball holds it, its client moves it with `ansekai_sync_move` until the room gives it back to the server, then draws it with `ansekai_sync_sample` again.
 
