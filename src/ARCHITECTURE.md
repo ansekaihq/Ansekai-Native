@@ -1,0 +1,116 @@
+# ARCHITECTURE of native-core
+
+Module: the C++20 client library with a C API (repo Ansekai-Native, `SDKs/native`): `include/ansekai/ansekai.h`, `src/*`, `PROTOCOL.md`. Detailed entries for every symbol are in the part files; the index is [README.md](../guide/en/native-core/README.md). Turkish: [ARCHITECTURE.tr.md](ARCHITECTURE.tr.md).
+
+Words: Ansekai = the game backend; Tsunagi = its io_uring network engine (server side, not here); Kura = object store; Kumi = visual/Luau scripting; main = central server; node = regional server; home = the node that holds a game; room = a live match; plugin = server Luau script; link = TCP/UDP connection carrying Self packets; world / sync = physics sync of objects.
+
+## Parts and how they talk
+
+```
+game / engine wrapper
+   | ansekai_* (ansekai.h)                         part 1
+   v
+capi.cpp  --adapt callbacks-->  Client (client.cpp)  part 2
+                                  |  jobs_ queue -> worker threads
+        +--------------+----------+-----------+--------------+
+        v              v                      v              v
+  http::Pool      Road (road.hpp)          Realtime        Room (rooms.cpp)
+  (http.cpp)      ws::Socket | wt::Transport | link::Link   uses a Road
+        |              |                      |              |
+        v              v                      v              v
+   net::Socket    tls::Session           kem + Sealer     wire::Writer/Reader
+                  (picotls 1.3 | Mbed TLS 1.2)   (siv, link.cpp)
+   Storage (file)   Timeline (blending)
+```
+
+- `Client` is the only object a game owns. It owns the `http::Pool` of each worker, the lanes (roads), `Storage`, `Realtime` and the rooms.
+- Everything that must reach the game goes through `Client::later` and the `finished_` queue, so it runs inside `ansekai_poll`.
+- `Road` is the common interface of `ws::Socket`, `wt::Transport` and `link::Link`.
+
+## Main data flows
+
+Normal call:
+
+```
+ansekai_login(cb) -> start -> Client::call -> Job in jobs_ -> returns request id
+worker: run -> locate (GET /api/network/home, once) -> send
+   road open for this module? yes -> over_road (ws / wt / tcp / udp)
+                              no  -> over_http -> request -> exchange -> Pool::send
+   exchange: 421 = move home, 503 busy = retry (kBusyTries), >=400 = error
+   follow: hint headers (x-ansekai-protocol, -lane, -browser, -files) -> open a lane later
+   after: session change (login, logout, expired) -> Storage + Realtime
+   finish -> finished_ queue
+game: ansekai_poll -> cb(user, result)
+```
+
+Opening a Self link:
+
+```
+kem::generate -> HTTPS call (/api/link/session or /api/rooms/link) with public key
+ -> answer: ciphertext + key -> kem::decapsulate -> kem::derive (HKDF) -> 32 byte key
+ -> link::session_of -> Link(udp, session) -> open -> listen -> call / request
+```
+
+Joining a room: `rooms.join` (ticket) -> open socket (link, WebTransport, or WebSocket; WebTransport waits 4 s then falls back) -> `Room::attach` -> `hello` -> events and state go to `emit` -> `client_.later` -> game poll.
+
+Realtime: `subscribe` starts a thread; `connect`, `watch` each path, ping every 20 s (5 s on UDP), pushes arrive through `Realtime::push`, `deliver` dedupes by revision.
+
+## State and where it lives
+
+- Memory: `Client` fields (jobs_, finished_, lanes, session, home, `webtransport_blocked_`), `Realtime` (`seen_`, `revision_`, listeners), `Room` (replies_, state, `Timeline` per object, clock offset), connection pools. Nothing is shared between clients.
+- Files: `Storage` keeps one small JSON file with keys `home`, `session`, `content` (mode 0600 on non-Windows; rewritten whole on every `set`). Downloads leave `path.part` and `path.part.etag` for resume.
+- Database: none. The server holds all data. TLS tickets are kept in memory in `tls::Config`.
+
+## Threads and locks
+
+- Game thread: calls the C API and `ansekai_poll`. All callbacks run here.
+- Worker threads: `Options.threads` (default 3, clamped 1..16), each with its own `http::Pool` (a `Pool` is for one thread). A match wait holds one worker.
+- `Realtime` thread (`loop`), a reader thread per `ws::Socket`, `wt::Transport` and `link::Link`.
+- Locks: `lanes_mutex_` and `state_` in `Client`; the `Realtime` lock; `io_` in `ws::Socket` (TLS cannot read and write from two threads); `state.mutex` in `wt::Transport`; a mutex in `Storage`; Mbed TLS uses its own mutexes (`mbedtls/threading_alt.h`).
+- Rules: close roads OUTSIDE `lanes_mutex_` and `state_`; copy callbacks and listeners under the lock and call them outside; never hold the Realtime lock or `io_` while waiting on the network; call `shutdown` not `close` from a reader callback.
+
+## How it fails and recovers
+
+- Bad URL, key or TLS setup: `problem_` is set and every call returns 0 (no callback comes).
+- `Result.status == 0` means no answer; errors such as `network_error`, `timeout`, `aborted`, `certificate_error` come as codes.
+- Stale home: `exchange` forgets it once and re-asks. 421 moves the home. 503 `busy` is retried 3 times with a random wait.
+- A failed TCP/UDP link is not retried for 60 s (`kLinkRetry`); the client falls back to the browser modes. WebTransport that fails stays blocked for the life of the client.
+- Realtime reconnects with backoff 1 s up to 30 s plus jitter and then catches up with `realtime.sync`.
+- A UDP request is resent every 250 ms; a timeout marks the link not alive and a new link is opened.
+- TLS 1.3 refused: close, reconnect with TLS 1.2 (Mbed TLS).
+- A resumed download uses `.part` and `.part.etag`.
+
+## Security boundaries
+
+- Trusts: the built-in roots (`roots.hpp`, from `third_party/cacert.pem`) or `ca_pem` given by the game; the server it is pointed at after the certificate check.
+- Checks: certificate chain and handshake signature; `insecure_tls` skips the chain only for localhost and 127.x (the handshake signature is still checked); an https game never goes down to http; Self packets carry a 16 byte tag and a bad tag is dropped silently; `Sec-WebSocket-Accept` is verified; server frames must be unmasked, client frames masked; size limits (HTTP head 64 KiB, body 64 MiB, WebSocket and WebTransport message 16 MiB, TCP frame from server 1 MiB, wire depth 32); `wire::Reader` throws `Broken` on bad data and handlers catch it.
+- The token goes in `Authorization`; the game key in `X-Ansekai-Key`.
+- Weak spots to know: `bytes_of_hex` does not check its input; `random_bytes` in WebTransport does not check the PSA result; several C functions have no try/catch (see part 1, "Things that bite").
+
+## Performance limits
+
+| Item | Value |
+|---|---|
+| default timeout / threads | 10000 ms / 3 (max 16) |
+| UDP packet | 1400 bytes (bigger goes over HTTP) |
+| TCP frame | 16 KiB |
+| WebTransport datagram | 1000 bytes (bigger on the stream) |
+| WebTransport windows | stream 1 MiB, connection 4 MiB; idle 30 s, keep-alive 10 s |
+| file pieces | 16 KiB (WebSocket), 64 KiB (WebTransport) |
+| sync | 8 objects per player, 256 per room, `sync.list` once per second |
+
+More in "Settings, constants and limits" of each part.
+
+## How it is tested
+
+Tests live in the `native-tests` module ([../tests/ARCHITECTURE.md](../tests/ARCHITECTURE.md)): `tests/siv.cpp` (SIV), `tests/storage.cpp` (Storage), `tests/timeline.c` (Timeline through the C API), `tests/tls_group.cpp` (key exchange group), `tests/netfault.c` (DNS and UDP loss faults), and the programs in `examples/` run against a real server by `Ansekai/backend/tests/e2e/native.py`. There are no unit tests for `Client`, `http`, `link` or `wire` on their own (unclear: none found in `tests/`).
+
+## How to add / change
+
+1. New C function: declare in `ansekai.h` with `ANSEKAI_API`, define in `capi.cpp` (check `client && client->client`, build json, `start(...)`). `exports.map` exports all `ansekai_*`. Add a `CHANGELOG.md` line; ask before bumping a version.
+2. New server method: one line in `kRoutes` in `client.cpp`; a new auth-like method must also be known to `ansekai_call` so the session is saved.
+3. New option: append at the end of `ansekai_options`, default in `ansekai_options_init`, read with `has(...)` in `ansekai_create`, add to `Options`.
+4. New road kind: implement `Road`, open it in `open_lane`, add the name in `exchange` and `send`, decide in `follow`.
+5. New room event or packet: constant in `rooms.hpp` / `wire.hpp`, handle in `Room::event` / `Room::bytes`, change the server and the Web SDK, edit `PROTOCOL.md` first.
+6. New cipher, ML-KEM level, limit or TLS group: see "How to change it" in parts 3, 5 and 6.
+7. Any wire change: `PROTOCOL.md` first, then code, the Web SDK and tests.

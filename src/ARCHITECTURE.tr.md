@@ -1,0 +1,116 @@
+# native-core MİMARİSİ
+
+Modül: C API'li C++20 istemci kütüphanesi (Ansekai-Native deposu, `SDKs/native`): `include/ansekai/ansekai.h`, `src/*`, `PROTOCOL.md`. Her sembolün ayrıntılı kaydı bölüm dosyalarındadır; dizin [README.md](../guide/tr/native-core/README.md). İngilizcesi: [ARCHITECTURE.md](ARCHITECTURE.md).
+
+Sözlük: Ansekai = oyun arka ucu; Tsunagi = io_uring ağ motoru (sunucu tarafı, burada değil); Kura = nesne deposu; Kumi = görsel/Luau betikleme; main = merkez sunucu; node = bölgesel sunucu; home = oyunu tutan node; room = canlı maç; plugin = sunucu Luau betiği; link = Self paketleri taşıyan TCP/UDP bağlantısı; world / sync = nesnelerin fizik eşzamanlaması.
+
+## Parçalar ve nasıl konuşurlar
+
+```
+oyun / motor sarmalayıcı
+   | ansekai_* (ansekai.h)                         bölüm 1
+   v
+capi.cpp  --geri çağrıları sarar-->  Client (client.cpp)  bölüm 2
+                                  |  jobs_ kuyruğu -> işçi iş parçacıkları
+        +--------------+----------+-----------+--------------+
+        v              v                      v              v
+  http::Pool      Road (road.hpp)          Realtime        Room (rooms.cpp)
+  (http.cpp)      ws::Socket | wt::Transport | link::Link   bir Road kullanır
+        |              |                      |              |
+        v              v                      v              v
+   net::Socket    tls::Session           kem + Sealer     wire::Writer/Reader
+                  (picotls 1.3 | Mbed TLS 1.2)   (siv, link.cpp)
+   Storage (dosya)   Timeline (harmanlama)
+```
+
+- `Client`, oyunun sahip olduğu tek nesnedir. Her işçinin `http::Pool`unu, şeritleri (yolları), `Storage`ı, `Realtime`ı ve odaları taşır.
+- Oyuna ulaşması gereken her şey `Client::later` ve `finished_` kuyruğundan geçer; yani `ansekai_poll` içinde çalışır.
+- `Road`, `ws::Socket`, `wt::Transport` ve `link::Link`in ortak arayüzüdür.
+
+## Ana veri akışları
+
+Normal çağrı:
+
+```
+ansekai_login(cb) -> start -> Client::call -> jobs_ içinde Job -> istek numarası döner
+işçi: run -> locate (GET /api/network/home, bir kez) -> send
+   bu modül için yol açık mı? evet -> over_road (ws / wt / tcp / udp)
+                              hayır -> over_http -> request -> exchange -> Pool::send
+   exchange: 421 = home değişti, 503 busy = tekrar (kBusyTries), >=400 = hata
+   follow: ipucu başlıkları (x-ansekai-protocol, -lane, -browser, -files) -> şerit sonra açılır
+   after: oturum değişimi (login, logout, expired) -> Storage + Realtime
+   finish -> finished_ kuyruğu
+oyun: ansekai_poll -> cb(user, result)
+```
+
+Self linki açmak:
+
+```
+kem::generate -> açık anahtarla HTTPS çağrısı (/api/link/session veya /api/rooms/link)
+ -> cevap: ciphertext + key -> kem::decapsulate -> kem::derive (HKDF) -> 32 bayt anahtar
+ -> link::session_of -> Link(udp, session) -> open -> listen -> call / request
+```
+
+Odaya girmek: `rooms.join` (bilet) -> soketi aç (link, WebTransport veya WebSocket; WebTransport 4 sn bekler, sonra yedeğe düşer) -> `Room::attach` -> `hello` -> olaylar ve durum `emit`e -> `client_.later` -> oyunun poll'u.
+
+Realtime: `subscribe` bir iş parçacığı başlatır; `connect`, her yol için `watch`, 20 sn'de bir ping (UDP'de 5 sn), push'lar `Realtime::push` ile gelir, `deliver` revision ile tekrarları eler.
+
+## Durum ve nerede durur
+
+- Bellek: `Client` alanları (jobs_, finished_, şeritler, oturum, home, `webtransport_blocked_`), `Realtime` (`seen_`, `revision_`, dinleyiciler), `Room` (replies_, durum, nesne başına `Timeline`, saat farkı), bağlantı havuzları. Client'lar arasında paylaşılan bir şey yok.
+- Dosyalar: `Storage`, `home`, `session`, `content` anahtarlı tek küçük JSON dosyası tutar (Windows dışında mod 0600; her `set`te baştan yazılır). İndirmeler devam için `path.part` ve `path.part.etag` bırakır.
+- Veritabanı: yok. Tüm veri sunucudadır. TLS biletleri `tls::Config` içinde bellekte durur.
+
+## İş parçacıkları ve kilitler
+
+- Oyun iş parçacığı: C API'yi ve `ansekai_poll`u çağırır. Tüm geri çağrılar burada çalışır.
+- İşçi iş parçacıkları: `Options.threads` (varsayılan 3, 1..16 arası), her birinin kendi `http::Pool`u var (bir `Pool` tek iş parçacığı içindir). Bir maç bekleyişi bir işçiyi tutar.
+- `Realtime` iş parçacığı (`loop`), her `ws::Socket`, `wt::Transport` ve `link::Link` için bir okuyucu iş parçacığı.
+- Kilitler: `Client` içinde `lanes_mutex_` ve `state_`; `Realtime` kilidi; `ws::Socket` içinde `io_` (TLS iki iş parçacığından aynı anda okuyup yazamaz); `wt::Transport` içinde `state.mutex`; `Storage` içinde bir mutex; Mbed TLS kendi mutex'lerini kullanır (`mbedtls/threading_alt.h`).
+- Kurallar: yolları `lanes_mutex_` ve `state_` DIŞINDA kapat; geri çağrıları ve dinleyicileri kilit altında kopyala, dışında çağır; ağı beklerken Realtime kilidini veya `io_`yu tutma; okuyucu geri çağrısından `close` değil `shutdown` çağır.
+
+## Nasıl bozulur, nasıl toparlanır
+
+- Kötü URL, anahtar veya TLS kurulumu: `problem_` set edilir ve her çağrı 0 döner (geri çağrı gelmez).
+- `Result.status == 0` cevap gelmedi demektir; `network_error`, `timeout`, `aborted`, `certificate_error` gibi hatalar kod olarak gelir.
+- Eski home: `exchange` bir kez unutur ve yeniden sorar. 421 home'u değiştirir. 503 `busy` rastgele beklemeyle 3 kez denenir.
+- Başarısız TCP/UDP linki 60 sn denenmez (`kLinkRetry`); client tarayıcı kiplerine düşer. Başarısız WebTransport client'ın ömrü boyunca kapalı kalır.
+- Realtime 1 sn'den 30 sn'ye kadar geri çekilme ve rastgelelikle yeniden bağlanır, sonra `realtime.sync` ile kaçırdıklarını yakalar.
+- UDP isteği 250 ms'de bir yeniden gönderilir; zaman aşımı linki "canlı değil" yapar ve yeni link açılır.
+- TLS 1.3 reddedilirse: kapat, TLS 1.2 (Mbed TLS) ile yeniden bağlan.
+- Devam eden indirme `.part` ve `.part.etag` kullanır.
+
+## Güvenlik sınırları
+
+- Güvenir: yerleşik kökler (`roots.hpp`, `third_party/cacert.pem`'den) veya oyunun verdiği `ca_pem`; sertifika kontrolünden sonra işaret edilen sunucu.
+- Kontrol eder: sertifika zinciri ve el sıkışma imzası; `insecure_tls` zinciri yalnız localhost ve 127.x için atlar (el sıkışma imzası yine kontrol edilir); https oyunu asla http'ye inmez; Self paketlerinde 16 baytlık etiket vardır ve kötü etiketli paket sessizce atılır; `Sec-WebSocket-Accept` doğrulanır; sunucu çerçeveleri maskesiz, istemci çerçeveleri maskeli olmalı; boyut sınırları (HTTP başlığı 64 KiB, gövde 64 MiB, WebSocket ve WebTransport mesajı 16 MiB, sunucudan TCP çerçevesi 1 MiB, wire derinliği 32); `wire::Reader` kötü veride `Broken` fırlatır ve işleyiciler yakalar.
+- Token `Authorization` içinde, oyun anahtarı `X-Ansekai-Key` içinde gider.
+- Bilinmesi gereken zayıf noktalar: `bytes_of_hex` girdisini denetlemez; WebTransport'taki `random_bytes` PSA sonucunu denetlemez; bazı C fonksiyonlarında try/catch yok (bölüm 1, "Things that bite").
+
+## Başarım sınırları
+
+| Madde | Değer |
+|---|---|
+| varsayılan zaman aşımı / iş parçacığı | 10000 ms / 3 (en çok 16) |
+| UDP paketi | 1400 bayt (büyüğü HTTP'den gider) |
+| TCP çerçevesi | 16 KiB |
+| WebTransport datagramı | 1000 bayt (büyüğü akıştan) |
+| WebTransport pencereleri | akış 1 MiB, bağlantı 4 MiB; boşta 30 sn, keep-alive 10 sn |
+| dosya parçaları | 16 KiB (WebSocket), 64 KiB (WebTransport) |
+| sync | oyuncu başına 8, odada 256 nesne, `sync.list` saniyede bir |
+
+Ayrıntı her bölümün "Settings, constants and limits" kısmındadır.
+
+## Nasıl test edilir
+
+Testler `native-tests` modülündedir ([../tests/ARCHITECTURE.tr.md](../tests/ARCHITECTURE.tr.md)): `tests/siv.cpp` (SIV), `tests/storage.cpp` (Storage), `tests/timeline.c` (C API üstünden Timeline), `tests/tls_group.cpp` (anahtar değişim grubu), `tests/netfault.c` (DNS ve UDP kaybı hataları) ve `examples/` içindeki programlar; bunları `Ansekai/backend/tests/e2e/native.py` gerçek bir sunucuya karşı çalıştırır. `Client`, `http`, `link` veya `wire` için tek başına birim testi yok (unclear: `tests/` içinde bulunamadı).
+
+## Nasıl eklenir / değiştirilir
+
+1. Yeni C fonksiyonu: `ansekai.h`'de `ANSEKAI_API` ile bildir, `capi.cpp`'de tanımla (`client && client->client` kontrolü, json kur, `start(...)`). `exports.map` tüm `ansekai_*`ları dışa açar. `CHANGELOG.md`'ye satır ekle; sürüm yükseltmeden önce sor.
+2. Yeni sunucu metodu: `client.cpp`'de `kRoutes`a bir satır; oturumu değiştiren yeni bir auth benzeri metot `ansekai_call` tarafından da bilinmeli ki oturum kaydedilsin.
+3. Yeni seçenek: `ansekai_options`ın sonuna ekle, `ansekai_options_init`te varsayılan ver, `ansekai_create`te `has(...)` ile oku, `Options`a ekle.
+4. Yeni yol türü: `Road`u gerçekle, `open_lane`de aç, adı `exchange` ve `send`e ekle, `follow`da ne yapacağına karar ver.
+5. Yeni oda olayı veya paket: `rooms.hpp` / `wire.hpp`'ye sabit, `Room::event` / `Room::bytes`te işle, sunucuyu ve Web SDK'yı da değiştir, önce `PROTOCOL.md`yi düzenle.
+6. Yeni şifre, ML-KEM seviyesi, sınır veya TLS grubu: bölüm 3, 5 ve 6'daki "How to change it".
+7. Her tel değişikliği: önce `PROTOCOL.md`, sonra kod, Web SDK ve testler.
