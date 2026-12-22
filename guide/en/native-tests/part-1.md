@@ -99,7 +99,7 @@ Links privately to `ansekai_quic mbedtls mbedx509 mbedcrypto ansekai_mlkem nlohm
 
 ### `cmake/no_check.cmake` — patch script for nghttp3
 
-A 4-line script run by `FetchContent` as `PATCH_COMMAND` with `-DFILE=<nghttp3 CMakeLists.txt>`. It reads the file, removes the exact text `add_custom_target(check COMMAND ${CMAKE_CTEST_COMMAND})` and writes the file back. Why: both ngtcp2 and nghttp3 define a target named `check`, and one build cannot hold two targets with the same name. Edge case: if nghttp3 changes that line, the replace does nothing and the configure fails with a duplicate target error.
+A short script run by `FetchContent` as `PATCH_COMMAND` with `-DFILE=<nghttp3 CMakeLists.txt>`. It reads the file, removes the exact text `add_custom_target(check COMMAND ${CMAKE_CTEST_COMMAND})` and writes the file back. Why: both ngtcp2 and nghttp3 define a target named `check`, and one build cannot hold two targets with the same name. Edge case: if nghttp3 changes that line, the replace does nothing and the configure fails with a duplicate target error.
 
 ### `examples/dns.c` — a name that never resolves must end in `timeout`
 

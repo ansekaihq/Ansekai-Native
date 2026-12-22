@@ -99,7 +99,7 @@ C, C++ ve inline görünürlük gizlidir: kütüphaneden yalnızca C API çıkar
 
 ### `cmake/no_check.cmake` — nghttp3 için yama betiği
 
-`FetchContent` tarafından `PATCH_COMMAND` olarak `-DFILE=<nghttp3 CMakeLists.txt>` ile çalıştırılan 4 satırlık bir betiktir. Dosyayı okur, tam metin `add_custom_target(check COMMAND ${CMAKE_CTEST_COMMAND})` ifadesini siler ve dosyayı geri yazar. Neden: hem ngtcp2 hem nghttp3 `check` adında bir hedef tanımlar ve tek bir build aynı isimde iki hedef tutamaz. Sınır durumu: nghttp3 o satırı değiştirirse, değiştirme hiçbir şey yapmaz ve configure, yinelenen hedef hatasıyla başarısız olur.
+`FetchContent` tarafından `PATCH_COMMAND` olarak `-DFILE=<nghttp3 CMakeLists.txt>` ile çalıştırılan kısa bir betiktir. Dosyayı okur, tam metin `add_custom_target(check COMMAND ${CMAKE_CTEST_COMMAND})` ifadesini siler ve dosyayı geri yazar. Neden: hem ngtcp2 hem nghttp3 `check` adında bir hedef tanımlar ve tek bir build aynı isimde iki hedef tutamaz. Sınır durumu: nghttp3 o satırı değiştirirse, değiştirme hiçbir şey yapmaz ve configure, yinelenen hedef hatasıyla başarısız olur.
 
 ### `examples/dns.c` — hiç çözülmeyen bir isim `timeout` ile bitmelidir
 

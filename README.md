@@ -267,3 +267,9 @@ Mbed TLS has no AES-GCM-SIV, `src/siv.cpp` builds it from AES of Mbed TLS as RFC
 A module whose TCP or UDP can't be reached takes what its settings name for browsers, WebTransport then the WebSocket by default, and a module that only takes TCP or UDP still lets those in. It tries TCP or UDP again a minute later, not on every call. A module that asks for WebTransport takes the WebSocket where UDP is blocked. `result->protocol` names the connection a module wants and `ansekai_protocol` the one in use.
 
 Finding the address of the server counts against `timeout_ms` too: a name that a bad network never answers fails with `timeout` instead of holding a thread of the client.
+
+## Documentation
+
+- [Guide](guide/README.md), Turkish [guide/README.tr.md](guide/README.tr.md): every module, file and function in plain words, next to the `ARCHITECTURE.md` files
+- [CONTRIBUTING.md](CONTRIBUTING.md), Turkish [CONTRIBUTING.tr.md](CONTRIBUTING.tr.md): how to change the code and send it
+- [Threat model of Ansekai](https://github.com/ansekaihq/Ansekai/blob/main/THREAT_MODEL.md): what is trusted, what is attacked and what stops it
