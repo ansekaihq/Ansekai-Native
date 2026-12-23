@@ -1,6 +1,7 @@
 #include "ansekai/ansekai.h"
 
 #include "client.hpp"
+#include "fields.hpp"
 #include "timeline.hpp"
 
 #include <cstddef>
@@ -67,6 +68,20 @@ namespace
             answer.body_size = result.body.size();
             callback(user, &answer);
         };
+    }
+
+    // Nothing C++ throws crosses into the game, a call that fails inside gives what it gives for a client that is gone
+    template <typename Value, typename Work>
+    Value guarded(Value otherwise, Work work)
+    {
+        try
+        {
+            return work();
+        }
+        catch (...)
+        {
+            return otherwise;
+        }
     }
 
     uint64_t start(ansekai_client *client, const char *method, json params, Session session, ansekai_callback callback, void *user)
@@ -193,23 +208,25 @@ int ansekai_poll(ansekai_client *client)
 
 uint64_t ansekai_call(ansekai_client *client, const char *method, const char *params, ansekai_callback callback, void *user)
 {
-    json body = params ? json::parse(params, nullptr, false) : json::object();
+    return guarded<uint64_t>(0, [&]() -> uint64_t {
+        json body = params ? ansekai::read_json(params) : json::object();
 
-    if (!method || body.is_discarded() || !body.is_object())
-    {
-        return 0;
-    }
+        if (!method || !body.is_object())
+        {
+            return 0;
+        }
 
-    std::string name = method;
+        std::string name = method;
 
-    // The calls of auth change the session, they take the same road as their own functions
-    Session session = name == "auth.register" || name == "auth.login" || name == "auth.guest" || name == "auth.google" ? Session::Start
-                      : name == "auth.upgrade"                                                                        ? Session::Upgrade
-                      : name == "auth.logout"                                                                         ? Session::End
-                      : name == "auth.me"                                                                             ? Session::Me
-                                                                                                                      : Session::None;
+        // The calls of auth change the session, they take the same road as their own functions
+        Session session = name == "auth.register" || name == "auth.login" || name == "auth.guest" || name == "auth.google" ? Session::Start
+                          : name == "auth.upgrade"                                                                        ? Session::Upgrade
+                          : name == "auth.logout"                                                                         ? Session::End
+                          : name == "auth.me"                                                                             ? Session::Me
+                                                                                                                          : Session::None;
 
-    return start(client, method, std::move(body), session, callback, user);
+        return start(client, method, std::move(body), session, callback, user);
+    });
 }
 
 uint64_t ansekai_register(ansekai_client *client, const char *email, const char *password, ansekai_callback callback, void *user)
@@ -338,9 +355,11 @@ namespace
     // JSON from the game, a broken one is refused before anything goes out
     std::optional<json> parsed(const char *text)
     {
-        json value = json::parse(text ? text : "null", nullptr, false);
+        return guarded<std::optional<json>>(std::nullopt, [&] {
+            json value = ansekai::read_json(text ? text : "null");
 
-        return value.is_discarded() ? std::nullopt : std::optional<json>(std::move(value));
+            return value.is_discarded() ? std::nullopt : std::optional<json>(std::move(value));
+        });
     }
 
     size_t copy_out(const std::string &text, char *buffer, size_t size)
@@ -464,48 +483,43 @@ void ansekai_sync_options_init(ansekai_sync_options *options)
 
 uint64_t ansekai_sync_spawn(ansekai_client *client, uint64_t room, const ansekai_sync_options *options, ansekai_callback callback, void *user)
 {
-    if (!client || !client->client || !options || !has(options, &options->rotation))
-    {
-        return 0;
-    }
-
-    const char *kinds[] = {"capsule", "sphere", "box"};
-    json spawn = {{"shape", {{"kind", kinds[options->shape >= 0 && options->shape <= 2 ? options->shape : 0]},
-                             {"radius", options->radius},
-                             {"height", options->height},
-                             {"size", {options->box[0], options->box[1], options->box[2]}},
-                             {"center", {options->center[0], options->center[1], options->center[2]}}}},
-                  {"maxSpeed", options->max_speed},
-                  {"step", options->step},
-                  {"skin", options->skin},
-                  {"position", {options->position[0], options->position[1], options->position[2]}},
-                  {"rotation", {options->rotation[0], options->rotation[1], options->rotation[2], options->rotation[3]}}};
-
-    if (options->prefab)
-    {
-        spawn["prefab"] = options->prefab;
-    }
-
-    if (options->data)
-    {
-        auto data = parsed(options->data);
-
-        if (!data)
+    return guarded<uint64_t>(0, [&]() -> uint64_t {
+        if (!client || !client->client || !options || !has(options, &options->rotation))
         {
             return 0;
         }
 
-        spawn["data"] = std::move(*data);
-    }
+        const char *kinds[] = {"capsule", "sphere", "box"};
+        json spawn = {{"shape", {{"kind", kinds[options->shape >= 0 && options->shape <= 2 ? options->shape : 0]},
+                                 {"radius", options->radius},
+                                 {"height", options->height},
+                                 {"size", {options->box[0], options->box[1], options->box[2]}},
+                                 {"center", {options->center[0], options->center[1], options->center[2]}}}},
+                      {"maxSpeed", options->max_speed},
+                      {"step", options->step},
+                      {"skin", options->skin},
+                      {"position", {options->position[0], options->position[1], options->position[2]}},
+                      {"rotation", {options->rotation[0], options->rotation[1], options->rotation[2], options->rotation[3]}}};
 
-    try
-    {
+        if (options->prefab)
+        {
+            spawn["prefab"] = options->prefab;
+        }
+
+        if (options->data)
+        {
+            auto data = parsed(options->data);
+
+            if (!data)
+            {
+                return 0;
+            }
+
+            spawn["data"] = std::move(*data);
+        }
+
         return client->client->sync_spawn(room, std::move(spawn), adapt(callback, user));
-    }
-    catch (...)
-    {
-        return 0;
-    }
+    });
 }
 
 uint64_t ansekai_sync_despawn(ansekai_client *client, uint64_t room, uint32_t object, ansekai_callback callback, void *user)
@@ -626,23 +640,29 @@ const char *ansekai_room_protocol(ansekai_client *client, uint64_t room)
 
 double ansekai_room_time(ansekai_client *client, uint64_t room)
 {
-    auto target = client && client->client ? client->client->room(room) : nullptr;
+    return guarded<double>(0, [&] {
+        auto target = client && client->client ? client->client->room(room) : nullptr;
 
-    return target ? target->server_time() : 0.0;
+        return target ? target->server_time() : 0.0;
+    });
 }
 
 double ansekai_room_render_time(ansekai_client *client, uint64_t room, double delay)
 {
-    auto target = client && client->client ? client->client->room(room) : nullptr;
+    return guarded<double>(0, [&] {
+        auto target = client && client->client ? client->client->room(room) : nullptr;
 
-    return target ? target->server_time() - (delay > 0 ? delay : 0.1) : 0.0;
+        return target ? target->server_time() - (delay > 0 ? delay : 0.1) : 0.0;
+    });
 }
 
 double ansekai_room_ping(ansekai_client *client, uint64_t room)
 {
-    auto target = client && client->client ? client->client->room(room) : nullptr;
+    return guarded<double>(-1, [&] {
+        auto target = client && client->client ? client->client->room(room) : nullptr;
 
-    return target ? target->ping() : -1.0;
+        return target ? target->ping() : -1.0;
+    });
 }
 
 size_t ansekai_room_state(ansekai_client *client, uint64_t room, char *buffer, size_t size)
@@ -696,7 +716,7 @@ namespace
     // The options of a file, nothing when they aren't an object
     std::optional<json> file_options(const char *options)
     {
-        json value = options ? json::parse(options, nullptr, false) : json::object();
+        json value = options ? ansekai::read_json(options) : json::object();
 
         return value.is_object() ? std::optional<json>(std::move(value)) : std::nullopt;
     }
@@ -772,52 +792,56 @@ namespace
 
 uint64_t ansekai_upload(ansekai_client *client, const void *data, size_t size, const char *options, ansekai_callback callback, void *user)
 {
-    auto settings = file_options(options);
+    return guarded<uint64_t>(0, [&]() -> uint64_t {
+        auto settings = file_options(options);
 
-    if (!settings || (!data && size > 0))
-    {
-        return 0;
-    }
+        if (!settings || (!data && size > 0))
+        {
+            return 0;
+        }
 
-    auto bytes = std::make_shared<std::string>(static_cast<const char *>(data), size);
-    auto offset = std::make_shared<std::size_t>(0);
-    auto source = std::make_shared<ansekai::http::Source>();
+        auto bytes = std::make_shared<std::string>(static_cast<const char *>(data), size);
+        auto offset = std::make_shared<std::size_t>(0);
+        auto source = std::make_shared<ansekai::http::Source>();
 
-    source->size = size;
-    source->read = [bytes, offset](char *into, std::size_t count) {
-        count = std::min(count, bytes->size() - *offset);
-        std::memcpy(into, bytes->data() + *offset, count);
-        *offset += count;
-        return static_cast<long>(count);
-    };
-    source->rewind = [offset] {
-        *offset = 0;
-        return true;
-    };
+        source->size = size;
+        source->read = [bytes, offset](char *into, std::size_t count) {
+            count = std::min(count, bytes->size() - *offset);
+            std::memcpy(into, bytes->data() + *offset, count);
+            *offset += count;
+            return static_cast<long>(count);
+        };
+        source->rewind = [offset] {
+            *offset = 0;
+            return true;
+        };
 
-    return send_file(client, std::move(source), std::move(*settings), callback, user);
+        return send_file(client, std::move(source), std::move(*settings), callback, user);
+    });
 }
 
 uint64_t ansekai_upload_file(ansekai_client *client, const char *path, const char *options, ansekai_callback callback, void *user)
 {
-    auto settings = file_options(options);
+    return guarded<uint64_t>(0, [&]() -> uint64_t {
+        auto settings = file_options(options);
 
-    if (!settings || !path)
-    {
-        return 0;
-    }
+        if (!settings || !path)
+        {
+            return 0;
+        }
 
-    if (!settings->contains("name") && !settings->contains("id"))
-    {
-        (*settings)["name"] = std::filesystem::path(path).filename().string();
-    }
+        if (!settings->contains("name") && !settings->contains("id"))
+        {
+            (*settings)["name"] = std::filesystem::path(path).filename().string();
+        }
 
-    if (!settings->contains("contentType"))
-    {
-        (*settings)["contentType"] = type_of(path);
-    }
+        if (!settings->contains("contentType"))
+        {
+            (*settings)["contentType"] = type_of(path);
+        }
 
-    return send_file(client, from_disk(path), std::move(*settings), callback, user);
+        return send_file(client, from_disk(path), std::move(*settings), callback, user);
+    });
 }
 
 uint64_t ansekai_download(ansekai_client *client, const char *file_id, uint64_t offset, uint64_t length, ansekai_callback callback, void *user)
@@ -856,28 +880,36 @@ uint64_t ansekai_download_file(ansekai_client *client, const char *file_id, cons
 
 int ansekai_transfer_progress(ansekai_client *client, uint64_t request, uint64_t *done, uint64_t *total)
 {
-    uint64_t moved = 0;
-    uint64_t whole = 0;
-    bool running = client && client->client && client->client->progress(request, moved, whole);
+    return guarded<int>(0, [&]() -> int {
+        uint64_t moved = 0;
+        uint64_t whole = 0;
+        bool running = client && client->client && client->client->progress(request, moved, whole);
 
-    if (done)
-    {
-        *done = moved;
-    }
+        if (done)
+        {
+            *done = moved;
+        }
 
-    if (total)
-    {
-        *total = whole;
-    }
+        if (total)
+        {
+            *total = whole;
+        }
 
-    return running ? 1 : 0;
+        return running ? 1 : 0;
+    });
 }
 
 void ansekai_cancel_transfer(ansekai_client *client, uint64_t request)
 {
     if (client && client->client)
     {
-        client->client->cancel(request);
+        try
+        {
+            client->client->cancel(request);
+        }
+        catch (...)
+        {
+        }
     }
 }
 
@@ -912,7 +944,13 @@ void ansekai_timeline_push(ansekai_timeline *timeline, double time, const double
 {
     if (timeline && values)
     {
-        timeline->timeline.push(time, values);
+        try
+        {
+            timeline->timeline.push(time, values);
+        }
+        catch (...)
+        {
+        }
     }
 }
 
@@ -933,7 +971,13 @@ void ansekai_cancel(ansekai_client *client, uint64_t request)
 {
     if (client && client->client)
     {
-        client->client->cancel(request);
+        try
+        {
+            client->client->cancel(request);
+        }
+        catch (...)
+        {
+        }
     }
 }
 
@@ -944,11 +988,17 @@ void ansekai_on_assigned(ansekai_client *client, ansekai_assigned_callback callb
         return;
     }
 
-    if (!callback)
+    try
     {
-        client->client->on_assigned(nullptr);
-        return;
-    }
+        if (!callback)
+        {
+            client->client->on_assigned(nullptr);
+            return;
+        }
 
-    client->client->on_assigned([callback, user](const std::string &room) { callback(user, room.c_str()); });
+        client->client->on_assigned([callback, user](const std::string &room) { callback(user, room.c_str()); });
+    }
+    catch (...)
+    {
+    }
 }

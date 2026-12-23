@@ -110,8 +110,8 @@ Called by `Client` when the socket ended. If connected, marks not connected and 
 #### `Realtime::signed_in_changed()`
 Called by `Client` after sign in/out (what the player may hear changed). Sets `refresh_` so every path is told to the server again. `ping` also calls it when the server says `reset`.
 
-#### `Realtime::loop()` (thread body)
-Makes its own `http::Pool`. Each round: under the lock it waits until something to do (stop, forgotten paths, fresh paths or refresh when connected, or retry time when not connected). Then decides:
+#### `Realtime::loop()` (thread body) and `Realtime::round(pool)`
+`loop` makes its own `http::Pool` and runs `round` until it returns false (the client stops). An exception in a round, like an answer of the wrong shape, counts as `failed()`: the next round connects again. A round: under the lock it waits until something to do (stop, forgotten paths, fresh paths or refresh when connected, or retry time when not connected). Then decides:
 - No listeners: if it was connected, set `release` (the client goes back to plain HTTP via `release_live`), and forget all state (`seen_`, `revision_`).
 - Not connected: `connect_now` when the retry time has come.
 - Connected: take the fresh and forgotten lists, decide whether to ping.
@@ -253,15 +253,15 @@ Binary format; first byte is the kind (constants from `wire.hpp`):
 - `kReply` (0x91): read the call id; if a call waits for it, store the packet and wake `answered_`.
 - `kEvent` (0x92): name and value, goes to `event`.
 - `kPing` (0x94): f64 time and f64 rtt (NaN means none) goes to `clock`.
-- `kSync` (0x95): f64 time, a `full` byte, total count if full, then a count and per object: varint id and ten f32 numbers. For each known other object, pushes a snapshot (flipping the sign of the quaternion if it is on the opposite side of the last snapshot so the blend takes the short turn). Unknown objects (not own): the spawn was lost, so `missing` is set and the client asks `sync_list`, once a second at most. The parts of a full snapshot share a time; when all `total` objects were seen, objects the client has and the room does not are removed and `SyncDespawned` is emitted.
+- `kSync` (0x95): f64 time, a `full` byte, total count if full, then a count and per object: varint id and ten f32 numbers. For each known other object, pushes a snapshot (flipping the sign of the quaternion if it is on the opposite side of the last snapshot so the blend takes the short turn). An object with a number that is not finite keeps its last snapshot. Unknown objects (not own): the spawn was lost, so `missing` is set and the client asks `sync_list`, once a second at most. The parts of a full snapshot share a time; when all `total` objects were seen, objects the client has and the room does not are removed and `SyncDespawned` is emitted.
 - `kState` (0x93): seq, `full` byte, time, then new key names, then values by key number, then removed key numbers. Ignored if `seq` is not newer than `state_seq_`. A full state clears the names. Then `change`. On WebTransport it also sends a `kAck` datagram with the newest seq so the room can send what changed since.
-A `wire::Broken` exception drops the packet; the next state is whole again.
+The time of a snapshot and of a state is read with `moment`: NaN, an endless one or one beyond `kMaxTime` makes the packet broken. A `wire::Broken` exception drops the packet; the next state is whole again. The fields of events are read with the helpers of `fields.hpp`, an event without its `object` or `epoch` is ignored.
 
 #### `Room::lost()` (private)
 Sets `ended_`, wakes waiting calls. Emits `Lost` only if the room had joined and was not already ended.
 
 #### `Room::clock(time, rtt)` (private)
-Computes `sample = time + rtt/2 - local_seconds()` and moves `offset_` by 20 percent toward it (the first one sets it). Stores rtt. Then answers with a `kPong` packet (or JSON `pong`) so the room can measure the next round trip.
+A ping whose time or rtt is not finite, or beyond `kMaxTime`, is ignored. Computes `sample = time + rtt/2 - local_seconds()` and moves `offset_` by 20 percent toward it (the first one sets it). Stores rtt. Then answers with a `kPong` packet (or JSON `pong`) so the room can measure the next round trip.
 
 #### `Room::change(set, removed, full, time)` (private)
 Updates `state_` (a full one resets it, removed keys erased, set keys written) and emits `State` with `{"set","removed","full","time"}`.
@@ -331,13 +331,13 @@ The tag comes separately (must be 16 bytes). It decrypts first, recomputes the t
 
 ### `src/storage.hpp` and `src/storage.cpp` — what stays on the device
 
-A small JSON object saved in a file. Keys in use (grep in `client.cpp`): `session`, `home`, `content`. Created by `Client` with `options_.storage_path`.
+A small JSON object saved in a file. Keys in use (grep in `client.cpp`): `session`, `home`, `content`, `hybrid`. Created by `Client` with `options_.storage_path`.
 
 #### `path_of(text)` (private helper)
 Makes a `std::filesystem::path` from a UTF-8 string on every platform (Windows would otherwise use the machine code page).
 
 #### `write_private(path, text)` (private helper)
-Writes a file only its user can read (the file holds the player's token). On Windows a plain binary write. Elsewhere: `open` with mode 0600, `fchmod` 0600 (an old file keeps its mode through truncation), write in a loop (retries on EINTR), then `close`. Returns false on any failure.
+Writes a new file only its user can read (the file holds the player's token) and puts the name it got into `path`. The name ends in random letters and the file must not exist before, so nothing that waits under a name beside the session file, like a link, is written to. Elsewhere than on Windows `mkstemp` makes it with mode 0600, then a write loop (retries on EINTR) and `close`. On Windows it is `_wfopen` with `x`; the file takes the rights of its folder, which is why the path belongs in a folder of the user. A file that could not be written whole is removed. Returns false on any failure.
 
 #### `Storage::Storage(path)`
 Empty path = memory only, gone when the game closes. Otherwise reads the file; if it is not a JSON object it is treated as empty (the player just signs in again).
@@ -349,7 +349,7 @@ Returns the value or JSON null. Under the lock.
 A null value removes the key. Writes the file after every change. Under the lock.
 
 #### `Storage::write()` (private)
-Creates the parent folders, writes `<path>.tmp` privately, then renames it over the real file, so a crash halfway leaves the old file. Errors are silent (the value then stays only in memory).
+Creates the parent folders, writes `<path>.tmp.<random>` with `write_private`, then renames it over the real file, so a crash halfway leaves the old file. When the rename fails the new file is removed. Errors are silent (the value then stays only in memory).
 
 ### `src/timeline.hpp` and `src/timeline.cpp` — snapshots of numbers over time
 
@@ -362,10 +362,10 @@ Linear blend; if `angle` is true the difference goes through `std::remainder(del
 `count` numbers per snapshot; snapshots older than `kept` seconds behind the newest are dropped. A `kept` <= 0 becomes 1.0.
 
 #### `Timeline::push(time, values)`
-Inserts a snapshot in time order (an older one goes in its place), copying `count` doubles. Then drops snapshots older than `newest - kept`, but always keeps at least two.
+Leaves out a snapshot whose time or one of whose numbers is not finite. Inserts the others in time order (an older one goes in its place), copying `count` doubles. Then drops snapshots older than `newest - kept`, but always keeps at least two.
 
 #### `Timeline::sample(time, angles, out)`
-False when empty. Before the first or after the last snapshot both sides are that snapshot (no extrapolation). Otherwise finds the two around the time and blends each number. Bit `i` of `angles` (for the first 32 numbers) marks number `i` as an angle in radians. Room passes 0 because it blends quaternion parts.
+False when empty or when `time` is NaN. Before the first or after the last snapshot both sides are that snapshot (no extrapolation). Otherwise finds the two around the time and blends each number. Bit `i` of `angles` (for the first 32 numbers) marks number `i` as an angle in radians. Room passes 0 because it blends quaternion parts.
 
 #### `Timeline::clear()` / `Timeline::count()`
 Drop all snapshots / return numbers per snapshot.
@@ -401,8 +401,11 @@ Accessors. `roots()` casts away const because Mbed TLS wants a non-const pointer
 #### `Config::take_ticket(server)` / `keep_ticket(server, ticket, lifetime)`
 A session ticket cache by `host:port` (guarded by `tickets_mutex_`). A ticket lets a connection come back without the server sending its certificate. `take_ticket` removes it (each is used once) and returns empty if expired. `keep_ticket` stores it with a lifetime: 3600 s if the server said 0, never more than 86400 s.
 
+#### `Config::remember_hybrid(known, changed)` / `knows_hybrid(server)` / `accept_group(server, host, hybrid)`
+The servers, by `host:port` (`quic://host:port` for WebTransport), that agreed on X25519MLKEM768 once. `Client` gives the list of the session file and saves it when `changed` is called. `accept_group` runs after every TLS 1.3 handshake: with the hybrid the server joins the list (not one whose certificate `insecure` skipped, and not more than `kMaxHybrid`), without it the answer is false for a server on the list and the connection ends with `tls_error`.
+
 #### `Config::insecure(host)`
-True only when `insecure` was set AND the host is `localhost`, `::1`, `[::1]` or starts with `127.`. A home elsewhere is always checked.
+True only when `insecure` was set AND `net::loopback(host)`: `localhost`, an address in 127.0.0.0/8 or `::1`. A home elsewhere is always checked.
 
 #### `struct Session::Modern`
 Holds the picotls state: context, verifier, tickets, the ticket text, the `ptls_t`, handshake properties, `in` (bytes read from the socket and not yet decrypted) and `plain` (decrypted bytes not yet taken). The destructor frees the `ptls_t`.
@@ -417,7 +420,7 @@ Sends everything picotls put in a buffer (all or nothing) and disposes it.
 The constructor inits the Mbed TLS context. The destructor sends a close notify (Mbed TLS) or a warning close_notify alert (picotls, only if the handshake finished), then frees.
 
 #### `Session::handshake(host, port, error)`
-Deadline = config timeout. Builds a picotls client (`pico::configure`), loads a ticket if one is cached (`pico::remember`; the key exchange still runs so the key stays new and quantum safe), sets the server name unless the host is a numeric address. Loop: `ptls_handshake`, flush output, read more from the socket when in progress. On success returns true (extra bytes after the handshake stay in `in`). If the server sends a peer alert `PROTOCOL_VERSION` or `HANDSHAKE_FAILURE`, it drops picotls, closes and reconnects the socket, then runs `classic_handshake`. Errors: `network_error`, `timeout`, `certificate_error` (bad certificate), `tls_error`.
+Deadline = config timeout. Builds a picotls client (`pico::configure`), loads a ticket if one is cached (`pico::remember`; the key exchange still runs so the key stays new and quantum safe), sets the server name unless the host is a numeric address. Loop: `ptls_handshake`, flush output, read more from the socket when in progress. On success returns true (extra bytes after the handshake stay in `in`). On success `accept_group` still has to agree. If the server sends a peer alert `PROTOCOL_VERSION` or `HANDSHAKE_FAILURE` and is not known for the hybrid (an alert this early can come from anyone on the way), it drops picotls, closes and reconnects the socket, then runs `classic_handshake`. Errors: `network_error`, `timeout`, `certificate_error` (bad certificate), `tls_error`.
 
 #### `Session::classic_handshake(host, error)` (private)
 TLS 1.2 with Mbed TLS: set up, set the BIO and hostname, loop `mbedtls_ssl_handshake`. A failed certificate check is `certificate_error` unless `config_.insecure(host)`. Timeout gives `timeout`, other failures `tls_error`.
@@ -452,6 +455,8 @@ Classic: `receive_classic`. Picotls: first gives bytes already in `plain`; else 
 | `kMaxText` | 2^36 bytes | RFC 8452 limit per key and nonce |
 | SIV key | 16 or 32 bytes | AES-128 or AES-256 |
 | Ticket lifetime | 3600 s if 0, max 86400 s | `Config::keep_ticket` |
+| `kMaxHybrid` (tls.cpp) | 64 | servers remembered for the hybrid, the first ones stay |
+| `kMaxTime` (rooms.cpp) | 1e12 s | a time of a room beyond this is none |
 | Storage file mode | 0600 | owner only (non-Windows) |
 | `kPersonal` | "ansekai native sdk" | RNG personalization |
 | Packet kinds (wire.hpp) | call 0x81, input 0x82, ack 0x83, pong 0x84, move 0x85, reply 0x91, event 0x92, state 0x93, ping 0x94, sync 0x95 | Binary room format |
@@ -473,6 +478,7 @@ Classic: `receive_classic`. Picotls: first gives bytes already in `plain`; else 
 - **SIV is hand written crypto.** Do not change field math without the RFC 8452 test vectors (unclear: where the tests live; not in this part). Key and nonce length are checked by `usable`; a nonce reused with the same key leaks only equality (SIV property), but keep nonces unique anyway.
 - **TLS fallback reconnects.** On TLS 1.2 fallback the socket is closed and connected again, so anything that kept the old connection state is invalid.
 - **`insecure` is local only.** Even with the flag, any host that is not localhost/127.x/::1 is verified.
+- **The hybrid is remembered.** A server that stops offering X25519MLKEM768 on the same host and port is refused by every client that knew it before. The list is `hybrid` in the session file.
 - **Tickets are single use** and skip the certificate; the handshake still does a fresh key exchange.
 - **Storage writes errors silently**; a read-only folder means the session is not kept.
 - **Thread safety of Storage** is a mutex around each call; the file is rewritten whole on every `set`.

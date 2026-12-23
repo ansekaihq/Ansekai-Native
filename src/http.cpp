@@ -40,6 +40,12 @@ namespace
 
         return problem == std::errc() && end == text.data() + text.size();
     }
+
+    // Letters that end a line or a word of a request, none of them belongs in an address or a header
+    bool controls(const std::string &text)
+    {
+        return std::ranges::any_of(text, [](unsigned char letter) { return letter < 0x20 || letter == 0x7F; });
+    }
 } // namespace
 
 /**
@@ -96,7 +102,13 @@ struct Pool::Connection
 
         while ((end = buffer.find("\r\n")) == std::string::npos)
         {
-            if (buffer.size() > kMaxHead || !more(error))
+            if (buffer.size() > kMaxHead)
+            {
+                error = "network_error";
+                return false;
+            }
+
+            if (!more(error))
             {
                 return false;
             }
@@ -195,9 +207,19 @@ struct Pool::Connection
         response.status = static_cast<int>(code);
         keep = status.rfind("HTTP/1.1", 0) == 0;
 
+        std::size_t head = 0;
+
         for (std::string header; line(header, error) && !header.empty();)
         {
             auto colon = header.find(':');
+
+            head += header.size();
+
+            if (head > kMaxHead)
+            {
+                error = "network_error";
+                return false;
+            }
 
             if (colon != std::string::npos)
             {
@@ -293,7 +315,8 @@ struct Pool::Connection
             std::string size_line;
             std::size_t size = 0;
 
-            if (!line(size_line, error) || !number(trim(size_line.substr(0, size_line.find(';'))), size, 16) || (!sinking(request, response) && response.body.size() + size > kMaxBody))
+            // A server can name any size, it is compared before anything is added to it
+            if (!line(size_line, error) || !number(trim(size_line.substr(0, size_line.find(';'))), size, 16) || (!sinking(request, response) && size > kMaxBody - response.body.size()))
             {
                 error = error.empty() ? "network_error" : error;
                 return false;
@@ -302,19 +325,48 @@ struct Pool::Connection
             if (size == 0)
             {
                 // Trailers end with an empty line
+                std::size_t trailers = 0;
+
                 for (std::string trailer; line(trailer, error) && !trailer.empty();)
                 {
+                    trailers += trailer.size();
+
+                    if (trailers > kMaxHead)
+                    {
+                        error = "network_error";
+                        return false;
+                    }
                 }
 
                 return error.empty();
             }
 
-            if (!fill(size + 2, error) || !take(request, response, buffer.data(), size, done, 0, error))
+            // A chunk goes on as it comes, it is never all in memory
+            while (size > 0)
             {
+                if (buffer.empty() && !more(error))
+                {
+                    return false;
+                }
+
+                std::size_t count = std::min(buffer.size(), size);
+
+                if (!take(request, response, buffer.data(), count, done, 0, error))
+                {
+                    return false;
+                }
+
+                buffer.erase(0, count);
+                size -= count;
+            }
+
+            if (!fill(2, error) || buffer.compare(0, 2, "\r\n") != 0)
+            {
+                error = error.empty() ? "network_error" : error;
                 return false;
             }
 
-            buffer.erase(0, size + 2);
+            buffer.erase(0, 2);
         }
     }
 };
@@ -326,6 +378,12 @@ std::optional<Url> Url::parse(const std::string &text)
 {
     Url url;
     std::string rest;
+
+    // It goes into the lines of a request, a space or a line end in it would start another part of one
+    if (controls(text) || text.find(' ') != std::string::npos)
+    {
+        return std::nullopt;
+    }
 
     if (text.rfind("https://", 0) == 0)
     {
@@ -345,6 +403,12 @@ std::optional<Url> Url::parse(const std::string &text)
     std::string authority = rest.substr(0, slash);
 
     url.base = slash == std::string::npos ? "" : rest.substr(slash);
+
+    // Only a host and its port: no user in front of it, no query or anchor behind it
+    if (authority.find_first_of("@?#\\") != std::string::npos || url.base.find_first_of("?#") != std::string::npos)
+    {
+        return std::nullopt;
+    }
 
     while (!url.base.empty() && url.base.back() == '/')
     {
@@ -428,6 +492,12 @@ std::optional<Response> Pool::send(const Url &url, const Request &request, std::
 
     for (const auto &[name, value] : request.headers)
     {
+        if (controls(name) || controls(value))
+        {
+            error = "invalid_request";
+            return std::nullopt;
+        }
+
         head += name + ": " + value + "\r\n";
     }
 
@@ -438,6 +508,7 @@ std::optional<Response> Pool::send(const Url &url, const Request &request, std::
 
     std::string bytes = head + "\r\n" + request.body;
     std::string key = url.text();
+    int timeout_ms = request.timeout_ms > 0 ? std::min(request.timeout_ms, timeout_ms_) : timeout_ms_;
 
     // A connection that stayed open may have been closed by the server meanwhile, a fresh one gets one more try
     for (int attempt = 0; attempt < 2; attempt++)
@@ -450,9 +521,8 @@ std::optional<Response> Pool::send(const Url &url, const Request &request, std::
         if (!connection)
         {
             connection = std::make_unique<Connection>();
-            connection->timeout_ms = timeout_ms_;
 
-            if (!connection->socket.connect(url.host, url.port, timeout_ms_, error))
+            if (!connection->socket.connect(url.host, url.port, timeout_ms, error))
             {
                 open_.erase(key);
                 return std::nullopt;
@@ -469,6 +539,8 @@ std::optional<Response> Pool::send(const Url &url, const Request &request, std::
                 }
             }
         }
+
+        connection->timeout_ms = timeout_ms;
 
         Response response;
         bool keep = false;

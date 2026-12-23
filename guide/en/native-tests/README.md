@@ -8,7 +8,7 @@ This module is **not the library**. It is everything around the library that bui
 
 - `CMakeLists.txt` and `cmake/no_check.cmake`: build the SDK and all third-party libraries.
 - `examples/*.c`: seven small C programs (smoke, rooms, live, links, files, sync, dns). They show the C API, but their real job is to be run by the backend end-to-end tests against a real server.
-- `tests/*`: small test programs that need no server or that reach inside the library (`timeline.c`, `siv.cpp`, `storage.cpp`, `tls_group.cpp`) and `netfault.c`, a fault-injection library loaded with `LD_PRELOAD`.
+- `tests/*`: small test programs that need no server or that reach inside the library (`timeline.c`, `siv.cpp`, `storage.cpp`, `tls_group.cpp`, and `wire.cpp`, `http.cpp`, `roads.cpp`, `client.cpp` with their server in `server.cpp`) and `netfault.c`, a fault-injection library loaded with `LD_PRELOAD`.
 
 Words used here, in short:
 
@@ -36,8 +36,8 @@ libansekai (src/*.cpp, built by CMakeLists.txt)
 Ansekai server (HTTP, WebSocket, TCP, UDP, WebTransport)
 ```
 
-- Who calls it: the CMake build (`.github/workflows/build.yml` for CI), and `Ansekai/backend/tests/e2e/native.py` (functions `test_native_sdk`, `test_native_rooms`, `test_native_sync`, `test_native_links`, `test_native_faults`, `test_native_tls`, `test_native_files`, `test_native_timeline`, `test_native_siv`, `test_native_reconnect`). CI itself runs only `ansekai_timeline` and `ansekai_storage`.
-- What it calls: the public C API of the SDK, and for three tests the internal sources directly.
+- Who calls it: the CMake build (`.github/workflows/build.yml` for CI), and `Ansekai/backend/tests/e2e/native.py` (functions `test_native_sdk`, `test_native_rooms`, `test_native_sync`, `test_native_links`, `test_native_faults`, `test_native_tls`, `test_native_files`, `test_native_timeline`, `test_native_siv`, `test_native_reconnect`). CI itself runs only the ones that need no Ansekai server: `ansekai_timeline`, `ansekai_storage` and `ansekai_test_wire`, `_http`, `_roads` and `_client`.
+- What it calls: the public C API of the SDK, and for the inside tests the internal sources directly.
 
 ## Files
 
@@ -56,6 +56,8 @@ All links go to [part-1.md](part-1.md).
 | `examples/sync.c` | synced objects and anti-cheat correction | [part-1](part-1.md#examplessyncc--synced-objects-anti-cheat-correction) |
 | `tests/netfault.c` | fault injection (`getaddrinfo`, `connect`, `recv`) | [part-1](part-1.md#testsnetfaultc--fault-injection-with-ld_preload) |
 | `tests/siv.cpp` | AES-GCM-SIV against known vectors | [part-1](part-1.md#testssivcpp--aes-gcm-siv-against-known-vectors) |
+| `tests/server.hpp`, `tests/server.cpp` | the small server of the four tests below | [part-1](part-1.md#testsserverhpp-and-testsservercpp--the-server-of-the-inside-tests) |
+| `tests/wire.cpp`, `tests/http.cpp`, `tests/roads.cpp`, `tests/client.cpp` | the library from inside: packets and JSON, HTTP, link and WebSocket, the whole client | [part-1](part-1.md#testswirecpp-testshttpcpp-testsroadscpp-testsclientcpp--the-library-from-inside) |
 | `tests/storage.cpp` | permissions of the session file | [part-1](part-1.md#testsstoragecpp--permissions-of-the-session-file) |
 | `tests/timeline.c` | interpolation timeline of the C API | [part-1](part-1.md#teststimelinec--the-timeline-of-the-c-api) |
 | `tests/tls_group.cpp` | which key exchange a TLS or QUIC connection agreed on | [part-1](part-1.md#teststls_groupcpp--which-key-exchange-did-a-connection-agree-on) |
@@ -70,7 +72,7 @@ Architecture of the whole module: [tests/ARCHITECTURE.md](../../../tests/ARCHITE
 - **Polling.** The SDK has no game loop. The program calls `ansekai_poll(client)` again and again (like a frame), and callbacks run only inside it. Every example has a wait helper: poll, sleep 5 ms, check a flag, give up after N ms.
 - **Output contract.** Each program prints `ok` and returns 0, or prints `FAILED <step>` and returns 1. A bad command line returns 2. The Python test reads that.
 - **The examples are tests.** They need a prepared server (templates `native_duel` and `native_pair`, a world with a wall at x 4.5, `tr` content with the word `Oyna`, modules set to a given protocol).
-- **Inside tests.** `tls_group`, `siv` and `storage` compile library sources directly, because internal classes are hidden in the shared library.
+- **Inside tests.** `tls_group`, `siv` and `storage` compile library sources directly, because internal classes are hidden in the shared library. The four `ansekai_test_*` share one static build of the whole library, `ansekai_inside`.
 - **Fault injection.** `libansekai_netfault.so` changes libc behaviour by environment variable (`ANSEKAI_TEST_BLOCKED_PORTS`, `ANSEKAI_TEST_UDP_FROM`, `ANSEKAI_TEST_UDP_LOSS`, host suffix `.slow`).
 - **Hidden symbols.** Only the C API leaves the shared library.
 
@@ -81,5 +83,5 @@ Architecture of the whole module: [tests/ARCHITECTURE.md](../../../tests/ARCHITE
 3. [examples/smoke.c](part-1.md#examplessmokec--a-whole-session-through-the-c-api): the full pattern of an example.
 4. `CMakeLists.txt`: how it is built.
 5. The other examples: rooms, links, live, files, sync, dns.
-6. `netfault.c`, then the inside tests (`siv`, `storage`, `tls_group`).
+6. `netfault.c`, then the inside tests (`siv`, `storage`, `tls_group`, `wire`, `http`, `roads`, `client`).
 7. "Things that bite" and "How to change it".

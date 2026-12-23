@@ -32,6 +32,7 @@ FetchContent_Declare(
 FetchContent_Declare(
     nlohmann_json
     URL https://github.com/nlohmann/json/releases/download/v3.12.0/json.tar.xz
+    URL_HASH SHA256=42f6e95cad6ec532fd372391373363b62a14af6d771056dbfc86160e6dfff7aa
     DOWNLOAD_EXTRACT_TIMESTAMP TRUE
 )
 
@@ -138,6 +139,7 @@ file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/generated/roots.cpp"
 set(sources
     src/capi.cpp
     src/client.cpp
+    src/fields.cpp
     src/http.cpp
     src/kem.cpp
     src/link.cpp
@@ -226,7 +228,7 @@ if(ANSEKAI_EXAMPLES)
     endif()
 
     # Which key exchange a connection agreed on, it reaches inside the library
-    add_executable(ansekai_tls_group tests/tls_group.cpp src/tls.cpp src/pico.cpp src/net.cpp src/kem.cpp src/webtransport.cpp "${CMAKE_CURRENT_BINARY_DIR}/generated/roots.cpp")
+    add_executable(ansekai_tls_group tests/tls_group.cpp src/tls.cpp src/pico.cpp src/net.cpp src/kem.cpp src/fields.cpp src/webtransport.cpp "${CMAKE_CURRENT_BINARY_DIR}/generated/roots.cpp")
     target_include_directories(ansekai_tls_group PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src" "${CMAKE_CURRENT_BINARY_DIR}/generated")
     target_link_libraries(ansekai_tls_group PRIVATE ansekai_quic mbedtls mbedx509 mbedcrypto ansekai_mlkem nlohmann_json::nlohmann_json Threads::Threads)
 
@@ -241,8 +243,20 @@ if(ANSEKAI_EXAMPLES)
 
     # Who can read the session file, it reaches inside the library
     if(NOT WIN32)
-        add_executable(ansekai_storage tests/storage.cpp src/storage.cpp)
+        add_executable(ansekai_storage tests/storage.cpp src/storage.cpp src/fields.cpp)
         target_include_directories(ansekai_storage PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
         target_link_libraries(ansekai_storage PRIVATE nlohmann_json::nlohmann_json)
+
+        # The parts of the library against a small server of the tests on this machine, they reach inside it and share one build of it
+        add_library(ansekai_inside STATIC ${sources} tests/server.cpp)
+        target_compile_definitions(ansekai_inside PRIVATE ANSEKAI_SDK_VERSION="${PROJECT_VERSION}")
+        target_include_directories(ansekai_inside PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include" "${CMAKE_CURRENT_SOURCE_DIR}/src" "${CMAKE_CURRENT_BINARY_DIR}/generated")
+        target_link_libraries(ansekai_inside PUBLIC ansekai_quic mbedtls mbedx509 mbedcrypto ansekai_mlkem nlohmann_json::nlohmann_json Threads::Threads)
+        target_compile_options(ansekai_inside PRIVATE -Wall -Wextra)
+
+        foreach(test wire http roads client)
+            add_executable(ansekai_test_${test} tests/${test}.cpp)
+            target_link_libraries(ansekai_test_${test} PRIVATE ansekai_inside)
+        endforeach()
     endif()
 endif()

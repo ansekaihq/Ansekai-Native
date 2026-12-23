@@ -37,11 +37,11 @@ typedef struct ansekai_options
     uint32_t size;            /* sizeof(ansekai_options), set by ansekai_options_init */
     const char *url;          /* Address of the Ansekai server, like https://ansekai.dev */
     const char *game_key;     /* From the SDK page of the panel */
-    const char *storage_path; /* A file where the session and the home of the game stay, NULL keeps them in memory */
+    const char *storage_path; /* A file where the session and the home of the game stay, NULL keeps them in memory; in a folder of the user, on Windows it keeps others out */
     int timeout_ms;           /* For one call, 10000 by default */
     int threads;              /* Calls that can wait on the network at once, 3 by default */
     const char *ca_pem;       /* More roots to trust in PEM, for a server with a certificate of its own */
-    int insecure_tls;         /* 1 skips the certificate check of localhost and 127.x, other hosts are always checked */
+    int insecure_tls;         /* 1 skips the certificate check of localhost, the addresses 127.x and ::1, other hosts are always checked */
     const char *sdk;          /* The plugin of an engine that wraps this SDK, like "godot", the server refuses it while the game has it off; NULL is "native" */
 } ansekai_options;
 
@@ -177,7 +177,7 @@ typedef enum ansekai_room_event_type
     ANSEKAI_ROOM_CLOSED = 4,  /* {"reason", "result"}: the room ended */
     ANSEKAI_ROOM_KICKED = 5,  /* The code sent this player out, it can join again */
     ANSEKAI_ROOM_LOST = 6,    /* The connection dropped without the room ending */
-    ANSEKAI_ROOM_FAILED = 7,  /* Joining didn't work, error says why */
+    ANSEKAI_ROOM_FAILED = 7,  /* Joining didn't work, error says why: "invalid_url" is a room at an address over plain HTTP for a game given over HTTPS */
     ANSEKAI_ROOM_SYNC_SPAWNED = 8,   /* {"object", "owner", "prefab", "data", "authority", "position", "rotation"}: an object of another player, draw it with
                                         ansekai_sync_sample. An object of the world has "authority": "server" and its "key", the id its editor gave it */
     ANSEKAI_ROOM_SYNC_DESPAWNED = 9, /* {"object"}: it is gone, also when its player left */
@@ -248,6 +248,7 @@ ANSEKAI_API double ansekai_room_render_time(ansekai_client *client, uint64_t roo
 /*
  * Synced objects, in the binary format of rooms only. An object this player moves goes to every other client of the room, in a room
  * with a world the server checks each move against it: through a wall, inside one, too fast or a jump comes back as ANSEKAI_ROOM_SYNC_CORRECTED.
+ * What it checks with, the shape, the speed, the step and the skin of each prefab, is set in the panel for the template of the room.
  */
 typedef enum ansekai_shape_kind
 {
@@ -256,11 +257,14 @@ typedef enum ansekai_shape_kind
     ANSEKAI_SHAPE_BOX = 2      /* size */
 } ansekai_shape_kind;
 
-/* What an object is, fill it after ansekai_sync_options_init so fields added later keep their defaults */
+/*
+ * What an object is, fill it after ansekai_sync_options_init so fields added later keep their defaults.
+ * From shape to skin it only counts on servers up to Ansekai 1.18: newer ones take what the template of the room says for the prefab.
+ */
 typedef struct ansekai_sync_options
 {
     uint32_t size;       /* sizeof(ansekai_sync_options), set by ansekai_sync_options_init */
-    const char *prefab;  /* What other clients make for it, like the name of a prefab, NULL for none */
+    const char *prefab;  /* What other clients make for it, like the name of a prefab, NULL for none; the template of the room names it the same */
     const char *data;    /* JSON up to 1 KB other clients get with it, NULL for none */
     int shape;           /* An ansekai_shape_kind, the shape the server checks moves with: a capsule by default */
     float radius;        /* 0.4 */
@@ -309,11 +313,11 @@ ANSEKAI_API ansekai_timeline *ansekai_timeline_create(size_t count, double kept_
 
 ANSEKAI_API void ansekai_timeline_destroy(ansekai_timeline *timeline);
 
-/* Add a snapshot of count numbers, one older than the newest goes in its place */
+/* Add a snapshot of count numbers, one older than the newest goes in its place, one with a time or a number that isn't finite is left out */
 ANSEKAI_API void ansekai_timeline_push(ansekai_timeline *timeline, double time, const double *values);
 
 /*
- * Write the count numbers at a time to out, blended between the two snapshots around it, 0 while there is none.
+ * Write the count numbers at a time to out, blended between the two snapshots around it, 0 while there is none or when the time is no number.
  * Bit i of angles marks number i as an angle in radians, it turns the short way around.
  */
 ANSEKAI_API int ansekai_timeline_sample(const ansekai_timeline *timeline, double time, uint32_t angles, double *out);

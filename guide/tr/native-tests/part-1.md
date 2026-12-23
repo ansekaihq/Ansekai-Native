@@ -8,7 +8,7 @@ Bu bölüm kütüphanenin kendisini değil, kütüphanenin çevresindeki dosyala
 
 - `CMakeLists.txt` ve `cmake/no_check.cmake`: SDK'nın ve tüm üçüncü taraf kütüphanelerinin nasıl derlendiği.
 - `examples/*.c`: yedi küçük program (smoke, rooms, live, links, files, sync, dns). C API örnekleridir, ama asıl işleri backend'in uçtan uca (end-to-end) testleri (`Ansekai/backend/tests/e2e/native.py`) tarafından, çalışan gerçek bir sunucuya karşı sürülmektir. Her biri `ok` yazdırıp 0 döndürür, ya da `FAILED <step>` yazdırıp 1 döndürür (kullanım hatası 2 döndürür).
-- `tests/*`: sunucu gerektirmeyen ya da kütüphanenin içine uzanan küçük test programları: `timeline.c`, `siv.cpp`, `storage.cpp`, `tls_group.cpp` ve `netfault.c` (`LD_PRELOAD` ile yüklenen bir hata enjeksiyonu (fault-injection) kütüphanesi).
+- `tests/*`: sunucu gerektirmeyen ya da kütüphanenin içine uzanan küçük test programları: `timeline.c`, `siv.cpp`, `storage.cpp`, `tls_group.cpp`, `wire.cpp`, `http.cpp`, `roads.cpp` ve `client.cpp` (kendi küçük sunucuları `server.cpp` içinde) ve `netfault.c` (`LD_PRELOAD` ile yüklenen bir hata enjeksiyonu (fault-injection) kütüphanesi).
 
 ## Baştan sona nasıl çalışır
 
@@ -78,7 +78,7 @@ Bir `foreach`, sembolleri paylaşımlı kütüphaneden dışarı sızmasın diye
 `third_party/cacert.pem` (curl'ün yayınladığı Mozilla kökleri) HEX olarak okunur, bir regex ile `0x..,` baytlarına çevrilir ve `build/generated/roots.cpp` olarak yazılır. `ansekai::tls::kRoots` (baytlar ve sonda bir 0x00, böylece C string olur) ile `ansekai::tls::kRootsSize = sizeof(kRoots)` tanımlanır. Bu, bir sunucu sertifikasının karşı kontrol edildiği yerleşik CA kökleri kümesidir. Sınır durumu: `kRootsSize` sonlandırıcı sıfır baytını da içerir.
 
 #### `sources` değişkeni
-Kütüphane kaynaklarının listesi: `capi`, `client`, `http`, `kem`, `link`, `net`, `pico`, `realtime`, `rooms`, `siv`, `storage`, `timeline`, `tls`, `webtransport`, `websocket`, `websocket_file`, `wire` (hepsi `src/*.cpp`) artı üretilen `roots.cpp`. Yeni bir kaynak dosyası eklemek için buraya eklenir.
+Kütüphane kaynaklarının listesi: `capi`, `client`, `fields`, `http`, `kem`, `link`, `net`, `pico`, `realtime`, `rooms`, `siv`, `storage`, `timeline`, `tls`, `webtransport`, `websocket`, `websocket_file`, `wire` (hepsi `src/*.cpp`) artı üretilen `roots.cpp`. Yeni bir kaynak dosyası eklemek için buraya eklenir.
 
 #### `ansekai` hedefi
 `ANSEKAI_SHARED` ise `add_library(ansekai SHARED ...)`; özel `ANSEKAI_BUILDING` ve herkese açık `ANSEKAI_SHARED` tanımlarıyla (başlık, dışa aktarma/içe aktarma (export/import) seçimi için bunları kullanır). Aksi halde STATIC. Her zaman özel tanım olarak `ANSEKAI_SDK_VERSION`. Herkese açık include `include/`; özel include'lar `src/` ve build `generated/` dizini.
@@ -93,9 +93,10 @@ C, C++ ve inline görünürlük gizlidir: kütüphaneden yalnızca C API çıkar
 - `smoke rooms live links files sync` her biri için: `examples/<name>.c` dosyasından `ansekai_<name>` çalıştırılabilir dosyası, `ansekai` kütüphanesine (ve Windows dışında matematik için `m`) bağlanır.
 - `tests/timeline.c` dosyasından `ansekai_timeline` (sunucu gerektirmez).
 - Yalnızca Linux'ta: `examples/dns.c` dosyasından `ansekai_dns` ve `tests/netfault.c` dosyasından, `${CMAKE_DL_LIBS}` ile bağlanan (`dlsym` kullanır) `ansekai_netfault` paylaşımlı kütüphanesi.
-- `tests/tls_group.cpp` dosyasından `ansekai_tls_group`; `src/tls.cpp`, `src/pico.cpp`, `src/net.cpp`, `src/kem.cpp`, `src/webtransport.cpp` ve `roots.cpp` ile birlikte derlenir, çünkü kütüphanenin içine uzanır (iç sınıflar paylaşımlı kütüphanede gizlidir). Kütüphaneyle aynı bağımlılıklara bağlanır.
+- `tests/tls_group.cpp` dosyasından `ansekai_tls_group`; `src/tls.cpp`, `src/pico.cpp`, `src/net.cpp`, `src/kem.cpp`, `src/fields.cpp`, `src/webtransport.cpp` ve `roots.cpp` ile birlikte derlenir, çünkü kütüphanenin içine uzanır (iç sınıflar paylaşımlı kütüphanede gizlidir). Kütüphaneyle aynı bağımlılıklara bağlanır.
 - `tests/siv.cpp` artı `src/siv.cpp` dosyalarından `ansekai_siv`, yalnızca `mbedcrypto`'ya bağlanır.
-- `tests/storage.cpp` artı `src/storage.cpp` dosyalarından `ansekai_storage` (yalnızca Windows dışı), yalnızca nlohmann_json'a bağlanır.
+- `tests/storage.cpp` artı `src/storage.cpp` ve `src/fields.cpp` dosyalarından `ansekai_storage` (yalnızca Windows dışı), yalnızca nlohmann_json'a bağlanır.
+- `ansekai_inside` (yalnızca Windows dışı), bütün `sources` listesi artı `tests/server.cpp`'den bir statik kütüphane, ve onun üstünde `ansekai_test_wire`, `ansekai_test_http`, `ansekai_test_roads` ve `ansekai_test_client`. Kütüphanenin çoğunu isterler, bu yüzden tek bir derlemesini paylaşırlar.
 
 ### `cmake/no_check.cmake` — nghttp3 için yama betiği
 
@@ -396,7 +397,8 @@ Kütüphanenin içine uzanır (`storage.hpp`, sınıf `ansekai::Storage`). Oturu
 1. `umask(022)`, böylece kod modları kendisi ayarlamasaydı normal bir dosya herkesçe okunabilir oluşturulurdu.
 2. `ansekai-storage-<pid>` adlı geçici bir klasör ve `session.json` yolu oluşturur. Bir `Storage` yaratır, `set("session","a token")`; dosya özel (private) olmalı.
 3. Grup ve diğer okuma bitlerini ekler (eski bir sürümün bırakabileceği gibi). Aynı yoldaki yeni bir `Storage`, `a token` değerini geri okumalı; sonra başka bir token `set` edilir; dosya yeniden özel olmalı (yazma onu kapatır).
-4. Klasörü siler, `ok` yazdırır. Hatada klasörü silmeden 1 döndürür (geride kalan geçici klasör).
+4. `session.json.tmp` adının ve `session.json`'ın kendisinin altına başka bir dosyaya giden sembolik bağlar koyar ve bir token `set` eder: öbür dosya metnini korur, oturum dosyası yeniden gerçek ve özel bir dosyadır, yanında yarım yazılmış hiçbir şey kalmaz.
+5. Klasörü siler, `ok` yazdırır. Hatada klasörü silmeden 1 döndürür (geride kalan geçici klasör).
 `Storage`, yıkıcısı (destructor) çalışsın ve dosya kontrollerden önce yazılıp kapansın diye süslü parantez içinde kapsamlandırılır (scoped).
 
 ### `tests/timeline.c` — C API'nin timeline'ı
@@ -415,7 +417,27 @@ Fark 1e-9'un altındaysa true.
 - Açı bayrağı: `_sample` fonksiyonunun üçüncü argümanı, hangi slotların açı olduğunu gösteren bir bit maskesidir (`1u << 2` = slot 2). 3'ten -3 radyana kadar pi'yi aşan kısa yoldan gitmeli, yaklaşık +-pi vermeli. Bayrak olmadan düz sayı doğrudan gider ve 0 verir.
 - İlk snapshot'tan önce (zaman 50) ilk değerleri verir; sonuncudan sonra (zaman 500) son değerleri verir.
 - Zaman 103'ü iter: en yeniden bir saniyeden daha eski snapshot'lar atılır, yani 100'de örnekleme 10 değerini verir (101 snapshot'ı, eskiler gitti); "en yeni ikisi her zaman kalır".
+- Zamanı ya da bir sayısı sonlu olmayan bir anlık görüntü alınmaz ve NaN'da örnekleme, tek anlık görüntüyle bile, 0 döndürür; sonsuz bir zaman ilkini ya da sonuncusunu verir.
 - `_clear`, örneklemeyi yeniden 0 döndürür yapar. `_destroy`. `ok` yazdırır.
+
+### `tests/server.hpp` ve `tests/server.cpp` — içeri uzanan testlerin sunucusu
+
+Bir program değil: 127.0.0.1 üzerinde, bir testin ne diyeceğini söylediği küçük bir sunucu; doğru ya da yanlış her şeyi söyler. Yalnızca test programlarındadır, asla kütüphanede değil.
+
+- `make_certificate(for_server)`: o çalışma için Mbed TLS ile yapılan bir kök ve `localhost` için bir sertifika; genişletilmiş anahtar kullanımı `serverAuth` ya da `clientAuth`'tur. Depoda hiçbir anahtar durmaz.
+- `Server(talk, certificate, old)`: boş bir portta dinler, her bağlantı `talk`'ı kendi iş parçacığında çalıştırır. Sertifika yoksa düz, varsa TLS'tir, `old` TLS 1.2'de durur. `port()`, `connections()`.
+- `Connection`: `write(bytes)`, `read()`, `read(size)` ve `request()` (gövdesiyle birlikte bir başlık).
+- `answers(reply)`: her isteğe, fonksiyonun o yol için verdiği `{status, body}` ile cevap veren bir `talk`.
+- `check(ok, what)`: ok değilse `FAILED what` yazdırır.
+
+### `tests/wire.cpp`, `tests/http.cpp`, `tests/roads.cpp`, `tests/client.cpp` — içeriden kütüphane
+
+`ok` yazdırırlar ya da başarısız olan denetimi yazdırıp 1 döndürürler. Ansekai sunucusu gerekmez.
+
+- `wire.cpp`: boyutları sonunu aşan ya da başa saran paketler, sonu olmayan listeler, çok derin JSON, başka türden alanlar, UTF-8 olmayan metinler ve hangi host'ların bu makine sayıldığı.
+- `http.cpp`: sink ile ve sink'siz her boyutta parçalar, sonu olmayan başlıklar, neyin adres olup neyin olmadığı, içinde satır sonu olan bir başlık ve tek bir isteğin `timeout_ms`'i.
+- `roads.cpp`: `Window`, yeniden gönderilen bir paketi yalnızca bir kez duyan bir TCP link'i, başka hiçbir şey olmazken gelen ping'i ve yükseltme cevabıyla birlikte gelen ping'i yanıtlayan bir WebSocket (düz ve TLS), ve iyi mesajların arasında yanlış biçimli mesajlar ya da istisna fırlatan geri çağrılar.
+- `client.cpp`: bütün bir `Client`'ın hangi sunucuya gittiği: ilk başlangıcın home'u, yeni bir home, verilen adres kapalıyken saklanan home, başka bir adresin home'u, bir 421, giden bir home (bunun için 10 saniye bekler), https bir sunucunun home, oda ve bölge için adlandırdığı düz HTTP; bir istemcinin sertifikası; hibrit ile bilinen sunucular; her türlü yanlış biçimli cevap.
 
 ### `tests/tls_group.cpp` — bir bağlantı hangi anahtar değişiminde anlaştı
 
@@ -465,7 +487,7 @@ Not: `argv[5]`, quic için path'tir ama tls için `twice`'tır; `quic` ile iste�
 - Örnekler backend'in testleridir, bağımsız demolar değil: şablonlar (`native_duel`, `native_pair`), x=4.5'te bir duvarı olan bir world, `Oyna` kelimesini içeren yayınlanmış bir `tr` içeriği ve belirli bir protocol'e ayarlanmış depolama/veri modülleri beklerler. e2e kurulumu olmadan başarısız olurlar.
 - `ansekai_files` bilerek `threads = 1` kullanır, böylece iptal testleri deterministik olur. Artırmayın.
 - Bazı kullanım satırları gerçek argüman listesinden kısadır (`rooms.c`, `files.c`); doğru olan koddur.
-- Kütüphanenin içine uzanan test programları (`tls_group`, `siv`, `storage`) kütüphane kaynaklarını doğrudan derler. Bir kaynak dosyayı yeniden adlandırırsanız ya da `src/tls.cpp`, `src/net.cpp`, `src/webtransport.cpp`, `src/pico.cpp`, `src/kem.cpp`, `src/siv.cpp` veya `src/storage.cpp` dosyalarına bir bağımlılık eklerseniz, bu çalıştırılabilirlerin `CMakeLists.txt` içindeki dosya listelerini de güncelleyin, aksi halde bağlama (link) başarısız olur.
+- Kütüphanenin içine uzanan test programları (`tls_group`, `siv`, `storage`) kütüphane kaynaklarını doğrudan derler. Dört `ansekai_test_*` programı bütün `sources` listesini alır. Bir kaynak dosyayı yeniden adlandırırsanız ya da `src/tls.cpp`, `src/net.cpp`, `src/webtransport.cpp`, `src/pico.cpp`, `src/kem.cpp`, `src/siv.cpp` veya `src/storage.cpp` dosyalarına bir bağımlılık eklerseniz, bu çalıştırılabilirlerin `CMakeLists.txt` içindeki dosya listelerini de güncelleyin, aksi halde bağlama (link) başarısız olur.
 - `netfault` yalnızca Linux'ta `LD_PRELOAD` ile çalışır ve yalnızca `getaddrinfo`, `connect` ve `recv` fonksiyonlarını geçersiz kılar.
 - nghttp3 `check` hedef yaması ve picotls yapıştırıcı yeniden yazımı, yukarı akış dosyaları üzerinde metin değiştirmedir; ngtcp2/nghttp3/picotls sürümünü değiştirmek bir configure testi gerektirir.
 - Gizli semboller: yeni bir dışa aktarılan C fonksiyonu ayrıca `src/exports.map` (Linux) ve başlığın dışa aktarma makrosunda da olmalıdır, yoksa paylaşımlı bir build onu göstermez (belirsiz: `exports.map` dosyasının tam içeriği bu parçanın parçası değildi).

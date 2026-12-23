@@ -1,12 +1,16 @@
 #include "storage.hpp"
 
+#include "fields.hpp"
+
 #include <cerrno>
+#include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <random>
 #include <sstream>
 
 #ifndef _WIN32
-#include <fcntl.h>
+#include <stdlib.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #endif
@@ -26,23 +30,35 @@ namespace
     }
 
     // The file holds the token of the player, only its user reads it. On Windows the folder of the user already keeps others out
-    bool write_private(const std::filesystem::path &path, const std::string &text)
+    // It is always a new file with a name nobody knows before, the path gets the rest of its name: one that waits under it, or a link, is never written to
+    bool write_private(std::filesystem::path &path, const std::string &text)
     {
 #ifdef _WIN32
-        std::ofstream file(path, std::ios::binary | std::ios::trunc);
+        std::random_device random;
 
-        file << text;
+        path += L"." + std::to_wstring(random()) + std::to_wstring(random());
 
-        return static_cast<bool>(file);
+        std::FILE *file = ::_wfopen(path.c_str(), L"wbx");
+
+        if (!file)
+        {
+            return false;
+        }
+
+        bool done = std::fwrite(text.data(), 1, text.size(), file) == text.size();
+
+        done = std::fclose(file) == 0 && done;
 #else
-        int descriptor = ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+        std::string name = path.string() + ".XXXXXX";
+        int descriptor = ::mkstemp(name.data());
 
         if (descriptor < 0)
         {
             return false;
         }
 
-        // A file left from before keeps its mode through O_TRUNC
+        path = name;
+
         bool done = ::fchmod(descriptor, 0600) == 0;
 
         for (std::size_t written = 0; done && written < text.size();)
@@ -58,8 +74,18 @@ namespace
             written += done ? static_cast<std::size_t>(count) : 0;
         }
 
-        return ::close(descriptor) == 0 && done;
+        done = ::close(descriptor) == 0 && done;
 #endif
+
+        // Half a file doesn't stay behind with the token in it
+        if (!done)
+        {
+            std::error_code problem;
+
+            std::filesystem::remove(path, problem);
+        }
+
+        return done;
     }
 } // namespace
 
@@ -79,7 +105,7 @@ Storage::Storage(std::string path) : path_(std::move(path))
     text << file.rdbuf();
 
     // A broken file is an empty one, the player only signs in again
-    json read = json::parse(text.str(), nullptr, false);
+    json read = read_json(text.str());
 
     if (read.is_object())
     {
@@ -136,4 +162,9 @@ void Storage::write()
     }
 
     std::filesystem::rename(temporary, path, problem);
+
+    if (problem)
+    {
+        std::filesystem::remove(temporary, problem);
+    }
 }

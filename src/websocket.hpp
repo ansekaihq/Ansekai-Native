@@ -75,6 +75,7 @@ namespace ansekai::ws
         bool write(int opcode, const std::string &payload);
         bool send_bytes(const std::string &bytes);
         void read();
+        bool hear();
         bool frames();
         void take(const std::string &text);
         void fail_waiting();

@@ -1,5 +1,6 @@
 #include "timeline.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <numbers>
 
@@ -35,6 +36,11 @@ Timeline::Timeline(std::size_t count, double kept) : count_(count), kept_(kept >
  */
 void Timeline::push(double time, const double *values)
 {
+    if (!std::isfinite(time) || !std::all_of(values, values + count_, [](double value) { return std::isfinite(value); }))
+    {
+        return;
+    }
+
     auto at = entries_.end();
 
     while (at != entries_.begin() && std::prev(at)->time > time)
@@ -57,7 +63,8 @@ void Timeline::push(double time, const double *values)
  */
 bool Timeline::sample(double time, uint32_t angles, double *out) const
 {
-    if (entries_.empty())
+    // No time is a number, it is neither before nor after a snapshot
+    if (entries_.empty() || std::isnan(time))
     {
         return false;
     }

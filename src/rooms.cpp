@@ -1,8 +1,10 @@
 #include "rooms.hpp"
 
 #include "client.hpp"
+#include "fields.hpp"
 #include "wire.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 
@@ -17,6 +19,49 @@ using json = nlohmann::json;
  * Constants
  */
 constexpr double kClockSmoothing = 0.2; // How much one ping of the room moves the clock
+constexpr double kMaxTime = 1e12;       // Seconds, no clock of a room is this far
+
+namespace
+{
+    // A time of a room that can be counted with, not NaN, endless or so big that a frame is lost in it
+    bool sane(double time)
+    {
+        return std::abs(time) <= kMaxTime;
+    }
+
+    // The time of a packet, one without a time that can be counted with is broken
+    double moment(ansekai::wire::Reader &reader)
+    {
+        double time = reader.f64();
+
+        if (!sane(time))
+        {
+            throw ansekai::wire::Broken();
+        }
+
+        return time;
+    }
+
+    // An object of a room in a field, its number is a whole one of 32 bits
+    bool whole(const json &data, const char *name)
+    {
+        int64_t value = ansekai::whole_of(data, name, -1);
+
+        return value >= 0 && value <= UINT32_MAX;
+    }
+
+    // Put the numbers of a list in out when it has this many, what isn't a number leaves out as it is
+    void numbers(const json &list, std::size_t count, double *out)
+    {
+        if (list.is_array() && list.size() == count && std::ranges::all_of(list, [](const json &value) { return value.is_number(); }))
+        {
+            for (std::size_t index = 0; index < count; index++)
+            {
+                out[index] = list[index].get<double>();
+            }
+        }
+    }
+} // namespace
 
 double ansekai::local_seconds()
 {
@@ -116,7 +161,7 @@ bool Room::hello(const json &info, std::string &error)
         return false;
     }
 
-    json body = json::parse(greeting.body, nullptr, false);
+    json body = read_json(greeting.body);
 
     {
         std::lock_guard lock(mutex_);
@@ -124,7 +169,7 @@ bool Room::hello(const json &info, std::string &error)
         joined_ = true;
     }
 
-    emit(RoomEvent::Joined, json{{"info", info}, {"players", body.is_object() ? body.value("players", json::array()) : json::array()}}.dump());
+    emit(RoomEvent::Joined, write_json({{"info", info}, {"players", body.is_object() ? body.value("players", json::array()) : json::array()}}));
     return true;
 }
 
@@ -200,7 +245,7 @@ ansekai::Result Room::say(const std::string &type, const json &data)
         }
         else
         {
-            reply = json::parse(*answer, nullptr, false);
+            reply = read_json(*answer);
 
             if (!reply.is_object())
             {
@@ -272,14 +317,15 @@ ansekai::Result Room::say(const std::string &type, const json &data)
         reply = std::move(*answer);
     }
 
-    json body = reply.value("body", json());
+    const json &body = field_of(reply, "body");
 
-    result.status = reply.value("status", 0);
-    result.body = body.dump();
+    result.status = static_cast<int>(whole_of(reply, "status"));
+    result.body = write_json(body);
 
     if (result.status >= 400)
     {
-        result.error = body.is_object() && body.contains("error") && body["error"].is_string() ? body["error"].get<std::string>() : "room_error";
+        result.error = text_of(body, "error");
+        result.error = result.error.empty() ? "room_error" : result.error;
     }
 
     return result;
@@ -355,17 +401,8 @@ std::string Room::state_json()
 {
     std::lock_guard lock(mutex_);
 
-    return state_.dump();
+    return write_json(state_);
 }
-
-namespace
-{
-    // A number of the binary format comes as a signed integer, the JSON format may give an unsigned one
-    bool whole(const json &value)
-    {
-        return value.is_number_integer() && value.get<int64_t>() >= 0 && value.get<int64_t>() <= UINT32_MAX;
-    }
-} // namespace
 
 ansekai::Result Room::spawn(const json &options)
 {
@@ -380,13 +417,13 @@ ansekai::Result Room::spawn(const json &options)
     }
 
     Result result = say("sync.spawn", options);
-    json body = json::parse(result.body, nullptr, false);
+    json body = read_json(result.body);
 
-    if (result.error.empty() && body.is_object() && whole(body["object"]))
+    if (result.error.empty() && whole(body, "object"))
     {
         std::lock_guard lock(mutex_);
 
-        own_.try_emplace(body["object"].get<uint32_t>());
+        own_.try_emplace(static_cast<uint32_t>(whole_of(body, "object")));
     }
 
     return result;
@@ -408,9 +445,9 @@ ansekai::Result Room::despawn(uint32_t object)
 
 bool Room::adopt(const json &data)
 {
-    auto object = data["object"].get<uint32_t>();
-    json player = json::parse(client_.player(), nullptr, false);
-    bool mine = player.is_object() && data.value("owner", "") == player.value("id", "");
+    auto object = static_cast<uint32_t>(whole_of(data, "object"));
+    json player = read_json(client_.player());
+    bool mine = player.is_object() && text_of(data, "owner") == text_of(player, "id");
     std::lock_guard lock(mutex_);
 
     // Ours is in own_ already, an object of another player gets a second of snapshots, the first one where it is now
@@ -422,16 +459,8 @@ bool Room::adopt(const json &data)
     Timeline &timeline = others_.try_emplace(object, 10, 1.0).first->second;
     double values[10] = {0, 0, 0, 0, 0, 0, 1, 0, 0, 0};
 
-    for (int index = 0; index < 3 && data["position"].is_array() && data["position"].size() == 3; index++)
-    {
-        values[index] = data["position"][index].get<double>();
-    }
-
-    for (int index = 0; index < 4 && data["rotation"].is_array() && data["rotation"].size() == 4; index++)
-    {
-        values[3 + index] = data["rotation"][index].get<double>();
-    }
-
+    numbers(field_of(data, "position"), 3, values);
+    numbers(field_of(data, "rotation"), 4, values + 3);
     timeline.push(offset_ ? local_seconds() + *offset_ : local_seconds(), values);
 
     return true;
@@ -440,15 +469,15 @@ bool Room::adopt(const json &data)
 ansekai::Result Room::list()
 {
     Result result = say("sync.list", nullptr);
-    json body = json::parse(result.body, nullptr, false);
+    json body = read_json(result.body);
 
-    if (result.error.empty() && body.is_object() && body["objects"].is_array())
+    if (result.error.empty() && field_of(body, "objects").is_array())
     {
         for (const json &object : body["objects"])
         {
-            if (object.is_object() && whole(object["object"]) && adopt(object))
+            if (whole(object, "object") && adopt(object))
             {
-                emit(RoomEvent::SyncSpawned, object.dump());
+                emit(RoomEvent::SyncSpawned, write_json(object));
             }
         }
     }
@@ -529,22 +558,21 @@ void Room::emit(RoomEvent event, const std::string &data, const std::string &err
 // The JSON format: events are texts with an event name
 void Room::text(const std::string &text)
 {
-    json message = json::parse(text, nullptr, false);
+    json message = read_json(text);
+    std::string name = text_of(message, "event");
 
-    if (!message.is_object() || !message.contains("event") || !message["event"].is_string())
+    if (name.empty())
     {
         return;
     }
 
-    std::string name = message["event"].get<std::string>();
-
-    if (name == "room.ping" && message.contains("time") && message["time"].is_number())
+    if (name == "room.ping" && field_of(message, "time").is_number())
     {
-        clock(message["time"].get<double>(), message.contains("rtt") && message["rtt"].is_number() ? std::optional<double>(message["rtt"].get<double>()) : std::nullopt);
+        clock(number_of(message, "time"), field_of(message, "rtt").is_number() ? std::optional<double>(number_of(message, "rtt")) : std::nullopt);
     }
     else if (name == "room.state")
     {
-        change(message.value("set", json::object()), message.value("removed", json::array()), message.value("full", false), message.value("time", 0.0));
+        change(message.value("set", json::object()), message.value("removed", json::array()), flag_of(message, "full"), number_of(message, "time"));
     }
     else
     {
@@ -587,7 +615,7 @@ void Room::bytes(const std::string &packet)
         }
         else if (kind == wire::kSync)
         {
-            double time = reader.f64();
+            double time = moment(reader);
             bool full = reader.byte() == 1;
             uint64_t total = full ? reader.varint() : 0;
             bool missing = false;
@@ -668,7 +696,7 @@ void Room::bytes(const std::string &packet)
 
             for (uint32_t object : gone)
             {
-                emit(RoomEvent::SyncDespawned, json{{"object", object}}.dump());
+                emit(RoomEvent::SyncDespawned, write_json({{"object", object}}));
             }
 
             if (missing)
@@ -680,12 +708,12 @@ void Room::bytes(const std::string &packet)
         {
             json set = json::object();
             json removed = json::array();
-            bool full;
-            double time;
+            uint64_t seq = reader.varint();
+            bool full = reader.byte() == 1;
+            double time = moment(reader);
 
             {
                 std::lock_guard lock(mutex_);
-                uint64_t seq = reader.varint();
 
                 // A state that comes after a newer one is old news
                 if (seq <= state_seq_)
@@ -694,8 +722,6 @@ void Room::bytes(const std::string &packet)
                 }
 
                 state_seq_ = seq;
-                full = reader.byte() == 1;
-                time = reader.f64();
 
                 if (full)
                 {
@@ -736,7 +762,6 @@ void Room::bytes(const std::string &packet)
 
             // A state in a datagram may get lost, the room sends what changed since the newest one this player has
             std::shared_ptr<wt::Transport> transport;
-            uint64_t seq;
 
             {
                 std::lock_guard lock(mutex_);
@@ -781,6 +806,12 @@ void Room::lost()
 // A ping carries the clock of the room, it was sent half a ping ago, the answer goes at once so the room measures the next one
 void Room::clock(double time, std::optional<double> rtt)
 {
+    // The clock is kept as it is when a ping has no time in it, every place in the room is drawn by it
+    if (!sane(time) || (rtt && !sane(*rtt)))
+    {
+        return;
+    }
+
     {
         std::lock_guard lock(mutex_);
         double sample = time + rtt.value_or(0.0) / 2 - local_seconds();
@@ -819,36 +850,36 @@ void Room::change(const json &set, const json &removed, bool full, double time)
         }
     }
 
-    emit(RoomEvent::State, json{{"set", set}, {"removed", removed}, {"full", full}, {"time", time}}.dump());
+    emit(RoomEvent::State, write_json({{"set", set}, {"removed", removed}, {"full", full}, {"time", time}}));
 }
 
 void Room::event(const std::string &name, const json &data)
 {
-    if (name == "sync.spawned" && data.is_object() && whole(data["object"]))
+    if (name == "sync.spawned" && whole(data, "object"))
     {
         if (adopt(data))
         {
-            emit(RoomEvent::SyncSpawned, data.dump());
+            emit(RoomEvent::SyncSpawned, write_json(data));
         }
     }
-    else if (name == "sync.despawned" && data.is_object() && whole(data["object"]))
+    else if (name == "sync.despawned" && whole(data, "object"))
     {
         {
             std::lock_guard lock(mutex_);
 
-            if (others_.erase(data["object"].get<uint32_t>()) == 0)
+            if (others_.erase(static_cast<uint32_t>(whole_of(data, "object"))) == 0)
             {
                 return;
             }
         }
 
-        emit(RoomEvent::SyncDespawned, data.dump());
+        emit(RoomEvent::SyncDespawned, write_json(data));
     }
-    else if (name == "sync.correction" && data.is_object() && whole(data["object"]) && whole(data["epoch"]))
+    else if (name == "sync.correction" && whole(data, "object") && whole(data, "epoch"))
     {
         {
             std::lock_guard lock(mutex_);
-            auto found = own_.find(data["object"].get<uint32_t>());
+            auto found = own_.find(static_cast<uint32_t>(whole_of(data, "object")));
 
             if (found == own_.end())
             {
@@ -856,18 +887,18 @@ void Room::event(const std::string &name, const json &data)
             }
 
             // From here the moves start from where the room put the object, the ones on their way are dropped by it
-            found->second.epoch = data["epoch"].get<uint32_t>();
+            found->second.epoch = static_cast<uint32_t>(whole_of(data, "epoch"));
         }
 
-        emit(RoomEvent::SyncCorrected, data.dump());
+        emit(RoomEvent::SyncCorrected, write_json(data));
     }
-    else if (name == "sync.authority" && data.is_object() && whole(data["object"]) && whole(data["epoch"]))
+    else if (name == "sync.authority" && whole(data, "object") && whole(data, "epoch"))
     {
         // An object of the world this player touched is ours to move until the room says otherwise, its moves start at the epoch of the event;
         // one that went to the server or another player is drawn from the snapshots again
-        auto object = data["object"].get<uint32_t>();
-        json player = json::parse(client_.player(), nullptr, false);
-        bool mine = data["owner"].is_string() && player.is_object() && data["owner"] == player.value("id", "");
+        auto object = static_cast<uint32_t>(whole_of(data, "object"));
+        std::string owner = text_of(data, "owner");
+        bool mine = !owner.empty() && owner == text_of(read_json(client_.player()), "id");
 
         {
             std::lock_guard lock(mutex_);
@@ -875,7 +906,7 @@ void Room::event(const std::string &name, const json &data)
             if (mine)
             {
                 others_.erase(object);
-                own_[object] = {data["epoch"].get<uint32_t>(), 0};
+                own_[object] = {static_cast<uint32_t>(whole_of(data, "epoch")), 0};
             }
             else
             {
@@ -891,11 +922,11 @@ void Room::event(const std::string &name, const json &data)
             adopt(drawn);
         }
 
-        emit(RoomEvent::SyncAuthority, data.dump());
+        emit(RoomEvent::SyncAuthority, write_json(data));
     }
     else if (name == "room.message")
     {
-        emit(RoomEvent::Message, data.dump());
+        emit(RoomEvent::Message, write_json(data));
     }
     else if (name == "room.kicked")
     {
@@ -904,10 +935,10 @@ void Room::event(const std::string &name, const json &data)
     }
     else if (name == "room.closed")
     {
-        json closed = {{"reason", data.is_object() ? data.value("reason", "") : ""}, {"result", data.is_object() ? data.value("result", json()) : json()}};
+        json closed = {{"reason", text_of(data, "reason")}, {"result", field_of(data, "result")}};
 
         end();
-        emit(RoomEvent::Closed, closed.dump());
+        emit(RoomEvent::Closed, write_json(closed));
     }
 }
 

@@ -88,7 +88,8 @@ Bir istemcinin tüm TLS bağlantılarının paylaştığı şey: güvenilen kök
 - `timeout_ms()`: zaman aşımı.
 - `take_ticket(server)`: "host ve port" için saklanan bir TLS oturum biletini (ticket) siler ve döndürür (yoksa boş string). Her bilet bir kez kullanılır. `pico.cpp` ve `webtransport.cpp` içinden `pico::remember` ile çağrılır.
 - `keep_ticket(server, ticket, lifetime)`: sunucunun verdiği bir bileti saniye cinsinden ömrüyle saklar. `pico.cpp` içindeki picotls bilet geri çağrısından (callback) çağrılır.
-- Özel (private): `entropy_`, `random_`, `roots_`, `config_`, `error_`, `insecure_`, `timeout_ms_`, bir iç `Ticket` struct'ı (veri ve bitiş zamanı) ve `tickets_mutex_` ile korunan `tickets_` (ikisi de `mutable`, böylece const metotlar bunları değiştirebilir). Biletler iş parçacıkları arasında paylaşıldığı için mutex önemlidir.
+- `remember_hybrid(known, changed)`, `knows_hybrid(server)`, `accept_group(server, host, hybrid)`: X25519MLKEM768 üzerinde bir kez anlaşmış ve bir daha asla onsuz kabul edilmeyen sunucular, bkz. bölüm 4.
+- Özel (private): `entropy_`, `random_`, `roots_`, `config_`, `error_`, `insecure_`, `timeout_ms_`, bir iç `Ticket` struct'ı (veri ve bitiş zamanı) ve `tickets_mutex_` ile korunan `tickets_` (ikisi de `mutable`, böylece const metotlar bunları değiştirebilir), ayrıca `hybrid_mutex_` ile korunan `hybrid_` ve `hybrid_changed_`. Biletler iş parçacıkları arasında paylaşıldığı için mutex önemlidir.
 
 #### `class Session`
 
@@ -96,7 +97,7 @@ Bir `net::Socket` üzerindeki tek bir TLS bağlantısı. Kopyalanamaz.
 
 - `Session(config, socket)`: referansları tutar. `Config` ve `Socket`, oturumdan uzun yaşamalıdır.
 - `~Session()`.
-- `handshake(host, port, error)`: anahtarları müzakere eder ve sertifikanın host'a ait olduğunu denetler. Önce TLS 1.3'ü (picotls) dener; yalnızca TLS 1.2 konuşan bir sunucuda `classic_handshake` kullanır. `port`, aynı sunucu için saklanmış bir bilet bulmakta kullanılır. Başarısızsa false döner ve `error` içine bir hata kodu koyar.
+- `handshake(host, port, error)`: anahtarları müzakere eder ve sertifikanın host'a ait olduğunu denetler. Önce TLS 1.3'ü (picotls) dener; yalnızca TLS 1.2 konuşan ve hibrit ile bilinmeyen bir sunucuda `classic_handshake` kullanır. `port`, aynı sunucu için saklanmış bir bilet bulmakta kullanılır. Başarısızsa false döner ve `error` içine bir hata kodu koyar.
 - `stop_waiting()`: bundan sonra bir okuma asla bloklanmaz; orada bir şey yoksa `net::kTimeout` döner. Gereklidir, çünkü başka bir iş parçacığı (okuyucu iş parçacığı) soketi yoklar ve yalnızca veri hazır olunca okur. `ws::Socket::open`, yükseltmeden (upgrade) sonra bunu çağırır.
 - `send(data, size)`: bir sayı ya da negatif bir sonuç döndürür.
 - `receive(data, size)`: bir bayt sayısı ya da `net` sonuç kodlarından biri (`kTimeout`, kapandı, başarısız).
@@ -212,7 +213,10 @@ Maskelenmiş tek bir çerçeve kurar: ilk bayt `0x80 | opcode` (her zaman son ç
 
 #### `Socket::read()`
 
-Okuyucu iş parçacığı. Durdurulmadığı ve bozulmadığı sürece döngü: `socket_.readable(kListenMs)` kilidi tutmadan veri bekler (böylece diğer iş parçacıkları yazmaya devam edebilir). Negatif bir kopmadır; sıfır döngüye devam eder. Hazır olunca `io_` altında mevcut her şeyi 16 KB'lık parçalarla okur (TLS soketin gösterdiğinden fazlasını tutabilir, bu yüzden `net::kTimeout`'a kadar döner; pozitif olmayan başka herhangi bir sonuç bağlantının koptuğu anlamına gelir). Sonra `frames()`; false kopma demektir. Çıkarken durdurma bizden istenmişse sadece döner. Aksi halde: `alive_ = false`, `fail_waiting()` ve `lost_` geri çağrısı.
+Okuyucu iş parçacığı. Durdurulmadığı ve bozulmadığı sürece döngü: `socket_.readable(kListenMs)` kilidi tutmadan veri bekler (böylece diğer iş parçacıkları yazmaya devam edebilir). Negatif bir kopmadır; sıfır döngüye devam eder. Hazır olunca `io_` altında mevcut her şeyi 16 KB'lık parçalarla okur (TLS soketin gösterdiğinden fazlasını tutabilir, bu yüzden `net::kTimeout`'a kadar döner; pozitif olmayan başka herhangi bir sonuç bağlantının koptuğu anlamına gelir). İlk tur beklemeden okur, çünkü çerçeveler yükseltme cevabıyla birlikte gelmiş olabilir. Sonra `hear()`; false kopma demektir. Sessiz bir oyunun sunucunun ping'leri için bir şey yapması gerekmez: onları bu iş parçacığı yanıtlar. Çıkarken durdurma bizden istenmişse sadece döner. Aksi halde: `alive_ = false`, `fail_waiting()` ve `lost_` geri çağrısı.
+
+#### `Socket::hear()`
+`frames()`'i çağırır. Bir mesajdan ya da geri çağrısından gelen istisna o mesajı düşürür ve arkasındaki çerçevelerle devam eder. Onu yalnızca okuyucu iş parçacığı kullanır: bir dosyanın soketi `frames()`'i kendisi çağırır, orada kaybolan bir mesaj dosyada bir delik olurdu, bu yüzden istisna çağrıyı bitirir.
 
 #### `Socket::frames()`
 
@@ -285,7 +289,7 @@ Dosya düzeyi sabitler: aşağıdaki tabloya bakın.
 
 #### `now_ns()`, `random_bytes()` (anonim isim alanında)
 
-`now_ns`, steady-clock nanosaniyelerini `ngtcp2_tstamp` olarak döndürür. `random_bytes` bir tamponu `psa_generate_random` ile doldurur (dönüş değeri yok sayılır). İkisi de QUIC geri çağrılarının her yerinde kullanılır.
+`now_ns`, steady-clock nanosaniyelerini `ngtcp2_tstamp` olarak döndürür. `random_bytes` bir tamponu `psa_generate_random` ile doldurur ve başarısız olursa false döndürür; bağlantı kimlikleri ve sıfırlama token'ları o zaman bağlantıyı bitirir. İkisi de QUIC geri çağrılarının her yerinde kullanılır.
 
 #### `put_varint(out, value)`
 
@@ -378,7 +382,7 @@ Okuyucu iş parçacığı. Her döngüde: ne kadar uyuyacağını hesaplar (QUIC
 
 #### `Transport::deliver()`
 
-`listen_mutex_` altında; `listen` çalışana kadar hiçbir şey yapmaz ("listen'i bekler"). `state.arrived`'ı state mutex'i altında dışarı takas eder (swap), sonra geri çağrıları onun dışında çağırır: ilk baytı 0x80 ya da daha büyük olan bir paket `bytes_`'a gider; geri kalan her şey JSON metnidir ve `take`'e gider. Geri çağrıları state kilidi dışında çağırmak, bir geri çağrı `send` çağırdığında kilitlenmeleri (deadlock) önler.
+`listen_mutex_` altında; `listen` çalışana kadar hiçbir şey yapmaz ("listen'i bekler"). `state.arrived`'ı state mutex'i altında dışarı takas eder (swap), sonra geri çağrıları onun dışında çağırır: ilk baytı 0x80 ya da daha büyük olan bir paket `bytes_`'a gider; geri kalan her şey JSON metnidir ve `take`'e gider. Bir istisna yalnızca o paketi düşürür. Geri çağrıları state kilidi dışında çağırmak, bir geri çağrı `send` çağırdığında kilitlenmeleri (deadlock) önler.
 
 #### `Transport::listen(push, lost, bytes)`
 
@@ -459,7 +463,7 @@ Uç durum: harita anahtarlarının sırası nlohmann'ın yineleme sırasıdır (
 #### `Reader`
 
 Bir string'den referansla okur (`explicit Reader(const std::string &bytes)`); string, okuyucudan uzun yaşamalıdır.
-- `need(size)`: daha az bayt kalmışsa `Broken` fırlatır.
+- `need(size)`: `size` hangi sayı olursa olsun, daha az bayt kalmışsa `Broken` fırlatır.
 - `byte()`, `f32()`, `f64()`: `need` ile okur.
 - `varint()`: en çok 10 bayt (kaydırma 64'ün altında); fazlası `Broken`.
 - `text()`: uzunluğu okur, onu `need` eder, baytları kopyalar.
@@ -514,7 +518,7 @@ Kim kullanır: `rooms.cpp`, `kCall`, `kInput`, `kMove`, `kPong`, `kAck` paketler
 - Dosya protokolleri farklıdır: WebSocket başlığı metin çerçevesi olarak gönderir; WebTransport başlığı bir sıfır baytından sonra varint uzunluğuyla çerçeveler.
 - `Config::insecure` yalnızca bu makinedeki bir sunucu için çalışır; başka yerdeki bir home her zaman doğrulanır.
 - `tls::start()`, TLS kullanımından önce süreç başına bir kez çalışmalıdır.
-- `random_bytes` içinde `psa_generate_random` sonuçları denetlenmez; PSA, `tls.cpp` içindeki `tls::start()` tarafından başlatılır (`psa_crypto_init`'i bir kez çağırır), onu da `tls::Config` kurucusu çalıştırır. Yani bir `Transport` kullanılmadan önce bir `Config` var olmalıdır.
+- PSA, `tls.cpp` içindeki `tls::start()` tarafından başlatılır (`psa_crypto_init`'i bir kez çağırır), onu da `tls::Config` kurucusu çalıştırır. Yani bir `Transport` kullanılmadan önce bir `Config` var olmalıdır.
 - `Config::roots` üzerindeki yorum, Mbed TLS dışındaki sertifika denetimlerinin onu kullandığını söyler; `pico::Verifier` `pico.cpp` içindedir (başka bir bölüm).
 
 ## Nasıl değiştirilir

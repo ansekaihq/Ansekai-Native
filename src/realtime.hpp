@@ -62,6 +62,7 @@ namespace ansekai
         using Clock = std::chrono::steady_clock;
 
         void loop();
+        bool round(http::Pool &pool);
         bool connect(http::Pool &pool);
         bool watch(http::Pool &pool, const std::string &path);
         bool ping(http::Pool &pool);

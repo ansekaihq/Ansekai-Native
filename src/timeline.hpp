@@ -15,10 +15,10 @@ namespace ansekai
         // Count numbers in every snapshot, the ones older than kept seconds behind the newest go
         Timeline(std::size_t count, double kept);
 
-        // A snapshot older than the newest goes in its place
+        // A snapshot older than the newest goes in its place, one with a time or a number that isn't finite is left out
         void push(double time, const double *values);
 
-        // The numbers at a time, between the two snapshots around it, false while there is none
+        // The numbers at a time, between the two snapshots around it, false while there is none or when the time is no number
         // A bit of angles marks a number that is an angle in radians, it turns the short way around
         bool sample(double time, uint32_t angles, double *out) const;
 

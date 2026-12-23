@@ -143,14 +143,14 @@ Code of the game can put a player in a room, like a plugin that calls `ansekai.r
 
 ### Synced objects
 
-An object this player moves goes to every other client of the room, no code of the room needed. In a room whose template has a world the server checks each move against it, and takes back one through a wall, inside one, too fast or a jump.
+An object this player moves goes to every other client of the room, no code of the room needed. In a room whose template has a world the server checks each move against it, and takes back one through a wall, inside one, too fast or a jump. What it checks with is set in the panel: the template of the room has the shape, the speed, the step and the skin of each prefab. The ones in the options only count on servers up to Ansekai 1.18.
 
 ```c
 ansekai_sync_options hero;
 ansekai_sync_options_init(&hero);
 hero.prefab = "Hero";              /* What the other clients make for it */
-hero.center[1] = 0.9f;             /* A capsule of 1.8 m from the feet up */
-hero.max_speed = 6;                /* Meters a second, 0 checks no speed */
+hero.center[1] = 0.9f;             /* Up to Ansekai 1.18: a capsule of 1.8 m from the feet up */
+hero.max_speed = 6;                /* Up to Ansekai 1.18: meters a second, 0 checks no speed */
 
 ansekai_sync_spawn(client, room, &hero, spawned, NULL);   /* The body is {"object": 7} */
 
@@ -218,9 +218,11 @@ The bytes follow the connection of the storage module. On a WebSocket every file
 | Windows | `%LOCALAPPDATA%\<game>` |
 | Linux | `$XDG_DATA_HOME/<game>` |
 
+The file holds the token of the player. It is always written as a new file only its user reads that takes the place of the old one. Windows has no such mode, a folder of the user keeps others out there, one for the whole machine like `%PROGRAMDATA%` doesn't.
+
 ### A server on your machine
 
-A server with a certificate it made itself is trusted with `ca_pem`, the certificate in PEM. `insecure_tls = 1` skips the check entirely, never ship a game with it.
+A server with a certificate it made itself is trusted with `ca_pem`, the certificate in PEM. `insecure_tls = 1` skips the check of a server on this machine, `localhost`, an address in 127.x or `::1`, any other host is still checked. Never ship a game with it.
 
 ## Build
 
@@ -228,7 +230,7 @@ CMake 3.24 or newer and a C++20 compiler. Mbed TLS 3.6, mlkem-native 2.0, ngtcp2
 
 WebTransport is QUIC from ngtcp2 and HTTP/3 from nghttp3, both plain C that never touch a socket, the SDK hands them its UDP packets. The TLS 1.3 of QUIC is picotls with its Mbed TLS backend, so there is one crypto library inside and no OpenSSL. The QUIC glue of ngtcp2 for picotls names its OpenSSL backend, CMake writes a copy with the names of the Mbed TLS one. The certificate is checked by Mbed TLS against the same roots as HTTPS.
 
-HTTPS and WebSockets speak TLS 1.3 through the same picotls. A server gives tickets after the handshake, the client keeps them in memory by host and port and the next connection comes back with one: no certificate to send and check, and with the key exchange still required, so the key stays new and quantum safe. A ticket is used once. WebTransport keeps its own tickets the same way, a session after a drop needs no certificate and its answer fits the first flight QUIC allows. It sends no early data, a call sent again by someone on the path must not run twice. Every connection, these and the QUIC of WebTransport, offers X25519MLKEM768 first: ML-KEM-768 from mlkem-native and X25519 from Mbed TLS joined as draft-ietf-tls-ecdhe-mlkem says, so a key recorded today stays closed to a quantum computer later and still rests on X25519 if ML-KEM is ever broken. A server without it asks again for X25519 and the connection is classic, a server that only speaks TLS 1.2 is reached again with Mbed TLS. `src/pico.cpp` holds the group and the check of the certificate, `ansekai_tls_group` prints the group a server agreed on and the end to end tests run it against servers of OpenSSL that take only some groups.
+HTTPS and WebSockets speak TLS 1.3 through the same picotls. A server gives tickets after the handshake, the client keeps them in memory by host and port and the next connection comes back with one: no certificate to send and check, and with the key exchange still required, so the key stays new and quantum safe. A ticket is used once. WebTransport keeps its own tickets the same way, a session after a drop needs no certificate and its answer fits the first flight QUIC allows. It sends no early data, a call sent again by someone on the path must not run twice. Every connection, these and the QUIC of WebTransport, offers X25519MLKEM768 first: ML-KEM-768 from mlkem-native and X25519 from Mbed TLS joined as draft-ietf-tls-ecdhe-mlkem says, so a key recorded today stays closed to a quantum computer later and still rests on X25519 if ML-KEM is ever broken. A server without it asks again for X25519 and the connection is classic, a server that only speaks TLS 1.2 is reached again with Mbed TLS. One that agreed on the hybrid once is kept with the session, by host and port, and is never taken without it again. `src/pico.cpp` holds the group and the check of the certificate, `ansekai_tls_group` prints the group a server agreed on and the end to end tests run it against servers of OpenSSL that take only some groups.
 
 ```sh
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
@@ -244,7 +246,7 @@ That gives a shared library: `libansekai.so`, `libansekai.dylib` or `ansekai.dll
 | Android | `cmake -S . -B build -G Ninja -DCMAKE_TOOLCHAIN_FILE=$ANDROID_NDK/build/cmake/android.toolchain.cmake -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=24` |
 | iOS | `cmake -S . -B build -G Xcode -DCMAKE_SYSTEM_NAME=iOS -DANSEKAI_SHARED=OFF -DANSEKAI_EXAMPLES=OFF` |
 
-`examples/` holds the programs the end to end tests of the backend run when they are built: `ansekai_smoke` for a whole session over HTTP and TLS, `ansekai_links` for modules over TCP and UDP with every cipher and over WebTransport, `ansekai_rooms` for rooms in both formats and on every connection, `ansekai_live` for a subscription that comes back after the server cut its socket, `ansekai_files` for uploads and downloads, and `ansekai_siv` for AES-GCM-SIV against vectors of another implementation.
+`examples/` holds the programs the end to end tests of the backend run when they are built: `ansekai_smoke` for a whole session over HTTP and TLS, `ansekai_links` for modules over TCP and UDP with every cipher and over WebTransport, `ansekai_rooms` for rooms in both formats and on every connection, `ansekai_live` for a subscription that comes back after the server cut its socket, `ansekai_files` for uploads and downloads, and `ansekai_siv` for AES-GCM-SIV against vectors of another implementation. `ansekai_timeline`, `ansekai_storage` and `ansekai_test_wire`, `_http`, `_roads` and `_client` need no server: the last four bring a small one of their own and check what the library does with sizes that lie, addresses it must not go to and messages of the wrong shape.
 
 Mbed TLS has no AES-GCM-SIV, `src/siv.cpp` builds it from AES of Mbed TLS as RFC 8452 says, with POLYVAL through the GHASH field like its appendix A. Its multiplication takes the same time for every bit.
 
@@ -253,7 +255,7 @@ Mbed TLS has no AES-GCM-SIV, `src/siv.cpp` builds it from AES of Mbed TLS as RFC
 | Part | State |
 | --- | --- |
 | HTTP and HTTPS calls of every module | Done |
-| Session on the device, home of the game, moves with 421 | Done |
+| Session on the device, home of the game asked for at every start, moves with 421 | Done |
 | WebSocket: modules that ask for it move there, realtime changes, reconnects and catching up | Done |
 | Rooms over the WebSocket: matching, both formats, state, messages, inputs, server time | Done |
 | TCP and UDP Self for modules and rooms, with every cipher of the server: ChaCha20-Poly1305, AES-128/256-GCM, ARIA-256-GCM and AES-128/256-GCM-SIV | Done |

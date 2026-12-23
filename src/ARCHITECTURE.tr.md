@@ -58,7 +58,7 @@ Realtime: `subscribe` bir iş parçacığı başlatır; `connect`, her yol için
 ## Durum ve nerede durur
 
 - Bellek: `Client` alanları (jobs_, finished_, şeritler, oturum, home, `webtransport_blocked_`), `Realtime` (`seen_`, `revision_`, dinleyiciler), `Room` (replies_, durum, nesne başına `Timeline`, saat farkı), bağlantı havuzları. Client'lar arasında paylaşılan bir şey yok.
-- Dosyalar: `Storage`, `home`, `session`, `content` anahtarlı tek küçük JSON dosyası tutar (Windows dışında mod 0600; her `set`te baştan yazılır). İndirmeler devam için `path.part` ve `path.part.etag` bırakır.
+- Dosyalar: `Storage`, `home` (ait olduğu adresle), `session`, `content` ve `hybrid` (X25519MLKEM768 üzerinde anlaşmış sunucular) anahtarlı tek küçük JSON dosyası tutar. Her `set`te baştan yazılır: rastgele adlı ve 0600 modlu (Windows dışı) yeni bir dosya eskisinin yerini alır. İndirmeler devam için `path.part` ve `path.part.etag` bırakır.
 - Veritabanı: yok. Tüm veri sunucudadır. TLS biletleri `tls::Config` içinde bellekte durur.
 
 ## İş parçacıkları ve kilitler
@@ -73,19 +73,20 @@ Realtime: `subscribe` bir iş parçacığı başlatır; `connect`, her yol için
 
 - Kötü URL, anahtar veya TLS kurulumu: `problem_` set edilir ve her çağrı 0 döner (geri çağrı gelmez).
 - `Result.status == 0` cevap gelmedi demektir; `network_error`, `timeout`, `aborted`, `certificate_error` gibi hatalar kod olarak gelir.
-- Eski home: `exchange` bir kez unutur ve yeniden sorar. 421 home'u değiştirir. 503 `busy` rastgele beklemeyle 3 kez denenir.
+- Home: verilen adrese her başlangıçta (home biliniyorsa en çok 3 sn beklenir) ve home cevap vermeyince yeniden sorulur, 10 sn'de en çok bir kez. Cevap gelmedikçe bilinen home kalır. Şu anki home'un 421'i onu değiştirir. 503 `busy` rastgele beklemeyle 3 kez denenir.
 - Başarısız TCP/UDP linki 60 sn denenmez (`kLinkRetry`); client tarayıcı kiplerine düşer. Başarısız WebTransport client'ın ömrü boyunca kapalı kalır.
 - Realtime 1 sn'den 30 sn'ye kadar geri çekilme ve rastgelelikle yeniden bağlanır, sonra `realtime.sync` ile kaçırdıklarını yakalar.
 - UDP isteği 250 ms'de bir yeniden gönderilir; zaman aşımı linki "canlı değil" yapar ve yeni link açılır.
-- TLS 1.3 reddedilirse: kapat, TLS 1.2 (Mbed TLS) ile yeniden bağlan.
+- TLS 1.3 reddedilirse: kapat, TLS 1.2 (Mbed TLS) ile yeniden bağlan; hibrit ile bilinen bir sunucuda ise bağlantı `tls_error` ile biter.
+- Yanlış biçimli bir cevap ya da paket: çağrı `server_error` ile biter, itilen bir mesaj atlanır, `Realtime`'ın turu yeniden başlar. Hiçbir istisna SDK'nın bir iş parçacığından ya da bir C fonksiyonundan dışarı çıkmaz.
 - Devam eden indirme `.part` ve `.part.etag` kullanır.
 
 ## Güvenlik sınırları
 
 - Güvenir: yerleşik kökler (`roots.hpp`, `third_party/cacert.pem`'den) veya oyunun verdiği `ca_pem`; sertifika kontrolünden sonra işaret edilen sunucu.
-- Kontrol eder: sertifika zinciri ve el sıkışma imzası; `insecure_tls` zinciri yalnız localhost ve 127.x için atlar (el sıkışma imzası yine kontrol edilir); https oyunu asla http'ye inmez; Self paketlerinde 16 baytlık etiket vardır ve kötü etiketli paket sessizce atılır; `Sec-WebSocket-Accept` doğrulanır; sunucu çerçeveleri maskesiz, istemci çerçeveleri maskeli olmalı; boyut sınırları (HTTP başlığı 64 KiB, gövde 64 MiB, WebSocket ve WebTransport mesajı 16 MiB, sunucudan TCP çerçevesi 1 MiB, wire derinliği 32); `wire::Reader` kötü veride `Broken` fırlatır ve işleyiciler yakalar.
+- Kontrol eder: sertifika zinciri, sertifikanın sunucular için olduğu ve el sıkışma imzası; `insecure_tls` zinciri yalnız bu makine için atlar (`net::loopback`: localhost, 127.0.0.0/8, ::1; el sıkışma imzası yine kontrol edilir); bir sunucunun adlandırdığı her adres (home, odanın `url`'si, bölge probe'u) `Client::address_of`'tan geçer: https oyunu asla http'ye inmez; X25519MLKEM768'i bir kez kabul etmiş sunucu onsuz asla kabul edilmez; Self paketlerinde 16 baytlık etiket vardır, kötü etiketli ya da sayacı daha önce gelmiş paket sessizce atılır; `Sec-WebSocket-Accept` doğrulanır; sunucu çerçeveleri maskesiz, istemci çerçeveleri maskeli olmalı; boyut sınırları (HTTP başlığı 64 KiB, gövde 64 MiB, WebSocket ve WebTransport mesajı 16 MiB, sunucudan TCP çerçevesi 1 MiB, wire derinliği 32, JSON derinliği 300, ping atılan 32 bölge); boyutlar, onlara bir şey eklenmeden önce karşılaştırılır; `wire::Reader` kötü veride `Broken` fırlatır ve işleyiciler yakalar.
 - Token `Authorization` içinde, oyun anahtarı `X-Ansekai-Key` içinde gider.
-- Bilinmesi gereken zayıf noktalar: `bytes_of_hex` girdisini denetlemez; WebTransport'taki `random_bytes` PSA sonucunu denetlemez; bazı C fonksiyonlarında try/catch yok (bölüm 1, "Things that bite").
+- Sunucunun JSON'u `fields.hpp` ile okunur (`read_json`, `text_of`, `whole_of`, ...); eksik ya da başka türden bir alan orada varsayılanını verir.
 
 ## Başarım sınırları
 
@@ -103,7 +104,7 @@ Ayrıntı her bölümün "Settings, constants and limits" kısmındadır.
 
 ## Nasıl test edilir
 
-Testler `native-tests` modülündedir ([../tests/ARCHITECTURE.tr.md](../tests/ARCHITECTURE.tr.md)): `tests/siv.cpp` (SIV), `tests/storage.cpp` (Storage), `tests/timeline.c` (C API üstünden Timeline), `tests/tls_group.cpp` (anahtar değişim grubu), `tests/netfault.c` (DNS ve UDP kaybı hataları) ve `examples/` içindeki programlar; bunları `Ansekai/backend/tests/e2e/native.py` gerçek bir sunucuya karşı çalıştırır. `Client`, `http`, `link` veya `wire` için tek başına birim testi yok (unclear: `tests/` içinde bulunamadı).
+Testler `native-tests` modülündedir ([../tests/ARCHITECTURE.tr.md](../tests/ARCHITECTURE.tr.md)): `tests/siv.cpp` (SIV), `tests/storage.cpp` (Storage), `tests/timeline.c` (C API üstünden Timeline), `tests/tls_group.cpp` (anahtar değişim grubu), `tests/netfault.c` (DNS ve UDP kaybı hataları) ve `examples/` içindeki programlar; bunları `Ansekai/backend/tests/e2e/native.py` gerçek bir sunucuya karşı çalıştırır. `tests/wire.cpp`, `tests/http.cpp`, `tests/roads.cpp` (link ve WebSocket) ve `tests/client.cpp` (home'lar, katılma, sertifikalar, yanlış biçimli cevaplar) testlerin kendi küçük sunucusuna karşı çalışır.
 
 ## Nasıl eklenir / değiştirilir
 

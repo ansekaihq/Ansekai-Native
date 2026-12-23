@@ -1,5 +1,7 @@
 #include "websocket.hpp"
 
+#include "fields.hpp"
+
 #include <algorithm>
 #include <chrono>
 #include <memory>
@@ -55,7 +57,7 @@ std::optional<json> Socket::move_file(const FileMove &move, std::string &error)
 
     texts_ = [&](const std::string &text)
     {
-        json head = json::parse(text, nullptr, false);
+        json head = read_json(text);
 
         reply = head.is_object() ? head : json::object();
         length = head.is_object() && head.contains("length") && head["length"].is_number_unsigned() ? head["length"].get<uint64_t>() : 0;

@@ -1,5 +1,6 @@
 #include "link.hpp"
 
+#include "fields.hpp"
 #include "siv.hpp"
 
 #include <mbedtls/cipher.h>
@@ -28,6 +29,7 @@ constexpr unsigned char kFromServer = 1;
 constexpr std::size_t kMaxDatagram = 1400;    // One packet that crosses any network without being cut
 constexpr std::size_t kMaxFrame = 16 * 1024;  // The server takes no bigger frame over TCP
 constexpr std::size_t kMaxIncoming = 1 << 20; // What the server sends is never this big
+constexpr uint64_t kWindow = 64;              // How far behind the newest packet one that comes late still counts
 constexpr int kResendMs = 250;
 constexpr int kListenMs = 200;
 constexpr std::chrono::minutes kStale(4); // The server forgets a quiet session after five minutes
@@ -135,10 +137,9 @@ std::optional<ansekai::link::Session> ansekai::link::session_of(const json &answ
         return std::nullopt;
     }
 
-    auto text = [&answer](const char *name) { return answer.contains(name) && answer[name].is_string() ? answer[name].get<std::string>() : std::string(); };
-    const Cipher *cipher = cipher_named(text("encryption"));
-    auto id = from_hex(text("sessionId"));
-    auto key = from_hex(text("key"));
+    const Cipher *cipher = cipher_named(text_of(answer, "encryption"));
+    auto id = from_hex(text_of(answer, "sessionId"));
+    auto key = from_hex(text_of(answer, "key"));
 
     if (!cipher)
     {
@@ -152,7 +153,32 @@ std::optional<ansekai::link::Session> ansekai::link::session_of(const json &answ
         return std::nullopt;
     }
 
-    return Session{*id, key->substr(0, cipher->key_size), cipher->name, answer.value("tcpPort", 0), answer.value("udpPort", 0)};
+    return Session{*id, key->substr(0, cipher->key_size), cipher->name, port_of(answer, "tcpPort"), port_of(answer, "udpPort")};
+}
+
+/**
+ * Remember a packet of the server
+ */
+bool ansekai::link::Window::take(uint64_t counter)
+{
+    if (counter > newest_)
+    {
+        uint64_t distance = counter - newest_;
+
+        seen_ = (distance >= kWindow ? 0 : seen_ << distance) | 1;
+        newest_ = counter;
+        return true;
+    }
+
+    uint64_t distance = newest_ - counter;
+
+    if (counter == 0 || distance >= kWindow || (seen_ >> distance & 1) != 0)
+    {
+        return false;
+    }
+
+    seen_ |= uint64_t{1} << distance;
+    return true;
 }
 
 /**
@@ -293,7 +319,7 @@ std::optional<json> Link::call(const std::string &method, const json &params, co
         return std::nullopt;
     }
 
-    json answer = json::parse(*body, nullptr, false);
+    json answer = read_json(*body);
 
     if (!answer.is_object())
     {
@@ -463,11 +489,22 @@ void Link::close()
 // The thread of the link: TCP comes as frames with a length, UDP as packets
 void Link::read()
 {
+    // A packet whose text isn't what it should be is dropped, the ones after it still count
+    auto hear = [this](const std::string &packet) {
+        try
+        {
+            take(packet);
+        }
+        catch (const std::exception &)
+        {
+        }
+    };
+    bool broke = false;
     std::string buffer;
     std::string chunk(udp_ ? 65536 : 16384, '\0');
     auto into = reinterpret_cast<unsigned char *>(chunk.data());
 
-    while (!stopping_)
+    while (!stopping_ && !broke)
     {
         if (udp_)
         {
@@ -475,7 +512,7 @@ void Link::read()
 
             if (read > 0)
             {
-                take(chunk.substr(0, static_cast<std::size_t>(read)));
+                hear(chunk.substr(0, static_cast<std::size_t>(read)));
             }
             else if (read == net::kFailed || read == net::kClosed)
             {
@@ -517,7 +554,7 @@ void Link::read()
 
             if (size > kMaxIncoming)
             {
-                stopping_ = true;
+                broke = true;
                 break;
             }
 
@@ -526,7 +563,7 @@ void Link::read()
                 break;
             }
 
-            take(buffer.substr(4, size));
+            hear(buffer.substr(4, size));
             buffer.erase(0, 4 + size);
         }
     }
@@ -559,6 +596,14 @@ void Link::take(const std::string &packet)
     std::string message;
 
     if (!receiving_.open(nonce, header, packet.substr(kHeaderSize, packet.size() - kHeaderSize - kTagSize), packet.substr(packet.size() - kTagSize), message))
+    {
+        return;
+    }
+
+    // Only a packet of the server gets this far, one that came before says nothing new
+    uint64_t counter = static_cast<uint64_t>(get_u32(header, 1 + kIdSize)) << 32 | get_u32(header, 1 + kIdSize + 4);
+
+    if (!window_.take(counter))
     {
         return;
     }

@@ -63,7 +63,7 @@ A call that gets `not_signed_in` or `token_expired` ends the session on the devi
 
 ## The home of a game
 
-A network has many servers and every game lives on one of them for life. The SDK is given one address, the one the game shipped with, and finds the home of the game once:
+A network has many servers and every game lives on one of them for life. The SDK is given one address, the one the game shipped with, and asks it for the home of the game at every start:
 
 ```
 GET /api/network/home
@@ -72,9 +72,13 @@ X-Ansekai-Key: <game key>
 { "home": "https://n1.example.com" }
 ```
 
-The SDK remembers the home on the device and sends every call there. An older server without networks doesn't answer this, the calls then stay on the given address.
+Every call goes to the home. It is empty when the server that was asked holds the game, and an older server without networks answers `404`: the calls then stay on the given address.
 
-A server that doesn't hold the game answers `421` with `{ "home": "<address>" }`, the SDK moves there and sends the same call once more. A remembered home that can't be reached may be a stale note: the SDK forgets it, asks the given address again and tries the call once more.
+The SDK keeps the home on the device together with the given address it belongs to, and drops it when the game comes with another one. At a start the given address has the last word: what it answers replaces the kept home, and only while it doesn't answer, for 3 seconds at most, the calls go to the kept one.
+
+A server that doesn't hold the game answers `421` with `{ "home": "<address>" }`, the SDK moves there and sends the same call once more. Only the given address and the current home are heard, a `421` of a server the game left meanwhile says nothing. A home that can't be reached may be a stale note: the SDK asks the given address again, not more than once in 10 seconds, and tries the call once more when the game lives somewhere else now.
+
+Servers of one network may have names on different domains. An address counts when it is `http` or `https` with a host, a port and a path and nothing else, and a game given over `https` takes only `https` ones. The same holds for the `url` of a room and the `probe` of a region.
 
 ## Content
 
@@ -122,7 +126,7 @@ A message with `event` is a change the server sends by itself:
 { "event": "realtime", "path": "rooms/1", "value": { "open": true }, "deleted": false, "revision": 42 }
 ```
 
-Client frames are masked as the WebSocket standard wants, the server answers a ping with a pong.
+Client frames are masked as the WebSocket standard wants. Both sides answer a ping with a pong that carries the same bytes, the SDK also while the game sends nothing: the server pings a quiet socket and closes one it hears nothing from.
 
 ### Hearing the Realtime Database
 
@@ -152,11 +156,11 @@ A room runs Luau on a server for a match, a lobby or a world. Its calls need a s
 | `rooms.regions` | `{}` | `{ regions: [{ name, probe }], default }`, a probe is a server to ping, empty is the home of the game, null can't be pinged |
 | `rooms.join` | `{ room }` | `{ ticket, url, room, webtransport }` |
 
-A room is `{ id, template, region, tickRate, players, maxPlayers, closesIn, url, connection }`. Waiting in line is asking `rooms.current` every second until a new room comes, a line that forgot the player (`waiting` false) takes `rooms.match` again. Without a region the SDK pings the probes of `rooms.regions` and picks the fastest, `GET /api/network/ping` once to open the connection and the best of three after.
+A room is `{ id, template, region, tickRate, players, maxPlayers, closesIn, url, connection }`. Waiting in line is asking `rooms.current` every second until a new room comes, a line that forgot the player (`waiting` false) takes `rooms.match` again. Without a region the SDK pings the probes of the first 32 of `rooms.regions` and picks the fastest, `GET /api/network/ping` once to open the connection and the best of three after.
 
 ### The socket of a room
 
-`rooms.join` gives a ticket that is good for a short while. The socket opens with it, at `url` when the room runs on another server and at the home of the game when `url` is empty:
+`rooms.join` gives a ticket that is good for a short while. The socket opens with it, at `url` when the room runs on another server and at the home of the game when `url` is empty. A `url` that doesn't count like the one of a home ends the join with `invalid_url`, the ticket doesn't leave for it:
 
 ```
 GET /api/socket?ticket=<ticket>
@@ -199,7 +203,7 @@ A state packet names a key once: its new names are a count and then `varint id, 
 
 ### Synced objects
 
-In the binary format a player can make objects that every client of the room sees the same. The call `sync.spawn` makes one, its data is `prefab`, `data` (JSON up to 1 KB), `shape` (`kind` capsule, sphere or box, `radius`, `height` of the straight part, `size`, `center` from the place of the object), `maxSpeed`, `step`, `skin`, `position` and `rotation`, and the reply is `{ object }`. `sync.despawn` with `{ object }` takes one of its own away. A player has 8 at most, a room 256.
+In the binary format a player can make objects that every client of the room sees the same. The call `sync.spawn` makes one, its data is `prefab`, `data` (JSON up to 1 KB), `shape` (`kind` capsule, sphere or box, `radius`, `height` of the straight part, `size`, `center` from the place of the object), `maxSpeed`, `step`, `skin`, `position` and `rotation`, and the reply is `{ object }`. What the room checks with, the `shape`, `maxSpeed`, `step` and `skin` of each `prefab`, is set in the panel for the template of the room; the ones a client sends only count on servers up to Ansekai 1.18, the SDKs keep sending them for those. `sync.despawn` with `{ object }` takes one of its own away. A player has 8 at most, a room 256.
 
 The owner sends a move packet every frame like an input, also while the object stands still, the room sends the others a snapshot with every object that moved. The events `sync.spawned` (`object`, `owner`, `prefab`, `data`, `position`, `rotation`) and `sync.despawned` (`object`) go to everyone, a client that says hello gets every object there is.
 
@@ -254,7 +258,7 @@ sealed   kind (1 byte), id (4 bytes, big endian), body
 tag      16 bytes
 ```
 
-The header is checked by the tag but not hidden. The nonce is 12 bytes: `00 00 00 00` and the counter for what the client sends, `01 00 00 00` and the counter for what the server sends. Each side counts its own packets from 1, the server refuses a counter it saw before, so a packet sent again is sealed again with the next counter.
+The header is checked by the tag but not hidden. The nonce is 12 bytes: `00 00 00 00` and the counter for what the client sends, `01 00 00 00` and the counter for what the server sends. Each side counts its own packets from 1 and takes a counter only once: one it saw before, or one 64 or more behind the newest, is dropped. So a packet sent again is sealed again with the next counter.
 
 | Kind | Who sends it | Body |
 | --- | --- | --- |
@@ -296,3 +300,5 @@ The server drops a connection quiet for 30 seconds, the client keeps it alive ev
 ## TLS
 
 The server address is `https` in production. Keys for TCP and UDP only leave over TLS. A server on the machine of a developer can use `http`, or `https` with a certificate the SDK is told to trust.
+
+The native SDK offers X25519MLKEM768 first and remembers on the device which servers, by host and port, agreed on it: such a server is never taken without it again, neither with another group nor with TLS 1.2, the connection ends with `tls_error`. The certificate of a server has to be one for servers, with `serverAuth` when it names an extended key usage and `digitalSignature` when it names a key usage.

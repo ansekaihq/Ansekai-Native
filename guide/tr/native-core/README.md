@@ -33,6 +33,7 @@ oyun / motor sarmalayıcı (Godot, Unity, C, C++)
 | `src/capi.cpp` | Her C fonksiyonunu C++ `Client` üzerinde bir çağrıya çevirir. | [part-1.md](part-1.md#srccapicpp--c-client-üstüne-gerçeklenen-c-api) |
 | `src/client.hpp` | Herkese açık tipler ve `Client`ın özel durumu. | [part-2.md](part-2.md#srcclienthpp--herkese-açık-tipler-ve-clientın-özel-durumu) |
 | `src/client.cpp` | Rota tablosu, işçi iş parçacıkları, oturum, yollar, home, odalar, dosyalar. | [part-2.md](part-2.md#srcclientcpp--gerçekleme) |
+| `src/fields.hpp` ve `src/fields.cpp` | Sunucunun gönderdiği JSON'un güvenli okunması. | [part-2.md](part-2.md#srcclientcpp--gerçekleme) |
 | `src/net.hpp` | `Socket` ve `Datagram` sınıfları ve sonuç kodları. | [part-3.md](part-3.md#srcnethpp--soket-sınıfları) |
 | `src/net.cpp` | Ad çözümleme ve tüm platformlar için TCP/UDP soketleri. | [part-3.md](part-3.md#srcnetcpp--soketler-ve-ad-çözümleme) |
 | `src/http.hpp` | `Url`, `Source`, `Request`, `Response`, `Pool`. | [part-3.md](part-3.md#srchttphpp--http-türleri) |
@@ -76,7 +77,7 @@ Bölüm 5'te wire.cpp kaydının kısa bir kopyası da var; tamamı bölüm 6'da
 - **Modül**: `auth`, `data`, `storage`, `rooms` gibi sunucu metodu grubu. Metot adı `module.method` biçimindedir.
 - **Self paketi**: TCP veya UDP linkindeki paket; iki tarafın TLS üstünden (ML-KEM ve HKDF) ürettiği anahtarla mühürlenir.
 - **Oturum (session)**: kayıtlı giriş (token ve oyuncu); `Storage` küçük bir dosyada tutar.
-- **Home**: oyunu tutan sunucu. `GET /api/network/home` ile bulunur ve kaydedilir.
+- **Home**: oyunu tutan sunucu. Her başlangıçta `GET /api/network/home` ile sorulur, cevap yokken kaydedilmiş olan onun yerini tutar.
 - **Oda (room)**: sunucuda canlı bir maç; `Room` oyuncunun tarafıdır. **world / sync**: nesnelerin fizik eşzamanlaması (`sync.spawn`, `move`, anlık görüntüler).
 - **Realtime**: Realtime Database dinleyicisi: bir yola abone olursun, değişiklikleri duyarsın.
 - **Plugin**: sunucu tarafı Luau betiği. SDK yalnız onu çağırır.

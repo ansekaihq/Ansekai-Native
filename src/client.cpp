@@ -1,6 +1,8 @@
 #include "client.hpp"
 
+#include "fields.hpp"
 #include "kem.hpp"
+#include "wire.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -14,6 +16,11 @@
 #include <random>
 #include <set>
 #include <utility>
+
+#ifndef _WIN32
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 
 /**
  * Usings
@@ -29,6 +36,10 @@ constexpr int kMaxThreads = 16;
 
 constexpr std::chrono::seconds kLinkRetry(60); // A TCP or UDP that failed is tried again after this, the road standing in works meanwhile
 constexpr int kBusyTries = 3; // A full server is asked again this many times before its busy reaches the game
+constexpr int kKnownHomeWaitMs = 3000; // How long a start waits for the address the game was given when the device knows a home
+constexpr std::chrono::seconds kHomeRest(10); // A home that is down doesn't send every call to ask for it
+constexpr std::size_t kMaxRegions = 32;       // Regions whose servers are pinged, a game has a few
+constexpr int kPingWaitMs = 3000;             // A server that needs longer is no close one
 
 namespace
 {
@@ -105,19 +116,68 @@ namespace
         return modes;
     }
 
-    std::string text_of(const json &value, const char *name)
-    {
-        auto found = value.find(name);
-
-        return found != value.end() && found->is_string() ? found->get<std::string>() : "";
-    }
-
     Result failed(const std::string &error)
     {
         Result result;
 
         result.error = error;
         return result;
+    }
+
+    // Work of a call: what goes wrong inside ends the call with an error, never the thread it runs on
+    template <typename Work>
+    Result guarded(Work work)
+    {
+        try
+        {
+            return work();
+        }
+        catch (const ansekai::wire::Broken &)
+        {
+            return failed("invalid_json"); // A message of the game nests too deep
+        }
+        catch (const json::type_error &problem)
+        {
+            return failed(problem.id == 316 ? "invalid_json" : "server_error"); // 316 is a text of the game that isn't UTF-8
+        }
+        catch (const std::exception &)
+        {
+            return failed("server_error");
+        }
+    }
+
+    // What a reply inside a road says like HTTP would: its status, its body and the error in it
+    void read_reply(const json &reply, Result &result)
+    {
+        const json &body = ansekai::field_of(reply, "body");
+
+        result.status = static_cast<int>(ansekai::whole_of(reply, "status"));
+        result.body = body.is_null() ? "null" : ansekai::write_json(body);
+
+        if (result.status >= 400)
+        {
+            result.error = ansekai::text_of(body, "error");
+            result.error = result.error.empty() ? "server_error" : result.error;
+            result.retry_after = static_cast<int>(ansekai::whole_of(body, "retryAfter"));
+        }
+    }
+
+    // A file next to the one a download makes. A link that waits under its name is never followed
+    std::FILE *open_beside(const std::string &path, bool append)
+    {
+#ifdef _WIN32
+        return std::fopen(path.c_str(), append ? "ab" : "wb");
+#else
+        int descriptor = ::open(path.c_str(), O_WRONLY | O_CREAT | O_CLOEXEC | O_NOFOLLOW | (append ? O_APPEND : O_TRUNC), 0666);
+        std::FILE *file = descriptor < 0 ? nullptr : ::fdopen(descriptor, append ? "ab" : "wb");
+
+        if (descriptor >= 0 && !file)
+        {
+            ::close(descriptor);
+        }
+
+        return file;
+#endif
     }
 
     std::string encode(const std::string &text)
@@ -156,11 +216,17 @@ namespace
         return out;
     }
 
+    // Empty when it isn't hex
     std::string bytes_of_hex(const std::string &hex)
     {
         std::string out;
 
-        for (std::size_t at = 0; at + 1 < hex.size(); at += 2)
+        if (hex.size() % 2 != 0 || !std::ranges::all_of(hex, [](unsigned char letter) { return std::isxdigit(letter) != 0; }))
+        {
+            return out;
+        }
+
+        for (std::size_t at = 0; at < hex.size(); at += 2)
         {
             auto digit = [](char letter) { return letter <= '9' ? letter - '0' : (letter | 0x20) - 'a' + 10; };
 
@@ -213,14 +279,31 @@ Client::Client(Options options)
     origin_ = *origin;
     home_ = origin_;
 
-    // A home and a session from an earlier run of the game
-    auto saved = storage_.get("home");
+    // The home of an earlier run stands in until the origin answered, one that belongs to another address is dropped
+    json saved = storage_.get("home");
+    auto home = text_of(saved, "origin") == origin_.text() ? address_of(text_of(saved, "url")) : std::nullopt;
 
-    if (auto home = saved.is_string() ? http::Url::parse(saved.get<std::string>()) : std::nullopt; home && (home->secure || !origin_.secure))
+    if (home)
     {
         home_ = *home;
-        located_ = true;
     }
+    else if (!saved.is_null())
+    {
+        storage_.set("home", nullptr);
+    }
+
+    // The servers that took the hybrid key exchange, none of them is taken without it in this run either
+    std::set<std::string> hybrid;
+
+    for (const auto &server : storage_.get("hybrid"))
+    {
+        if (server.is_string())
+        {
+            hybrid.insert(server.get<std::string>());
+        }
+    }
+
+    tls_.remember_hybrid(std::move(hybrid), [this](const std::set<std::string> &servers) { storage_.set("hybrid", servers); });
 
     auto session = storage_.get("session");
 
@@ -396,7 +479,7 @@ int Client::poll()
 
                                        {
                                            std::lock_guard lock(assigned_mutex_);
-                                           json answer = json::parse(result.body, nullptr, false);
+                                           json answer = read_json(result.body);
 
                                            assigned_asking_ = false;
 
@@ -568,7 +651,7 @@ void Client::work()
         }
 
         std::string move;
-        Result result = job.task ? job.task(pool) : run(pool, job, move);
+        Result result = guarded([&] { return job.task ? job.task(pool) : run(pool, job, move); });
 
         heard_files(result);
 
@@ -586,7 +669,10 @@ void Client::work()
                 wanted = lanes_[move].wanted;
             }
 
-            open_lane(pool, move, wanted);
+            guarded([&] {
+                open_lane(pool, move, wanted);
+                return Result{};
+            });
         }
     }
 }
@@ -723,10 +809,9 @@ Result Client::exchange(http::Pool &pool, http::Request request, const std::stri
 
     if (!response)
     {
-        // A remembered home that doesn't answer may be a stale note, the address the game was given knows the new one
-        if (!again && error != "aborted" && error != "read_failed" && error != "write_failed" && forget_home())
+        // A home that doesn't answer may be a stale note, the address the game was given knows the one there is now
+        if (!again && error != "aborted" && error != "read_failed" && error != "write_failed" && error != "invalid_request" && home_moved(pool, url))
         {
-            locate(pool);
             return retry(request, error) ? exchange(pool, std::move(request), token, true, busy) : failed(error);
         }
 
@@ -734,7 +819,7 @@ Result Client::exchange(http::Pool &pool, http::Request request, const std::stri
     }
 
     Result result;
-    json answer = json::parse(response->body, nullptr, false);
+    json answer = read_json(response->body);
     auto protocol = response->header("x-ansekai-protocol");
 
     result.status = response->status;
@@ -756,21 +841,9 @@ Result Client::exchange(http::Pool &pool, http::Request request, const std::stri
     }
 
     // The game lives on another server, the call goes there once
-    if (response->status == 421 && !again)
+    if (response->status == 421 && !again && told_home(url, text_of(answer, "home")))
     {
-        // A game given over HTTPS never goes on over plain HTTP, whoever names the home
-        if (auto home = http::Url::parse(text_of(answer, "home")); home && (home->secure || !origin_.secure))
-        {
-            {
-                std::lock_guard lock(state_);
-
-                home_ = *home;
-                located_ = true;
-            }
-
-            storage_.set("home", home->text());
-            return retry(request, error) ? exchange(pool, std::move(request), token, true, busy) : failed(error);
-        }
+        return retry(request, error) ? exchange(pool, std::move(request), token, true, busy) : failed(error);
     }
 
     // A full server didn't run the call, it goes again after the wait it named
@@ -787,12 +860,9 @@ Result Client::exchange(http::Pool &pool, http::Request request, const std::stri
 
     if (response->status >= 400)
     {
-        result.error = answer.is_object() && !text_of(answer, "error").empty() ? text_of(answer, "error") : "server_error";
-
-        if (answer.is_object() && answer.contains("retryAfter") && answer["retryAfter"].is_number_integer())
-        {
-            result.retry_after = answer["retryAfter"].get<int>();
-        }
+        result.error = text_of(answer, "error");
+        result.error = result.error.empty() ? "server_error" : result.error;
+        result.retry_after = static_cast<int>(whole_of(answer, "retryAfter"));
     }
 
     result.body = answer.is_discarded() || response->body.empty() ? "null" : response->body;
@@ -823,15 +893,13 @@ Result Client::over_road(Road &road, const std::string &method, const json &para
     }
 
     Result result;
-    json body = reply->value("body", json());
 
-    result.status = reply->value("status", 0);
-    result.body = body.dump();
+    read_reply(*reply, result);
     result.protocol = text_of(*reply, "protocol");
     result.lane = text_of(*reply, "lane");
     result.files = text_of(*reply, "files");
 
-    if (reply->contains("browser") && (*reply)["browser"].is_array())
+    if (field_of(*reply, "browser").is_array())
     {
         std::string list;
 
@@ -841,16 +909,6 @@ Result Client::over_road(Road &road, const std::string &method, const json &para
         }
 
         result.browser = browser_modes(list);
-    }
-
-    if (result.status >= 400)
-    {
-        result.error = body.is_object() && !text_of(body, "error").empty() ? text_of(body, "error") : "server_error";
-
-        if (body.is_object() && body.contains("retryAfter") && body["retryAfter"].is_number_integer())
-        {
-            result.retry_after = body["retryAfter"].get<int>();
-        }
     }
 
     return result;
@@ -914,16 +972,16 @@ std::shared_ptr<ansekai::link::Link> Client::open_link(http::Pool &pool, const h
         http::Request request{"POST", path, {{"X-Ansekai-Key", options_.game_key}, {"X-Ansekai-SDK", sdk_name()}, {"Content-Type", "application/json"}}, body.dump()};
         auto response = pool.send(url, request, error);
 
-        answer = response ? json::parse(response->body, nullptr, false) : json();
+        answer = response ? read_json(response->body) : json();
 
         if (response && response->status < 400)
         {
             break;
         }
 
-        error = response && answer.is_object() && answer.contains("error") && answer["error"].is_string() ? answer["error"].get<std::string>() : error.empty() ? "server_error" : error;
+        error = !text_of(answer, "error").empty() ? text_of(answer, "error") : error.empty() ? "server_error" : error;
 
-        std::string wanted = answer.is_object() ? text_of(answer, "keyExchange") : "";
+        std::string wanted = text_of(answer, "keyExchange");
 
         // The module wants a key exchange this client didn't send, the answer named it
         if (error != "invalid_public_key" || attempt > 0 || pair || !kem::supported(wanted) || wanted == "tls")
@@ -981,9 +1039,7 @@ int Client::webtransport_port(http::Pool &pool, const http::Url &url)
         return 0;
     }
 
-    json answer = json::parse(response->body, nullptr, false);
-    json info = answer.is_object() ? answer.value("webtransport", json()) : json();
-    int port = info.is_object() && info.contains("port") && info["port"].is_number_integer() ? info["port"].get<int>() : 0;
+    int port = port_of(field_of(read_json(response->body), "webtransport"), "port");
     std::lock_guard lock(lanes_mutex_);
 
     webtransport_ports_[url.text()] = port;
@@ -1028,6 +1084,13 @@ std::shared_ptr<ansekai::Road> Client::open_lane(http::Pool &pool, const std::st
 
         lane.opening = true;
     }
+
+    // However it ends, another call may open the lane after it
+    std::shared_ptr<void> opened(nullptr, [this, &key](void *) {
+        std::lock_guard lock(lanes_mutex_);
+
+        lanes_[key].opening = false;
+    });
 
     locate(pool);
 
@@ -1166,13 +1229,10 @@ std::shared_ptr<ansekai::Road> Client::open_lane(http::Pool &pool, const std::st
 
     {
         std::lock_guard lock(lanes_mutex_);
-        auto &lane = lanes_[key];
-
-        lane.opening = false;
 
         if (road)
         {
-            old = std::exchange(lane.road, road);
+            old = std::exchange(lanes_[key].road, road);
         }
     }
 
@@ -1250,11 +1310,18 @@ std::string Client::lane_key(const std::string &method, const json &params)
     return module_of(method);
 }
 
-// Every game lives on one server for life, the client asks once where and remembers it on the device
+// The address of a home or a room that an answer names, a game given over HTTPS never goes on over plain HTTP, whoever names it
+std::optional<ansekai::http::Url> Client::address_of(const std::string &text) const
+{
+    auto url = http::Url::parse(text);
+
+    return url && (url->secure || !origin_.secure) ? url : std::nullopt;
+}
+
+// Every game lives on one server for life, the client asks where at every start and remembers it on the device for a start that gets no answer
 void Client::locate(http::Pool &pool)
 {
     std::lock_guard asking(locating_);
-    http::Url origin;
 
     {
         std::lock_guard lock(state_);
@@ -1263,55 +1330,103 @@ void Client::locate(http::Pool &pool)
         {
             return;
         }
-
-        origin = origin_;
     }
 
-    std::string error;
-    auto response = pool.send(origin, {"GET", "/api/network/home", {{"X-Ansekai-Key", options_.game_key}, {"X-Ansekai-SDK", sdk_name()}}, ""}, error);
-    json answer = response && response->status == 200 ? json::parse(response->body, nullptr, false) : json();
-    auto home = http::Url::parse(text_of(answer.is_object() ? answer : json::object(), "home"));
+    ask_home(pool);
 
-    // A game given over HTTPS never goes on over plain HTTP, the calls stay where they were
-    if (home && !home->secure && origin_.secure)
-    {
-        home.reset();
-    }
+    std::lock_guard lock(state_);
 
-    // A server from before networks or one that is down: the calls stay on the address the game was given
+    located_ = true;
+}
+
+// What the address the game was given says replaces the home there is, without an answer that one stays
+void Client::ask_home(http::Pool &pool)
+{
+    http::Request request{"GET", "/api/network/home", {{"X-Ansekai-Key", options_.game_key}, {"X-Ansekai-SDK", sdk_name()}}, ""};
+
     {
         std::lock_guard lock(state_);
 
-        if (home)
-        {
-            home_ = *home;
-        }
-
-        located_ = true;
+        request.timeout_ms = home_.text() == origin_.text() ? 0 : kKnownHomeWaitMs;
     }
 
-    if (home)
+    std::string error;
+    auto response = pool.send(origin_, request, error);
+
+    asked_ = std::chrono::steady_clock::now();
+
+    if (!response)
     {
-        storage_.set("home", home->text());
+        return;
+    }
+
+    json answer = read_json(response->body);
+    const json &named = field_of(answer, "home");
+
+    // Empty is a server that holds the game itself, a server from before networks doesn't know the question
+    if (response->status == 404 || (response->status == 200 && named.is_string() && named.get<std::string>().empty()))
+    {
+        take_home(origin_);
+    }
+    else if (auto home = response->status == 200 ? address_of(text_of(answer, "home")) : std::nullopt)
+    {
+        take_home(*home);
     }
 }
 
-bool Client::forget_home()
+// The home counts from now on, the device keeps it with the address it belongs to
+void Client::take_home(const http::Url &home)
+{
+    json note = home.text() == origin_.text() ? json() : json{{"origin", origin_.text()}, {"url", home.text()}};
+    std::lock_guard lock(state_);
+
+    home_ = home;
+
+    if (storage_.get("home") != note)
+    {
+        storage_.set("home", note);
+    }
+}
+
+// A server said that the game lives elsewhere, true when the call has another server to go to
+bool Client::told_home(const http::Url &server, const std::string &home)
 {
     {
         std::lock_guard lock(state_);
 
-        if (home_.text() == origin_.text())
+        // The home changed while the call was on its way, only the one there is now says where the game went
+        if (home_.text() != server.text())
         {
-            return false;
+            return true;
         }
-
-        home_ = origin_;
-        located_ = false;
     }
 
-    storage_.set("home", nullptr);
-    return true;
+    auto there = address_of(home);
+
+    if (there)
+    {
+        take_home(*there);
+    }
+
+    return there.has_value();
+}
+
+// A home that doesn't answer may be a stale note: the address the game was given is asked again, true when the game lives somewhere else
+bool Client::home_moved(http::Pool &pool, const http::Url &silent)
+{
+    std::lock_guard asking(locating_);
+    auto elsewhere = [&] {
+        std::lock_guard lock(state_);
+
+        return home_.text() != silent.text();
+    };
+
+    if (!elsewhere() && silent.text() != origin_.text() && std::chrono::steady_clock::now() - asked_ > kHomeRest)
+    {
+        ask_home(pool);
+    }
+
+    return elsewhere();
 }
 
 // What a call changes in the session on this device
@@ -1325,7 +1440,7 @@ void Client::after(const Job &job, Result &result)
 
         if (result.error.empty())
         {
-            json answer = json::parse(result.body, nullptr, false);
+            json answer = read_json(result.body);
 
             if (job.session == Session::Start && answer.is_object() && !text_of(answer, "token").empty())
             {
@@ -1567,9 +1682,9 @@ uint64_t Client::download(const std::string &id, uint64_t offset, uint64_t lengt
                 // The etag of the file now, on the road storage takes like every call of it
                 json params = {{"id", id}};
                 Result info = send(pool, lane_key("storage.info", params), "storage.info", params, token());
-                json answer = json::parse(info.body, nullptr, false);
+                json answer = read_json(info.body);
 
-                if (!info.error.empty() || !answer.is_object() || !answer.contains("file") || !answer["file"].is_object())
+                if (!info.error.empty() || !field_of(answer, "file").is_object())
                 {
                     if (info.status != 0)
                     {
@@ -1582,7 +1697,7 @@ uint64_t Client::download(const std::string &id, uint64_t offset, uint64_t lengt
                 std::string etag = text_of(answer["file"], "etag");
                 std::string saved;
 
-                whole = answer["file"].value("size", uint64_t{0});
+                whole = static_cast<uint64_t>(std::max<int64_t>(whole_of(answer["file"], "size"), 0));
 
                 if (std::ifstream in(tag); in)
                 {
@@ -1597,12 +1712,17 @@ uint64_t Client::download(const std::string &id, uint64_t offset, uint64_t lengt
                     have = 0;
                 }
 
-                if (have == 0 && !(std::ofstream(tag) << etag))
+                if (have == 0)
                 {
-                    return failed("write_failed");
+                    file.reset(open_beside(tag, false));
+
+                    if (!file || std::fputs(etag.c_str(), file.get()) < 0 || std::fclose(file.release()) != 0)
+                    {
+                        return failed("write_failed");
+                    }
                 }
 
-                file.reset(std::fopen(part.c_str(), have > 0 ? "ab" : "wb"));
+                file.reset(open_beside(part, have > 0));
 
                 if (!file)
                 {
@@ -1806,21 +1926,8 @@ Result Client::over_road(http::Pool &pool, const json &head, http::Source *body,
         taken = true;
 
         Result result;
-        json answer = reply->value("body", json());
 
-        result.status = reply->value("status", 0);
-        result.body = answer.is_null() ? "null" : answer.dump();
-
-        if (result.status >= 400)
-        {
-            result.error = answer.is_object() && !text_of(answer, "error").empty() ? text_of(answer, "error") : "server_error";
-
-            if (answer.is_object() && answer.contains("retryAfter") && answer["retryAfter"].is_number_integer())
-            {
-                result.retry_after = answer["retryAfter"].get<int>();
-            }
-        }
-
+        read_reply(*reply, result);
         return result;
     }
 
@@ -1987,28 +2094,30 @@ Result Client::rooms_call(http::Pool &pool, const std::string &action, const jso
 std::string Client::nearest_region(http::Pool &pool)
 {
     Result answer = rooms_call(pool, "regions", json::object());
-    json body = json::parse(answer.body, nullptr, false);
+    json body = read_json(answer.body);
 
     if (!answer.error.empty() || !body.is_object())
     {
         return "";
     }
 
-    json regions = body.value("regions", json::array());
+    const json &regions = field_of(body, "regions");
     std::string fallback = text_of(body, "default");
 
-    if (regions.size() < 2)
+    if (!regions.is_array() || regions.size() < 2)
     {
-        return regions.empty() ? fallback : text_of(regions[0], "name");
+        return !regions.is_array() || regions.empty() ? fallback : text_of(regions[0], "name");
     }
 
     std::string best = fallback;
     double fastest = 1e9;
 
-    for (const auto &region : regions)
+    for (std::size_t index = 0; index < std::min(regions.size(), kMaxRegions) && !stopping_; index++)
     {
+        const json &region = regions[index];
+
         // A region without a server to ping can't be measured, an empty probe is the home of the game
-        if (!region.contains("probe") || !region["probe"].is_string())
+        if (!field_of(region, "probe").is_string())
         {
             continue;
         }
@@ -2021,9 +2130,10 @@ std::string Client::nearest_region(http::Pool &pool)
             url = home_;
         }
 
-        if (!region["probe"].get<std::string>().empty())
+        // The address of its server counts like the one of a home
+        if (std::string named = text_of(region, "probe"); !named.empty())
         {
-            auto probe = http::Url::parse(region["probe"].get<std::string>());
+            auto probe = address_of(named);
 
             if (!probe)
             {
@@ -2036,6 +2146,8 @@ std::string Client::nearest_region(http::Pool &pool)
         // The first round opens the connection, the best of the others counts
         std::string error;
         http::Request ping{"GET", "/api/network/ping", {}, ""};
+
+        ping.timeout_ms = kPingWaitMs;
 
         if (!pool.send(url, ping, error))
         {
@@ -2125,7 +2237,7 @@ uint64_t Client::match(const std::string &template_name, const std::string &regi
             }
 
             Result before = rooms_call(pool, "current", json::object());
-            json known = json::parse(before.body, nullptr, false);
+            json known = read_json(before.body);
             std::string earlier = known.is_object() && known.contains("room") && known["room"].is_object() ? text_of(known["room"], "id") : "";
             Result waiting = rooms_call(pool, "match", body);
 
@@ -2148,7 +2260,7 @@ uint64_t Client::match(const std::string &template_name, const std::string &regi
                 }
 
                 Result now = rooms_call(pool, "current", json::object());
-                json state = json::parse(now.body, nullptr, false);
+                json state = read_json(now.body);
 
                 if (!now.error.empty() || !state.is_object())
                 {
@@ -2165,7 +2277,7 @@ uint64_t Client::match(const std::string &template_name, const std::string &regi
                 }
 
                 // A line that forgot the player, after a restart of the server or a long wait, takes it again
-                if (!state.value("waiting", false))
+                if (!flag_of(state, "waiting"))
                 {
                     rooms_call(pool, "match", body);
                 }
@@ -2212,17 +2324,12 @@ uint64_t Client::join(const std::string &room_id, bool binary, RoomListener list
 
     uint64_t started = start(
         [this, room, room_id, handle, binary, listener](http::Pool &pool) {
-            auto fail = [&room](const std::string &error) {
-                room->emit(RoomEvent::Failed, "null", error);
-                return failed(error);
-            };
-
             Result answer = rooms_call(pool, "join", {{"room", room_id}});
-            json entry = json::parse(answer.body, nullptr, false);
+            json entry = read_json(answer.body);
 
             if (!answer.error.empty() || !entry.is_object())
             {
-                return fail(answer.error.empty() ? "server_error" : answer.error);
+                return failed(answer.error.empty() ? "server_error" : answer.error);
             }
 
             // A room on another server is reached there, with the same key and session
@@ -2234,8 +2341,16 @@ uint64_t Client::join(const std::string &room_id, bool binary, RoomListener list
                 target = home_;
             }
 
-            if (auto there = http::Url::parse(text_of(entry, "url")))
+            // Its address counts like the one of a home, the ticket and the key of a link leave for no other
+            if (std::string named = text_of(entry, "url"); !named.empty())
             {
+                auto there = address_of(named);
+
+                if (!there)
+                {
+                    return failed("invalid_url");
+                }
+
                 target = *there;
             }
 
@@ -2291,21 +2406,20 @@ uint64_t Client::join(const std::string &room_id, bool binary, RoomListener list
                 // A network that blocks it falls back to the WebSocket every room has, with a new ticket
                 Result again = rooms_call(pool, "join", {{"room", room_id}});
 
-                entry = json::parse(again.body, nullptr, false);
+                entry = read_json(again.body);
 
                 if (!again.error.empty() || !entry.is_object())
                 {
-                    return fail(again.error.empty() ? "server_error" : again.error);
+                    return failed(again.error.empty() ? "server_error" : again.error);
                 }
             }
 
-            json webtransport = entry.value("webtransport", json());
+            int port = port_of(field_of(entry, "webtransport"), "port");
 
             // WebTransport carries the binary format, its port comes with the join
-            if (mode == "webtransport" && binary && target.secure && !webtransport_blocked_ && webtransport.is_object() && webtransport.contains("port") &&
-                webtransport["port"].is_number_integer())
+            if (mode == "webtransport" && binary && target.secure && !webtransport_blocked_ && port > 0)
             {
-                auto transport = open_webtransport(target, webtransport["port"].get<int>(), "/api/rooms/webtransport?ticket=" + encode(text_of(entry, "ticket")));
+                auto transport = open_webtransport(target, port, "/api/rooms/webtransport?ticket=" + encode(text_of(entry, "ticket")));
 
                 if (transport && attempt([&](Room &trying) { return trying.attach(transport, info, error); }))
                 {
@@ -2314,11 +2428,11 @@ uint64_t Client::join(const std::string &room_id, bool binary, RoomListener list
 
                 Result again = rooms_call(pool, "join", {{"room", room_id}});
 
-                entry = json::parse(again.body, nullptr, false);
+                entry = read_json(again.body);
 
                 if (!again.error.empty() || !entry.is_object())
                 {
-                    return fail(again.error.empty() ? "server_error" : again.error);
+                    return failed(again.error.empty() ? "server_error" : again.error);
                 }
             }
 
@@ -2326,12 +2440,18 @@ uint64_t Client::join(const std::string &room_id, bool binary, RoomListener list
 
             if (!socket->open(target, "/api/socket?ticket=" + encode(text_of(entry, "ticket")), error) || !room->attach(socket, info, error))
             {
-                return fail(error.empty() ? "network_error" : error);
+                return failed(error.empty() ? "network_error" : error);
             }
 
             return Result{};
         },
-        nullptr);
+        [handle, listener](const Result &result) {
+            // However the join went wrong the game hears it as an event of the room
+            if (!result.error.empty() && listener)
+            {
+                listener(handle, RoomEvent::Failed, "null", result.error);
+            }
+        });
 
     if (started == 0)
     {

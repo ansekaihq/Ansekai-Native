@@ -68,7 +68,7 @@ Three headers can come with any answer:
 
 ### The home of a game
 
-A network has many servers and each game lives on one of them for life. The SDK is given one address and asks once: `GET /api/network/home` with `X-Ansekai-Key`, answer `{ "home": "https://n1.example.com" }`. The SDK remembers the home on the device and sends every call there. An older server without networks does not answer; calls then stay on the given address. A server that does not hold the game answers `421` with `{ "home": "<address>" }`; the SDK moves there and repeats the call once. If a remembered home cannot be reached, it may be stale: the SDK forgets it, asks the given address again and retries once.
+A network has many servers and each game lives on one of them for life. The SDK is given one address and asks it at every start: `GET /api/network/home` with `X-Ansekai-Key`, answer `{ "home": "https://n1.example.com" }`. Every call goes to the home. An empty home (the server holds the game itself) or a `404` (an older server without networks) means the given address. The SDK keeps the home on the device together with the given address; a home of another address is dropped. The answer of the given address always replaces the kept home; the kept one is used only while there is no answer (3 seconds at most). A server that does not hold the game answers `421` with `{ "home": "<address>" }`; the SDK moves there and repeats the call once, but only the given address and the current home are heard. If a home cannot be reached, the given address is asked again (at most once in 10 seconds) and the call is repeated once when the game lives somewhere else now. Names on different domains are fine, but a game given over https takes only https addresses, for homes, rooms (`url`) and region probes alike.
 
 ### Content
 
@@ -78,7 +78,7 @@ Texts and remote config the panel published come over HTTP only, with the game k
 
 A module that asks for `websocket` gets its own socket, and the Realtime Database always hears changes on one. Opened at the home of the game: `GET /api/socket?key=<game key>&module=<module or lane>` with `Upgrade: websocket`, version 13. The key is in the address because browsers cannot add headers to a WebSocket. A refusal is an ordinary answer (like 401 `invalid_key`). The socket is `wss` when the server is `https`.
 
-Every message is one JSON text. A call: `{ "id": 7, "method": "data.set", "params": {...}, "token": "..." }` (`token` left out when signed out). The reply has the same id: `{ "id": 7, "reply": { "status": 200, "body": {...}, "protocol": "http", "lane": "..." } }`. `protocol`, `browser` and `lane` mean what the headers mean. The server runs messages of one socket one at a time, in order. A message with `event` is a change the server pushes: `{ "event": "realtime", "path", "value", "deleted", "revision" }`. Client frames are masked (WebSocket standard); the server answers a ping with a pong.
+Every message is one JSON text. A call: `{ "id": 7, "method": "data.set", "params": {...}, "token": "..." }` (`token` left out when signed out). The reply has the same id: `{ "id": 7, "reply": { "status": 200, "body": {...}, "protocol": "http", "lane": "..." } }`. `protocol`, `browser` and `lane` mean what the headers mean. The server runs messages of one socket one at a time, in order. A message with `event` is a change the server pushes: `{ "event": "realtime", "path", "value", "deleted", "revision" }`. Client frames are masked (WebSocket standard); both sides answer a ping with a pong, the SDK also while the game sends nothing: the server pings a quiet socket and closes one it hears nothing from.
 
 Hearing the Realtime Database uses three methods that exist only on an open connection:
 
@@ -104,7 +104,7 @@ Room calls need a signed-in player and always go over HTTP. The room itself is r
 | `rooms.regions` | `{}` | `{ regions: [{ name, probe }], default }` (probe: server to ping, empty is the home, null cannot be pinged) |
 | `rooms.join` | `{ room }` | `{ ticket, url, room, webtransport }` |
 
-A room object is `{ id, template, region, tickRate, players, maxPlayers, closesIn, url, connection }`. Waiting in line means asking `rooms.current` every second until a new room appears; a line that forgot the player (`waiting` false) takes `rooms.match` again. With no region the SDK pings the probes of `rooms.regions` and takes the fastest (`GET /api/network/ping` once to open the connection, then best of three).
+A room object is `{ id, template, region, tickRate, players, maxPlayers, closesIn, url, connection }`. Waiting in line means asking `rooms.current` every second until a new room appears; a line that forgot the player (`waiting` false) takes `rooms.match` again. With no region the SDK pings the probes of the first 32 `rooms.regions` and takes the fastest (`GET /api/network/ping` once to open the connection, then best of three).
 
 The socket of a room: `rooms.join` gives a short-lived ticket. The socket opens `GET /api/socket?ticket=<ticket>` at `url` (or at the home when `url` is empty). First message is `hello`; the room hears join and answers `{ room, players }`. A room speaks JSON in text frames or the binary format in binary frames; the client picks by the frames it sends. In JSON a call is `{ id, type, data }`, the reply `{ id, reply: { status, body } }`. Events:
 
@@ -139,7 +139,7 @@ A value starts with a tag: 0 nil, 1 false, 2 true, 3 int (zigzag varint: `n*2` f
 
 ### Synced objects
 
-In the binary format a player can make objects every client sees the same. `sync.spawn` data: `prefab`, `data` (JSON up to 1 KB), `shape` (`kind` capsule/sphere/box, `radius`, `height`, `size`, `center`), `maxSpeed`, `step`, `skin`, `position`, `rotation`; reply `{ object }`. `sync.despawn` `{ object }` removes an own object. Limits: 8 objects per player, 256 per room. The owner sends a `0x85` move packet every frame (even standing still); the room sends others a snapshot with every object that moved. Events `sync.spawned` (`object`, `owner`, `prefab`, `data`, `position`, `rotation`) and `sync.despawned` (`object`) go to everyone; a client that says hello gets every object.
+In the binary format a player can make objects every client sees the same. `sync.spawn` data: `prefab`, `data` (JSON up to 1 KB), `shape` (`kind` capsule/sphere/box, `radius`, `height`, `size`, `center`), `maxSpeed`, `step`, `skin`, `position`, `rotation`; reply `{ object }`. What the room checks with (shape, speed, step and skin of each `prefab`) is set in the panel for the template of the room; the values a client sends only count on servers up to Ansekai 1.18. `sync.despawn` `{ object }` removes an own object. Limits: 8 objects per player, 256 per room. The owner sends a `0x85` move packet every frame (even standing still); the room sends others a snapshot with every object that moved. Events `sync.spawned` (`object`, `owner`, `prefab`, `data`, `position`, `rotation`) and `sync.despawned` (`object`) go to everyone; a client that says hello gets every object.
 
 Because UDP can lose events: once a second a snapshot is full (every object but the player's own, `total` tells how many in all its parts). A client that got all parts drops objects the room does not have; one that missed a part drops nothing. A client seeing an unknown object in a snapshot asks `sync.list` (at most once a second); a call is asked again until its reply comes. Moves of an older epoch that keep coming 0.5 seconds after a correction (or two round trips) bring the same correction again.
 
@@ -163,7 +163,7 @@ ML-KEM (post-quantum key exchange): a module or template can ask `ml_kem_512`, `
 
 The key may be longer than needed; its first bytes are the key.
 
-A packet is: header (version 1 byte = 1, session id 16 bytes, counter 8 bytes big endian), sealed part (kind 1 byte, id 4 bytes big endian, body), tag 16 bytes. The header is authenticated by the tag but not hidden. The nonce is 12 bytes: `00 00 00 00` + counter for client packets, `01 00 00 00` + counter for server packets. Each side counts from 1; the server refuses a counter it saw, so a resent packet is sealed again with the next counter.
+A packet is: header (version 1 byte = 1, session id 16 bytes, counter 8 bytes big endian), sealed part (kind 1 byte, id 4 bytes big endian, body), tag 16 bytes. The header is authenticated by the tag but not hidden. The nonce is 12 bytes: `00 00 00 00` + counter for client packets, `01 00 00 00` + counter for server packets. Each side counts from 1 and takes a counter once: one it saw, or one 64 or more behind the newest, is dropped, so a resent packet is sealed again with the next counter.
 
 | Kind | Sender | Body |
 | --- | --- | --- |
@@ -200,7 +200,7 @@ Marks exported functions. When `ANSEKAI_SHARED` is defined: on Windows `__declsp
 A handle to one client. The game only holds a pointer. Defined in `capi.cpp` as a wrapper around `std::unique_ptr<Client>`.
 
 #### `ansekai_options` (struct)
-What a client starts with. Fields: `size` (set by init, used for versioning), `url` (server address like `https://ansekai.dev`), `game_key`, `storage_path` (a file for the session and the home; NULL keeps them in memory), `timeout_ms` (one call, default 10000), `threads` (calls that may wait on the network at once, default 3), `ca_pem` (extra trusted roots in PEM), `insecure_tls` (1 skips the certificate check for localhost and 127.x only; other hosts always checked), `sdk` (name of an engine plugin wrapping this SDK, like "godot"; the server refuses it while the game has it off; NULL means "native"). Fill it after `ansekai_options_init` so fields added later keep their defaults.
+What a client starts with. Fields: `size` (set by init, used for versioning), `url` (server address like `https://ansekai.dev`), `game_key`, `storage_path` (a file for the session and the home; NULL keeps them in memory), `timeout_ms` (one call, default 10000), `threads` (calls that may wait on the network at once, default 3), `ca_pem` (extra trusted roots in PEM), `insecure_tls` (1 skips the certificate check for localhost, the addresses 127.x and ::1 only; other hosts always checked), `sdk` (name of an engine plugin wrapping this SDK, like "godot"; the server refuses it while the game has it off; NULL means "native"). Fill it after `ansekai_options_init` so fields added later keep their defaults.
 
 #### `ansekai_result` (struct)
 How a call ended. `request` (the id the call returned), `status` (HTTP status, 0 when no answer), `error` (code or NULL on success), `retry_after` (seconds, with "rate_limited"), `body` (JSON, "null" when none), `protocol` (the connection the module asks for; empty when the current one is right), `body_size` (bytes in body; a file read into memory may hold zeros, so use this and not strlen). Strings live until the callback returns; copy what you need.
@@ -293,7 +293,7 @@ The moment others are drawn at: room time minus `delay` (0.1 when delay is 0 or 
 `ANSEKAI_SHAPE_CAPSULE` = 0, `SPHERE` = 1, `BOX` = 2.
 
 #### `ansekai_sync_options` (struct)
-`size`, `prefab`, `data` (JSON up to 1 KB), `shape`, `radius` (0.4), `height` (1, the straight part of a capsule), `box[3]` (1x1x1), `center[3]` (0), `max_speed` (0 means no speed check), `step` (0.3, stairs this high are not walls), `skin` (0.08), `position[3]`, `rotation[4]` (x, y, z, w). Defaults are set by `ansekai_sync_options_init`.
+`size`, `prefab`, `data` (JSON up to 1 KB), `shape`, `radius` (0.4), `height` (1, the straight part of a capsule), `box[3]` (1x1x1), `center[3]` (0), `max_speed` (0 means no speed check), `step` (0.3, stairs this high are not walls), `skin` (0.08), `position[3]`, `rotation[4]` (x, y, z, w). Defaults are set by `ansekai_sync_options_init`. From `shape` to `skin` the fields only count on servers up to Ansekai 1.18: newer ones check with what the template of the room says for the `prefab`, set in the panel. The SDK keeps sending them for the older servers.
 
 #### `ansekai_sync_options_init`
 Sets those defaults.
@@ -311,7 +311,7 @@ Where an object of another player was at a room time, blended between snapshots;
 Writes everything the code wrote with `ansekai.room.state` as one JSON object into a buffer, like `ansekai_player`.
 
 #### `ansekai_timeline` and its functions
-`ansekai_timeline_create(count, kept_seconds)`, `_destroy`, `_push(time, values)`, `_sample(time, angles, out)`, `_clear`. Snapshots of numbers by room time (x, y, z, turn of another player). A timeline belongs to the thread that uses it; it needs no client. `kept_seconds` of snapshots stay behind the newest (1 when it is 0 or less). Pushing one older than the newest puts it in place. Bit i of `angles` marks number i as an angle in radians that turns the short way around. Sample returns 0 while there is no snapshot.
+`ansekai_timeline_create(count, kept_seconds)`, `_destroy`, `_push(time, values)`, `_sample(time, angles, out)`, `_clear`. Snapshots of numbers by room time (x, y, z, turn of another player). A timeline belongs to the thread that uses it; it needs no client. `kept_seconds` of snapshots stay behind the newest (1 when it is 0 or less). Pushing one older than the newest puts it in place; one with a time or a number that is not finite is left out. Bit i of `angles` marks number i as an angle in radians that turns the short way around. Sample returns 0 while there is no snapshot or when the time is no number.
 
 #### `ansekai_upload`, `ansekai_upload_file`, `ansekai_download`, `ansekai_download_file`
 File storage. Bytes follow the storage module: a WebSocket of their own or a WebTransport stream, HTTPS otherwise. Other storage calls (`storage.list`, `info`, `update`, `delete`, `url`) go through `ansekai_call`. `options` is JSON or NULL: `{"name","access","folder","contentType"}`; with `"id"` the bytes replace that file and its id stays. Upload copies the bytes before returning. Upload_file reads from disk a piece at a time, never whole; the name is the file name unless options say otherwise. Download reads into memory (`body`, `body_size`; `offset` and `length` read a part, length 0 reads to the end). Download_file writes to `path.part` first and moves it to `path` only when all bytes are there; a download broken by the network or stopped by the game keeps `path.part` and `path.part.etag` so the next download to the same path resumes; a changed file starts again. Other failures leave nothing. The body is `{"path","size"}`.
@@ -393,7 +393,7 @@ Calls `Client::content(language, adapt(...))`.
 Needs a template name. Calls `Client::match(template, region, done)`.
 
 #### `ansekai_cancel_match`
-Calls `Client::cancel_matches()`. Not wrapped in try/catch.
+Calls `Client::cancel_matches()`, which only raises a counter.
 
 #### `ansekai_join`
 Needs a room id. Calls `Client::join(id, binary != 0, lambda)`; the lambda builds an `ansekai_room_event` (error NULL when empty) and calls the C callback; a NULL callback makes it a no-op. Returns the handle.
@@ -426,7 +426,7 @@ Calls `Client::leave(room)`.
 Gets the room; NULL when gone. Maps its protocol to one of four static strings (anything else is "websocket").
 
 #### `ansekai_room_time`, `ansekai_room_render_time`, `ansekai_room_ping`
-Time: `server_time()` or 0.0 for a gone room. Render time: `server_time()` minus delay (0.1 if delay is not above 0), 0.0 for a gone room. Ping: `ping()` or -1.0. These three have no try/catch.
+Time: `server_time()` or 0.0 for a gone room. Render time: `server_time()` minus delay (0.1 if delay is not above 0), 0.0 for a gone room. Ping: `ping()` or -1.0.
 
 #### `ansekai_room_state`
 Calls `copy_out(room->state_json(), buffer, size)`, 0 for a gone room.
@@ -459,10 +459,10 @@ Both call `Client::cancel(request)`; they are the same.
 Wraps `ansekai::Timeline`.
 
 #### `ansekai_timeline_create`, `_destroy`, `_push`, `_sample`, `_clear`
-Create refuses count 0 and catches exceptions. Destroy deletes. Push and sample refuse NULL arguments; sample returns 1 or 0. Clear empties it. Only create has a try/catch; push, sample and clear do not. No thread safety: one thread per timeline.
+Create refuses count 0 and catches exceptions. Destroy deletes. Push and sample refuse NULL arguments; sample returns 1 or 0. Clear empties it. No thread safety: one thread per timeline.
 
 #### `ansekai_on_assigned`
-Sets or clears the assigned-room listener on `Client::on_assigned`. The lambda passes the room JSON string to the C callback. This function has no try/catch. In `Client` the poll only asks while a player token exists, and the listener does not fire again for the same room id it last reported.
+Sets or clears the assigned-room listener on `Client::on_assigned`. The lambda passes the room JSON string to the C callback. In `Client` the poll only asks while a player token exists, and the listener does not fire again for the same room id it last reported.
 
 ## Settings, constants and limits
 
@@ -470,7 +470,7 @@ Sets or clears the assigned-room listener on `Client::on_assigned`. The lambda p
 | --- | --- | --- |
 | `timeout_ms` default | 10000 | time for one call |
 | `threads` default | 3 | calls that may wait on the network at once (a match wait holds one) |
-| `insecure_tls` | 1 or 0 | skips cert check only for localhost and 127.x |
+| `insecure_tls` | 1 or 0 | skips cert check only for localhost, 127.x and ::1 |
 | sync defaults | radius 0.4, height 1, box 1x1x1, step 0.3, skin 0.08, rotation (0,0,0,1) | set by `ansekai_sync_options_init` |
 | `ansekai_on_assigned` poll | 2 seconds | how often the client asks for an assigned room |
 | Realtime ping | 20 s | WebSocket revision check |
@@ -495,7 +495,7 @@ Sets or clears the assigned-room listener on `Client::on_assigned`. The lambda p
 - A return of 0 from a call means no callback will ever come. Do not wait for it.
 - `ansekai_cancel` runs the callback with "aborted" (still through poll). A call already on the network may have run on the server.
 - `ansekai_call` picks the session role by method name. A new auth-like method that changes the session must be added there, or the session will not be saved.
-- Several functions have no try/catch (`ansekai_cancel_match`, `ansekai_on_assigned`, `ansekai_room_time`, `ansekai_room_render_time`, `ansekai_room_ping`, `ansekai_cancel`, `ansekai_cancel_transfer`, `ansekai_transfer_progress`); an exception from `Client` there would escape into C. Check `Client` before relying on it (unclear: whether those `Client` methods can throw).
+- No exception may cross into C. Every function whose work can throw runs inside `guarded(otherwise, work)` or its own try/catch and gives what it gives for a client that is gone.
 - `ansekai_room_send` with a NULL message sends JSON `null` (parsed treats NULL as `null`), it is not refused.
 - `ansekai_destroy` while a callback is running on another thread is the game's mistake: poll and destroy belong to the same thread.
 - `ansekai_player` and `ansekai_room_state` return the size needed, including the zero. A return bigger than `size` means the text was cut.

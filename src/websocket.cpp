@@ -1,5 +1,7 @@
 #include "websocket.hpp"
 
+#include "fields.hpp"
+
 #include <mbedtls/base64.h>
 #include <mbedtls/sha1.h>
 
@@ -132,9 +134,9 @@ bool Socket::open(const http::Url &url, const std::string &target, std::string &
     if (head.rfind("HTTP/1.1 101", 0) != 0)
     {
         auto body = buffer_.find('{');
-        json answer = body == std::string::npos ? json() : json::parse(buffer_.substr(body), nullptr, false);
 
-        error = answer.is_object() && answer.contains("error") && answer["error"].is_string() ? answer["error"].get<std::string>() : "network_error";
+        error = body == std::string::npos ? "" : text_of(read_json(buffer_.substr(body)), "error");
+        error = error.empty() ? "network_error" : error;
         return false;
     }
 
@@ -349,10 +351,12 @@ bool Socket::send_bytes(const std::string &bytes)
 void Socket::read()
 {
     bool broke = false;
+    bool first = true;
 
     while (!stopping_ && !broke)
     {
-        int ready = socket_.readable(kListenMs);
+        // What came together with the answer to the upgrade is read already, the socket doesn't show it anymore
+        int ready = std::exchange(first, false) ? 1 : socket_.readable(kListenMs);
 
         if (ready < 0)
         {
@@ -385,7 +389,7 @@ void Socket::read()
             }
         }
 
-        if (!frames())
+        if (!hear())
         {
             broke = true;
         }
@@ -402,6 +406,30 @@ void Socket::read()
     if (lost_)
     {
         lost_();
+    }
+}
+
+// A message that isn't what it should be is dropped, the ones after it still count, false like frames
+bool Socket::hear()
+{
+    while (true)
+    {
+        std::size_t before = buffer_.size();
+
+        try
+        {
+            return frames();
+        }
+        catch (const std::exception &)
+        {
+            message_.clear();
+        }
+
+        // Its frame is out of the buffer already, one that couldn't even be taken out would come back forever
+        if (buffer_.size() == before)
+        {
+            return false;
+        }
     }
 }
 
@@ -517,7 +545,7 @@ bool Socket::frames()
 // A reply goes to the call that waits for it, anything with an event is a change
 void Socket::take(const std::string &text)
 {
-    json message = json::parse(text, nullptr, false);
+    json message = read_json(text);
 
     if (!message.is_object())
     {

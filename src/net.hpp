@@ -76,6 +76,9 @@ namespace ansekai::net
         std::intptr_t handle_ = -1;
     };
 
+    // Is a host this machine: localhost, an address in 127.0.0.0/8 or ::1, a name that only starts like one is not
+    bool loopback(const std::string &host);
+
     // Prepare the sockets of the platform once for the process, only Windows needs it
     void start();
 } // namespace ansekai::net

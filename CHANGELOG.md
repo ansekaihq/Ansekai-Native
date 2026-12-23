@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased
+
+- Security: the home of a game is kept with the address it belongs to and is asked for again at every start, so a wrong one doesn't stay. While that address can't be reached the kept home is used, after 3 seconds at most. A home that an older version kept is asked for once more.
+- Security: a game given over HTTPS goes only to HTTPS addresses for its rooms and for the pings of the regions too. A join that names another one fails with `invalid_url`. Addresses with a space, a line end, a user or a query in them are none.
+- Security: a server that agreed on X25519MLKEM768 once is never taken without it again, the session file remembers it by host and port.
+- Security: a certificate made only for clients isn't taken as the one of a server, and `insecure_tls` counts for `localhost`, the addresses in 127.x and `::1`, not for names that begin like them.
+- Security: a TCP or UDP link takes every packet of the server once, one sent again is dropped.
+- Security: the session file is always written as a new file with a name of its own, never through a link that waits beside it. The parts of a download aren't written through a link either.
+- Answers and packets of the wrong shape, with sizes that can't be, times that are no number or JSON without an end, end their call with an error or are left out, they don't end the game anymore. A text of the game that isn't UTF-8 gives `invalid_json`.
+- Sync: the shape, the speed, the step and the skin a room checks with come from its template in the panel on servers after Ansekai 1.18. The options of `ansekai_sync_spawn` only count on older ones.
+- Matching without a region pings at most 32 regions and waits 3 seconds for each at most.
+- Tests: `ansekai_test_wire`, `ansekai_test_http`, `ansekai_test_roads` and `ansekai_test_client` check the library from inside against a small server of their own, CI runs them.
+- Build: nlohmann/json is checked by its hash and the actions of the workflow are named by their commit.
+
 ## 1.4.0
 
 - Objects of the world: a world may have objects the room moves, like a ball or a door, they come with `ANSEKAI_ROOM_SYNC_SPAWNED` and their `key`. `ANSEKAI_ROOM_SYNC_AUTHORITY` says who holds one: a player that touches a ball holds it, its client moves it with `ansekai_sync_move` until the room gives it back to the server, then draws it with `ansekai_sync_sample` again.

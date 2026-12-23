@@ -88,7 +88,8 @@ What all TLS connections of one client share: trusted roots and random numbers. 
 - `timeout_ms()`: the timeout.
 - `take_ticket(server)`: removes and returns a stored TLS session ticket for "host and port" (empty string when none). Each ticket is used once. Called from `pico.cpp` and `webtransport.cpp` via `pico::remember`.
 - `keep_ticket(server, ticket, lifetime)`: stores a ticket the server gave, with a lifetime in seconds. Called from the picotls ticket callback in `pico.cpp`.
-- Private: `entropy_`, `random_`, `roots_`, `config_`, `error_`, `insecure_`, `timeout_ms_`, an inner `Ticket` struct (data and expiry time), and `tickets_` guarded by `tickets_mutex_` (both `mutable`, so the const methods can change them). Tickets are shared between threads, so the mutex matters.
+- `remember_hybrid(known, changed)`, `knows_hybrid(server)`, `accept_group(server, host, hybrid)`: the servers that agreed on X25519MLKEM768 once and are never taken without it again, see part 4.
+- Private: `entropy_`, `random_`, `roots_`, `config_`, `error_`, `insecure_`, `timeout_ms_`, an inner `Ticket` struct (data and expiry time), and `tickets_` guarded by `tickets_mutex_` (both `mutable`, so the const methods can change them), and `hybrid_` with `hybrid_changed_` guarded by `hybrid_mutex_`. Tickets are shared between threads, so the mutex matters.
 
 #### `class Session`
 
@@ -96,7 +97,7 @@ One TLS connection over a `net::Socket`. Not copyable.
 
 - `Session(config, socket)`: holds references. The `Config` and the `Socket` must outlive the session.
 - `~Session()`.
-- `handshake(host, port, error)`: negotiates keys and checks that the certificate belongs to the host. Tries TLS 1.3 (picotls) first; on a server that only speaks TLS 1.2 it uses `classic_handshake`. `port` is used to find a stored ticket for the same server. Returns false with an error code in `error`.
+- `handshake(host, port, error)`: negotiates keys and checks that the certificate belongs to the host. Tries TLS 1.3 (picotls) first; on a server that only speaks TLS 1.2, and is not known for the hybrid, it uses `classic_handshake`. `port` is used to find a stored ticket for the same server. Returns false with an error code in `error`.
 - `stop_waiting()`: from now on a read never blocks; it returns `net::kTimeout` when nothing is there. Needed because another thread (the reader thread) polls the socket and only reads when data is ready. `ws::Socket::open` calls this after the upgrade.
 - `send(data, size)`: returns a count or a negative result.
 - `receive(data, size)`: a byte count, or one of the `net` result codes (`kTimeout`, closed, failed).
@@ -212,7 +213,10 @@ Locks `io_`, sends through TLS if there is a session, else through the plain soc
 
 #### `Socket::read()`
 
-The reader thread. Loop while not stopping and not broken: `socket_.readable(kListenMs)` waits for data without holding the lock (so other threads can still write). Negative is a break; zero loops. When ready, under `io_` it reads everything available in 16 KB chunks (TLS may hold more than the socket shows, so it loops until `net::kTimeout`; any other non-positive result means the connection broke). Then `frames()`; false means break. On leaving, if the stop was requested by us, it just returns. Otherwise: `alive_ = false`, `fail_waiting()`, and the `lost_` callback.
+The reader thread. Loop while not stopping and not broken: `socket_.readable(kListenMs)` waits for data without holding the lock (so other threads can still write). Negative is a break; zero loops. When ready, under `io_` it reads everything available in 16 KB chunks (TLS may hold more than the socket shows, so it loops until `net::kTimeout`; any other non-positive result means the connection broke). The first round reads without waiting, since frames may have come together with the answer to the upgrade. Then `hear()`; false means break. A quiet game needs nothing for the pings of the server: this thread answers them. On leaving, if the stop was requested by us, it just returns. Otherwise: `alive_ = false`, `fail_waiting()`, and the `lost_` callback.
+
+#### `Socket::hear()`
+Calls `frames()`. An exception from a message or its callback drops that message and goes on with the frames behind it. Only the reader thread uses it: a socket of a file calls `frames()` itself, there a lost message would be a hole in the file, so the exception ends the call.
 
 #### `Socket::frames()`
 
@@ -285,7 +289,7 @@ File-level constants: see the table below.
 
 #### `now_ns()`, `random_bytes()` (anonymous namespace)
 
-`now_ns` returns steady-clock nanoseconds as `ngtcp2_tstamp`. `random_bytes` fills a buffer with `psa_generate_random` (the return value is ignored). Both are used all over QUIC callbacks.
+`now_ns` returns steady-clock nanoseconds as `ngtcp2_tstamp`. `random_bytes` fills a buffer with `psa_generate_random` and returns false when that fails; connection ids and reset tokens then end the connection. Both are used all over QUIC callbacks.
 
 #### `put_varint(out, value)`
 
@@ -378,7 +382,7 @@ The reader thread. Every loop: compute how long to sleep (until the QUIC timer, 
 
 #### `Transport::deliver()`
 
-Under `listen_mutex_`; does nothing until `listen` ran ("it waits for listen"). Swaps out `state.arrived` under the state mutex, then calls the callbacks outside it: a packet whose first byte is 0x80 or more goes to `bytes_`; everything else is JSON text and goes to `take`. Calling callbacks outside the state lock avoids deadlocks when a callback calls `send`.
+Under `listen_mutex_`; does nothing until `listen` ran ("it waits for listen"). Swaps out `state.arrived` under the state mutex, then calls the callbacks outside it: a packet whose first byte is 0x80 or more goes to `bytes_`; everything else is JSON text and goes to `take`. An exception drops that packet only. Calling callbacks outside the state lock avoids deadlocks when a callback calls `send`.
 
 #### `Transport::listen(push, lost, bytes)`
 
@@ -459,7 +463,7 @@ Edge: the order of map keys is nlohmann's iteration order (sorted). A float that
 #### `Reader`
 
 Reads from a string by reference (`explicit Reader(const std::string &bytes)`); the string must outlive the reader.
-- `need(size)`: throws `Broken` when fewer bytes remain.
+- `need(size)`: throws `Broken` when fewer bytes remain, whatever number `size` is.
 - `byte()`, `f32()`, `f64()`: read with `need`.
 - `varint()`: up to 10 bytes (shift below 64); more is `Broken`.
 - `text()`: reads the length, `need`s it, copies the bytes.
@@ -514,7 +518,7 @@ Who uses it: `rooms.cpp` builds `kCall`, `kInput`, `kMove`, `kPong`, `kAck` pack
 - The file protocols differ: WebSocket sends the head as a text frame; WebTransport frames the head with a varint length after a zero byte.
 - `Config::insecure` only works for a server on this machine; a home elsewhere is always verified.
 - `tls::start()` must run once per process before TLS use.
-- `psa_generate_random` results are not checked in `random_bytes`; PSA is initialized by `tls::start()` in `tls.cpp` (it calls `psa_crypto_init` once), which the `tls::Config` constructor runs. So a `Config` must exist before a `Transport` is used.
+- PSA is initialized by `tls::start()` in `tls.cpp` (it calls `psa_crypto_init` once), which the `tls::Config` constructor runs. So a `Config` must exist before a `Transport` is used.
 - The comment on `Config::roots` says certificate checks outside Mbed TLS use it; `pico::Verifier` is in `pico.cpp` (another part).
 
 ## How to change it

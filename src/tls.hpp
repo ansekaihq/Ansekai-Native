@@ -9,9 +9,11 @@
 
 #include <chrono>
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <string>
 
 namespace ansekai::tls
@@ -44,6 +46,14 @@ namespace ansekai::tls
         std::string take_ticket(const std::string &server) const;
         void keep_ticket(const std::string &server, std::string ticket, uint32_t lifetime) const;
 
+        // A server that agreed on X25519MLKEM768 once is never taken without it again, by host and port like the tickets
+        // The ones known from earlier runs, and who keeps the list when a new one joins it
+        void remember_hybrid(std::set<std::string> known, std::function<void(const std::set<std::string> &)> changed);
+        bool knows_hybrid(const std::string &server) const;
+
+        // What a connection agreed on, false when this server gave more before
+        bool accept_group(const std::string &server, const std::string &host, bool hybrid) const;
+
     private:
         mbedtls_entropy_context entropy_;
         mbedtls_ctr_drbg_context random_;
@@ -61,10 +71,14 @@ namespace ansekai::tls
 
         mutable std::map<std::string, Ticket> tickets_;
         mutable std::mutex tickets_mutex_;
+
+        mutable std::set<std::string> hybrid_;
+        std::function<void(const std::set<std::string> &)> hybrid_changed_;
+        mutable std::mutex hybrid_mutex_;
     };
 
     // One TLS connection over a socket: TLS 1.3 of picotls with X25519MLKEM768 first, so the key stays safe from a quantum computer later
-    // A server that only speaks TLS 1.2 is reached again with Mbed TLS
+    // A server that only speaks TLS 1.2 is reached again with Mbed TLS, unless it spoke TLS 1.3 with the hybrid before
     class Session
     {
     public:

@@ -98,6 +98,9 @@ Her şeyi yazar ya da başarısız olur. `::send` etrafında bir döngü, POSIX'
 #### `Socket::readable(timeout_ms)`
 Okunacak bir şey için bekler. 1 = hazır, 0 = süre bitti, -1 = bozuldu ya da açık değil. Okumaz. `Link::read`, `websocket.cpp` ve `websocket_file.cpp` okuyucu döngüleri kullanır.
 
+#### `loopback(host)`
+Bir host bu makine mi: `localhost`, 127.0.0.0/8 içindeki bir adres ya da `::1` (köşeli parantezli de olur). Adresi ayrıştırır, bu yüzden yalnızca öyle başlayan bir ad sayılmaz. `Config::insecure` bunu sorar.
+
 #### `Datagram::~Datagram()`
 `close()` çağırır.
 
@@ -132,7 +135,7 @@ Bir sunucunun nerede olduğu. Alanlar: `secure` (https), `host`, `port`, `base` 
 Belleğe sığdırılamayacak kadar büyük bir gövde. `size`, `read(buffer, max)` (konan bayt sayısı, bozulduysa 0'ın altı), `rewind()` (başa dön, yeniden gönderilen bir çağrı için).
 
 #### `struct Request`
-`method` (yorumda GET veya POST, kod her metni gönderir), `path` (`/api/data/set` gibi), `headers` (ad ve değer listesi), `body`, `source` (ayarlıysa `body` yerine gönderilir), `sink` (2xx cevabının gövdesini bellek yerine parça parça alır; durdurmak için false döndür), `reset` (sink'in aldığını bırak, yeniden giden bir çağrı için; (belirsiz: `http.cpp` içinde çağrılmıyor, çağıranlar kullanır)), `progress(done, total)` (`aborted` ile durmak için false döndür).
+`method` (yorumda GET veya POST, kod her metni gönderir), `path` (`/api/data/set` gibi), `headers` (ad ve değer listesi), `body`, `source` (ayarlıysa `body` yerine gönderilir), `sink` (2xx cevabının gövdesini bellek yerine parça parça alır; durdurmak için false döndür), `reset` (sink'in aldığını bırak, yeniden giden bir çağrı için; (belirsiz: `http.cpp` içinde çağrılmıyor, çağıranlar kullanır)), `progress(done, total)` (`aborted` ile durmak için false döndür), `timeout_ms` (havuzunkinden daha kısa bir bekleme, 0 havuzunkini kullanır).
 
 #### `struct Response`
 `status` (okunana kadar 0), `headers` (adlar küçük harfle), `body` ve `header(name)`.
@@ -153,15 +156,15 @@ Bir sunucuya tek bağlantı, düz veya TLS. Alanlar: `socket`, `session` (https 
 - `send(data)`: TLS oturumu veya soket üzerinden; sayıyı ya da negatif bir sonuç döndürür.
 - `more(error)`: `buffer`'a 16 KiB'a kadar okur. Bitişte false; `error`, `kTimeout` için `timeout`, yoksa `network_error`.
 - `fill(size, error)`: `buffer`'da en az `size` bayt olana kadar okur.
-- `line(out, error)`: CRLF'ye kadar okur ve onu siler. Tampon CRLF olmadan `kMaxHead`'i geçerse başarısız olur.
+- `line(out, error)`: CRLF'ye kadar okur ve onu siler. Tampon CRLF olmadan `kMaxHead`'i geçerse `network_error` verir.
 - `stream(request, error)`: `Source` gövdesini 64 KiB'a kadar parçalarla gönderir. Kaynak 0 veya daha azı verirse `read_failed`, gönderim başarısız olursa `network_error`, `progress` dur derse `aborted`.
 - `take(...)`: gövde baytlarını sink'e verir (sink'li 2xx cevabı) ya da `response.body`'ye ekler. Sink false döndürürse `write_failed`. `progress`'li bir GET için onu (done, total) ile çağırır; false `aborted` demektir.
 - `sinking(request, response)` (static): sink'li bir istek varsa ve durum 200 ile 299 arasındaysa true. Yani bir hata cevabı her zaman belleğe düşer, asla dosyaya değil.
-- `read(response, keep, error, request)`: bir cevap okur. `HTTP/1.` ile başlayan ve en az 12 karakterlik bir durum satırı ister; kod, 9. konumdan itibaren üç karakterdir. `keep`, HTTP/1.1 için true, 1.0 için false başlar, sonra `Connection` başlığı (`close` veya `keep-alive`) bunu geçersiz kılar. Başlıklar küçük harfli adlarla saklanır. Gövde: `Transfer-Encoding: chunked` `chunked`'a gider; sink'li bir `Content-Length`, hepsini bellekte tutmadan sink'e akıtır; sink'siz bir `Content-Length` en fazla `kMaxBody` olmalıdır ve bütün olarak okunur; uzunluk yoksa gövde, sunucu kapatana kadar her şeydir (`keep` false; orada zaman aşımı bir hatadır, kapanma sondur; üst sınır yalnızca okumalar arasında denetlenir). Hatalar: kötü durum satırı veya uzunluk için `network_error`, `more`'dan `timeout`.
-- `chunked(response, error, request)`: parça (chunk) boyutlarını onaltılık okur (`;extension` kısmı kesilir), (sink yokken) bellek gövdesinin `kMaxBody` içinde kaldığını denetler, her parçayı ve CRLF'sini okur, sonra 0 parçasından sonraki trailer'ları atlar.
+- `read(response, keep, error, request)`: bir cevap okur. `HTTP/1.` ile başlayan ve en az 12 karakterlik bir durum satırı ister; kod, 9. konumdan itibaren üç karakterdir. `keep`, HTTP/1.1 için true, 1.0 için false başlar, sonra `Connection` başlığı (`close` veya `keep-alive`) bunu geçersiz kılar. Başlıklar küçük harfli adlarla saklanır, hepsi birlikte en çok `kMaxHead` tutabilir. Gövde: `Transfer-Encoding: chunked` `chunked`'a gider; sink'li bir `Content-Length`, hepsini bellekte tutmadan sink'e akıtır; sink'siz bir `Content-Length` en fazla `kMaxBody` olmalıdır ve bütün olarak okunur; uzunluk yoksa gövde, sunucu kapatana kadar her şeydir (`keep` false; orada zaman aşımı bir hatadır, kapanma sondur; üst sınır yalnızca okumalar arasında denetlenir). Hatalar: kötü durum satırı veya uzunluk için `network_error`, `more`'dan `timeout`.
+- `chunked(response, error, request)`: parça (chunk) boyutlarını onaltılık okur (`;extension` kısmı kesilir). Bir boyut herhangi bir sayı olabilir, bu yüzden (sink yokken) ona bir şey eklenmeden önce `kMaxBody` içinde kalan yerle karşılaştırılır. Bir parçanın baytları geldikçe ilerler, parça asla bütün olarak tutulmaz, ardındaki CRLF de orada olmalıdır. 0 parçasından sonraki trailer'lar en çok `kMaxHead` kadar atlanır.
 
 #### `Url::parse(text)`
-Yalnızca `https://` veya `http://` kabul eder. İlk `/`'ten sonraki kısım `base` olur (sondaki eğik çizgiler silinir). Otorite (authority) host ve porta ayrılır; `[köşeli parantez]` içindeki IPv6 adresi desteklenir. Varsayılan port 443 veya 80; verilen port 1 ile 65535 arası bir sayı olmalıdır. Başka bir şema, boş host, eksik `]` ya da kötü port için `nullopt` döndürür. Örnek: `https://ansekai.dev:8443/game/` secure, host `ansekai.dev`, port 8443, base `/game` verir. Çağıranlar: `client.cpp` içindeki `Client` (seçenekler URL'si, kayıtlı home, bir `home` adlandıran cevaplar).
+Yalnızca `https://` veya `http://` kabul eder. İlk `/`'ten sonraki kısım `base` olur (sondaki eğik çizgiler silinir). Otorite (authority) host ve porta ayrılır; `[köşeli parantez]` içindeki IPv6 adresi desteklenir. Varsayılan port 443 veya 80; verilen port 1 ile 65535 arası bir sayı olmalıdır. Başka bir şema, boş host, eksik `]`, kötü port, herhangi bir yerdeki boşluk ya da kontrol karakteri ve bir kullanıcı (`@`), sorgu ya da çapa için `nullopt` döndürür: adres, bir isteğin satırlarına olduğu gibi girer. Örnek: `https://ansekai.dev:8443/game/` secure, host `ansekai.dev`, port 8443, base `/game` verir. Çağıranlar: `client.cpp` içindeki `Client` (seçenekler URL'si ve bir sunucunun adlandırdığı her adres için `address_of`).
 
 #### `Url::text()`
 Adresi geri yazar: şema, host (iki nokta içeriyorsa köşeli parantezli IPv6), port yalnızca varsayılan olmadığında, sonra `base`. Bu string aynı zamanda bağlantı havuzunun anahtarıdır.
@@ -173,7 +176,7 @@ Küçük harfli bir adı arar; yoksa boş metin. Çağıran adı zaten küçük 
 Referansları saklar; yıkıcı varsayılandır (açık bağlantılar onunla kapanır).
 
 #### `Pool::send(url, request, error)`
-Başlığı (head) oluşturur: `METHOD base+path HTTP/1.1`, `Host` (varsayılan değilse portla), `Connection: keep-alive`, `Accept: application/json`, sonra istek başlıkları; GET olmayan isteklere ayrıca `Content-Length` eklenir (kaynak boyutu veya gövde boyutu). Anahtar `url.text()`'tir.
+Başlığı (head) oluşturur: `METHOD base+path HTTP/1.1`, `Host` (varsayılan değilse portla), `Connection: keep-alive`, `Accept: application/json`, sonra istek başlıkları; GET olmayan isteklere ayrıca `Content-Length` eklenir (kaynak boyutu veya gövde boyutu). Adında ya da değerinde kontrol karakteri olan bir başlık, hiçbir şey gönderilmeden çağrıyı `invalid_request` ile bitirir. Anahtar `url.text()`'tir.
 
 En fazla iki kez dener:
 1. Havuzdaki bağlantıyı alır ya da bir tane yapar: zaman aşımıyla `Socket::connect` ve https için bir `tls::Session` ve `handshake`. Başarısızlık onu siler ve `error` ile `nullopt` döndürür.
@@ -228,11 +231,14 @@ Sunucunun bir bağlantı için verdiği: `id` (16 ham bayt), `key` (ham baytlar,
 #### `session_of(answer, error)` ve `supported(cipher)`
 `link.cpp` başlığı altında açıklanır.
 
+#### `class Window`
+Sunucunun daha önce gelmiş paketleri. `take(counter)` her sayaç için bir kez true döndürür: daha yüksek bir sayaç pencereyi ilerletir, en yeninin en çok 63 gerisindeki bir sayaç `seen_` içindeki biti hâlâ boşsa sayılır (UDP paketleri geç getirebilir), geri kalan her şey false'tur.
+
 #### `class Sealer`
 Mühürlemenin bir yönü (bağlantının iki tanesi vardır: `sending_` ve `receiving_`). Kurucu `(cipher, key)`, yıkıcı, kopyalanamaz. `seal(nonce, header, text, out)` ve `open(nonce, header, sealed, tag, out)`. Başlık (header) denetlenir ama gizlenmez; etiket (tag) metnin ardından gelir. Özel: bir `Mode` enum'u (`Chacha`, `Gcm`, `Siv`), saklanan `key_` (yalnızca SIV için tutulur, çünkü SIV her mesaj için anahtar türetir), bir Mbed ChaCha-Poly bağlamı, bir Mbed GCM bağlamı ve bir mutex.
 
 #### `class Link : public Road`
-Bir sunucuya TCP veya UDP yolu. Türler: `Push` (bir sunucu push'unun gövdesiyle çağrılır: JSON metni, ya da ilk bayt 0x80 veya daha büyükse bir oda paketi) ve `Lost` (argümansız çağrılır). Genel metotlar: `open`, `listen`, `protocol`, `alive`, `call`, `fits`, `close`, `request`, `post`, `shutdown`, `stale`. Özel: `seal`, `write`, `read`, `take`. Özel veri: `udp_`, `session_`, `timeout_ms_`, `tcp_`, `datagram_`, iki sealer, atomik `counter_`, `alive_`, `stopping_`, `last_used_`, `write_mutex_`, okuyucu iş parçacığı, iki geri çağrı (callback) ve bekleyen çağrılar için bir mutex, bir koşul değişkeni `answered_`, bir `replies_` haritası (id'den isteğe bağlı gövdeye) ve `next_id_` (1'den başlar). Kopyalanamaz.
+Bir sunucuya TCP veya UDP yolu. Türler: `Push` (bir sunucu push'unun gövdesiyle çağrılır: JSON metni, ya da ilk bayt 0x80 veya daha büyükse bir oda paketi) ve `Lost` (argümansız çağrılır). Genel metotlar: `open`, `listen`, `protocol`, `alive`, `call`, `fits`, `close`, `request`, `post`, `shutdown`, `stale`. Özel: `seal`, `write`, `read`, `take`. Özel veri: `udp_`, `session_`, `timeout_ms_`, `tcp_`, `datagram_`, iki sealer, okuyucunun `window_`'u, atomik `counter_`, `alive_`, `stopping_`, `last_used_`, `write_mutex_`, okuyucu iş parçacığı, iki geri çağrı (callback) ve bekleyen çağrılar için bir mutex, bir koşul değişkeni `answered_`, bir `replies_` haritası (id'den isteğe bağlı gövdeye) ve `next_id_` (1'den başlar). Kopyalanamaz.
 
 ### `src/link.cpp` — Self paketlerini mühürleme, gönderme ve okuma
 
@@ -313,10 +319,10 @@ Beklemeden gönderir (UDP kaybedebilir). Sığmazsa ya da yazma başarısız olu
 `shutdown` çağırır, sonra okuyucu iş parçacığını join eder (okuyucunun kendisinden çağrılırsa detach eder), sonra iki soketi de kapatır. İki kez çağırmak güvenlidir.
 
 #### `Link::read()` (özel, okuyucu iş parçacığı)
-UDP: 64 KiB'lık bir tampona 200 ms süreli `Datagram::receive`, her paket `take`'e gider; `kFailed` veya `kClosed` döngüyü bitirir. TCP: `readable(200)`, bir `receive`, bir tampona ekleme, sonra çerçeveleri kesme: 4 baytlık bir boyut (`kMaxIncoming`'den büyükse bağlantıyı durdurur), tüm çerçeveyi bekle, `take`. Döngüden sonra: `alive_` temizlenir; bekleyenler uyandırılır; bağlantı canlıydıysa ve durması söylenmediyse `lost_` çağrılır. İstemcinin kapattığı bir bağlantı kayıp olarak bildirilmez.
+UDP: 64 KiB'lık bir tampona 200 ms süreli `Datagram::receive`, her paket `take`'e gider; `kFailed` veya `kClosed` döngüyü bitirir. TCP: `readable(200)`, bir `receive`, bir tampona ekleme, sonra çerçeveleri kesme: 4 baytlık bir boyut (`kMaxIncoming`'den büyükse bağlantı kayıp olarak biter), tüm çerçeveyi bekle, `take`. `take`'ten ya da geri çağrıdan gelen bir istisna yalnızca o paketi düşürür. Döngüden sonra: `alive_` temizlenir; bekleyenler uyandırılır; bağlantı canlıydıysa ve durması söylenmediyse `lost_` çağrılır. İstemcinin kapattığı bir bağlantı kayıp olarak bildirilmez.
 
 #### `Link::take(packet)` (özel)
-Çok kısa olan ya da yanlış sürüm baytlı olan ya da etiketi tutmayan bir paketi sessizce atar (UDP paketini herkes gönderebilir). Nonce, `kFromServer` + 3 sıfır bayt + başlıktaki 8 sayaç baytıdır. Açtıktan sonra `last_used_`'ı günceller. Tür `kPush`: gövdeyle `push_`'u çağırır. Tür `kProbe`: sunucu, cihaz ağ değiştirdikten sonra (Wi-Fi'dan mobile) yeni bir adresi doğrulayabilsin diye aynı gövdeyle `kProbeBack` (id 0) olarak hemen cevap verir. Tür `kResponse`: bekleyen yuvayı id ile bulur, gövdeyi saklar ve bekleyenleri uyandırır; bilinmeyen bir id yok sayılır. Diğer türler yok sayılır. Not: alma tarafı sunucu sayaçlarının yükseldiğini denetlemez (belirsiz: bu dosyada böyle bir denetim yok).
+Çok kısa olan ya da yanlış sürüm baytlı olan ya da etiketi tutmayan bir paketi sessizce atar (UDP paketini herkes gönderebilir). Nonce, `kFromServer` + 3 sıfır bayt + başlıktaki 8 sayaç baytıdır. Bundan sonra `last_used_`'ı günceller. Tür `kPush`: gövdeyle `push_`'u çağırır. Tür `kProbe`: sunucu, cihaz ağ değiştirdikten sonra (Wi-Fi'dan mobile) yeni bir adresi doğrulayabilsin diye aynı gövdeyle `kProbeBack` (id 0) olarak hemen cevap verir. Tür `kResponse`: bekleyen yuvayı id ile bulur, gövdeyi saklar ve bekleyenleri uyandırır; bilinmeyen bir id yok sayılır. Diğer türler yok sayılır. Açılan bir paketin sayacı önce `Window::take`'ten geçer, daha önce gelmiş bir paket etiketi yanlış olan gibi atılır.
 
 ### `src/pico.hpp` — picotls yapıştırıcı arayüzü
 
@@ -342,7 +348,7 @@ SDK'nın kabul ettiği imza algoritmaları: `0x0403`, `0x0503`, `0x0603` (P-256/
 picotls onu el sıkışma (handshake) verisi ve imzayla çağırır. Özetleme algoritmasını (hash) algoritmadan seçer, `data`'yı özetler, sonra imzayı yaprak (leaf) sertifikanın anahtarıyla denetler: `0x08xx` için RSA-PSS (RSA anahtarı gerekir; tuz uzunluğu herhangi), aksi halde ECDSA (ECDSA yapabilen bir anahtar gerekir). 0 veya `PTLS_ALERT_DECRYPT_ERROR` döndürür. Veri olmadan çağrılsa bile sertifika zincirini her zaman serbest bırakır (`context`, `verify_certificate` içinde ayrılmıştı).
 
 #### `verify_certificate(self, ..., certificates, count)` (özel)
-Sunucunun gönderdiği DER sertifikalarını bir `mbedtls_x509_crt` zincirine ayrıştırır. Ayrıştırma başarısız olursa ya da (`Config::insecure(host)` false iken) host adıyla `Config::roots()`'a karşı `mbedtls_x509_crt_verify` başarısız olursa `PTLS_ALERT_BAD_CERTIFICATE` döndürür. Başarıda `verify_signature`'ı ve zinciri picotls'a verir. Host denetimi adlar ve IP adresleri için çalışır (sertifikanın adreslerine karşı). Güvensiz (insecure) yerel host'larda, ayrıştırılabilmesi dışında zincir hakkında hiçbir şey denetlenmez.
+Sunucunun gönderdiği DER sertifikalarını bir `mbedtls_x509_crt` zincirine ayrıştırır. Ayrıştırma başarısız olursa ya da (`Config::insecure(host)` false iken) host adıyla `Config::roots()`'a karşı `mbedtls_x509_crt_verify` başarısız olursa `PTLS_ALERT_BAD_CERTIFICATE` döndürür. Aynı yardımcı (`vouched`) imzalayan bir sunucu için yapılmış bir sertifika ister: anahtar kullanımı yazıyorsa `digitalSignature`, genişletilmiş anahtar kullanımı yazıyorsa `serverAuth`. Başarıda `verify_signature`'ı ve zinciri picotls'a verir. Host denetimi adlar ve IP adresleri için çalışır (sertifikanın adreslerine karşı). Güvensiz (insecure) yerel host'larda, ayrıştırılabilmesi dışında zincir hakkında hiçbir şey denetlenmez.
 
 #### `struct Hybrid` (özel)
 Süren bir X25519MLKEM768 anahtar değişimi: `super` (picotls bağlamı, ilk), `mlkem` (bir `ansekai::kem::Pair`), `x25519` (`ptls_mbedtls_x25519`'dan bir picotls X25519 bağlamı), `pubkey` (anahtar payı: ML-KEM açık anahtarı sonra X25519 açık anahtarı, 1184 + 32 bayt).
@@ -396,7 +402,7 @@ Mbed TLS'in varsayılan yapılandırmasından sonra okunur. `MBEDTLS_THREADING_C
 
 | Ad | Değer | Anlam |
 |---|---|---|
-| `kMaxHead` (http) | 64 KiB | Vazgeçmeden önceki en uzun başlık satırı |
+| `kMaxHead` (http) | 64 KiB | Vazgeçmeden önceki en uzun başlık satırı ve bütün başlıkların toplamı |
 | `kMaxBody` (http) | 64 MiB | Bellekte tutulan en büyük cevap |
 | Okuma parçası (http) | 16 KiB | Her `more` başına okunan bayt |
 | Akış parçası (http) | 64 KiB | Bir adımda gönderilen `Source` baytı |
@@ -411,7 +417,8 @@ Mbed TLS'in varsayılan yapılandırmasından sonra okunur. `MBEDTLS_THREADING_C
 | Link başlık / mesaj başı / etiket | 25 / 5 / 16 bayt | Paket düzeni |
 | `kMaxDatagram` (link) | 1400 bayt | Ek yük dahil UDP paket sınırı |
 | `kMaxFrame` (link) | 16 KiB | Ek yük dahil TCP çerçeve sınırı |
-| `kMaxIncoming` (link) | 1 MiB | Sunucudan gelen daha büyük bir TCP çerçevesi bağlantıyı durdurur |
+| `kMaxIncoming` (link) | 1 MiB | Sunucudan gelen daha büyük bir TCP çerçevesi bağlantıyı bitirir |
+| `kWindow` (link) | 64 paket | Sunucunun bir paketi ne kadar geç gelebilir |
 | `kResendMs` | 250 ms | UDP istek yeniden gönderim aralığı |
 | `kListenMs` | 200 ms | Okuyucu uyanma aralığı |
 | `kStale` | 4 dakika | `Link::stale` eşiği |

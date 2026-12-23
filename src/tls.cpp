@@ -22,6 +22,7 @@ using ansekai::tls::Session;
 namespace
 {
     constexpr const char *kPersonal = "ansekai native sdk";
+    constexpr std::size_t kMaxHybrid = 64; // Servers kept for their hybrid, a game talks to a few
 
     // The locks of Mbed TLS are mutexes of the standard library
     void mutex_init(mbedtls_threading_mutex_t *mutex)
@@ -234,9 +235,42 @@ void Config::keep_ticket(const std::string &server, std::string ticket, uint32_t
     tickets_[server] = {std::move(ticket), std::chrono::steady_clock::now() + std::chrono::seconds(std::min<uint32_t>(lifetime == 0 ? 3600 : lifetime, 86400))};
 }
 
+void Config::remember_hybrid(std::set<std::string> known, std::function<void(const std::set<std::string> &)> changed)
+{
+    std::lock_guard lock(hybrid_mutex_);
+
+    hybrid_ = std::move(known);
+    hybrid_changed_ = std::move(changed);
+}
+
+bool Config::knows_hybrid(const std::string &server) const
+{
+    std::lock_guard lock(hybrid_mutex_);
+
+    return hybrid_.contains(server);
+}
+
+bool Config::accept_group(const std::string &server, const std::string &host, bool hybrid) const
+{
+    if (!hybrid)
+    {
+        return !knows_hybrid(server);
+    }
+
+    std::lock_guard lock(hybrid_mutex_);
+
+    // A server nobody checked the certificate of proves nothing, and the first ones stay when the list is full
+    if (!insecure(host) && hybrid_.size() < kMaxHybrid && hybrid_.insert(server).second && hybrid_changed_)
+    {
+        hybrid_changed_(hybrid_);
+    }
+
+    return true;
+}
+
 bool Config::insecure(const std::string &host) const
 {
-    return insecure_ && (host == "localhost" || host == "::1" || host == "[::1]" || host.starts_with("127."));
+    return insecure_ && net::loopback(host);
 }
 
 int Config::timeout_ms() const
@@ -322,8 +356,10 @@ bool Session::handshake(const std::string &host, int port, std::string &error)
     modern_ = std::make_unique<Modern>();
     pico::configure(modern_->context, modern_->verifier, config_, host);
 
+    std::string server = host + ":" + std::to_string(port);
+
     // A ticket of an earlier connection skips the certificate, the key exchange still runs so the key stays new and quantum safe
-    modern_->ticket = pico::remember(modern_->context, modern_->tickets, config_, host + ":" + std::to_string(port));
+    modern_->ticket = pico::remember(modern_->context, modern_->tickets, config_, server);
 
     if (!modern_->ticket.empty())
     {
@@ -363,13 +399,17 @@ bool Session::handshake(const std::string &host, int port, std::string &error)
         // What came after the handshake in the same read is data, it waits in the buffer for receive
         if (result == 0)
         {
-            return true;
+            bool accepted = config_.accept_group(server, host, ptls_get_negotiated_group(modern_->tls) == PTLS_GROUP_X25519MLKEM768);
+
+            error = accepted ? error : "tls_error";
+            return accepted;
         }
 
         if (result != PTLS_ERROR_IN_PROGRESS)
         {
             // A server of TLS 1.2 refuses the version, it is reached again and Mbed TLS speaks its version
-            if (result == kPeerAlert + PTLS_ALERT_PROTOCOL_VERSION || result == kPeerAlert + PTLS_ALERT_HANDSHAKE_FAILURE)
+            // An alert before the keys comes from anyone on the way, a server known for the hybrid doesn't say this
+            if ((result == kPeerAlert + PTLS_ALERT_PROTOCOL_VERSION || result == kPeerAlert + PTLS_ALERT_HANDSHAKE_FAILURE) && !config_.knows_hybrid(server))
             {
                 modern_.reset();
                 socket_.close();

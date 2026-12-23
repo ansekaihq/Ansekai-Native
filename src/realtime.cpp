@@ -1,6 +1,7 @@
 #include "realtime.hpp"
 
 #include "client.hpp"
+#include "fields.hpp"
 
 #include <algorithm>
 #include <random>
@@ -36,7 +37,7 @@ namespace
 
     json body_of(const ansekai::Result &result)
     {
-        json body = json::parse(result.body, nullptr, false);
+        json body = ansekai::read_json(result.body);
 
         return body.is_object() ? body : json::object();
     }
@@ -78,6 +79,9 @@ void Realtime::stop()
  */
 uint64_t Realtime::subscribe(const std::string &path, Listener listener)
 {
+    // A path that isn't UTF-8 throws here, on the thread that asked, it would break every round later
+    json(path).dump();
+
     std::lock_guard lock(mutex_);
 
     if (stopping_)
@@ -129,9 +133,9 @@ void Realtime::unsubscribe(uint64_t id)
 
 void Realtime::push(const std::string &text)
 {
-    json message = json::parse(text, nullptr, false);
+    json message = read_json(text);
 
-    if (message.is_object() && message.value("event", "") == "realtime")
+    if (text_of(message, "event") == "realtime")
     {
         deliver(message);
     }
@@ -158,108 +162,125 @@ void Realtime::signed_in_changed()
     wake_.notify_all();
 }
 
-// The thread of the realtime module: it connects, tells the server what to hear, pings and catches up, never holding its lock while it calls
+// The thread of the realtime module, until the client stops
 void Realtime::loop()
 {
     http::Pool pool(client_.tls(), client_.timeout_ms());
+    bool running = true;
 
-    while (true)
+    while (running)
     {
-        std::vector<std::string> watch_now;
-        std::vector<std::string> forget_now;
-        bool connect_now = false;
-        bool ping_now = false;
-        bool release = false;
-
+        // An answer that isn't what it should be ends this round, the next one connects again
+        try
         {
-            std::unique_lock lock(mutex_);
-            auto now = Clock::now();
-            // Nobody listening waits for a listener, nothing else has a time
-            auto deadline = listeners_.empty() ? now + std::chrono::hours(1) : connected_ ? next_ping_ : retry_at_;
-
-            wake_.wait_until(lock, std::max(deadline, now + std::chrono::milliseconds(1)), [this] {
-                return stopping_ || !forgotten_.empty() || (connected_ && (!fresh_.empty() || refresh_)) || (!connected_ && !listeners_.empty() && Clock::now() >= retry_at_);
-            });
-
-            if (stopping_)
-            {
-                return;
-            }
-
-            now = Clock::now();
-
-            if (listeners_.empty())
-            {
-                // Nobody hears anything: the road goes back to HTTP and what this client knew is forgotten
-                release = connected_;
-                connected_ = false;
-                seen_.clear();
-                fresh_.clear();
-                forgotten_.clear();
-                revision_ = 0;
-            }
-            else if (!connected_)
-            {
-                connect_now = now >= retry_at_;
-            }
-            else
-            {
-                if (refresh_)
-                {
-                    for (const auto &[id, entry] : listeners_)
-                    {
-                        fresh_.insert(entry.first);
-                    }
-
-                    refresh_ = false;
-                }
-
-                watch_now.assign(fresh_.begin(), fresh_.end());
-                forget_now.assign(forgotten_.begin(), forgotten_.end());
-                fresh_.clear();
-                forgotten_.clear();
-                ping_now = now >= next_ping_;
-            }
+            running = round(pool);
         }
-
-        if (release)
-        {
-            client_.release_live();
-            continue;
-        }
-
-        if (connect_now)
-        {
-            if (!connect(pool))
-            {
-                failed();
-            }
-
-            continue;
-        }
-
-        bool fine = true;
-
-        for (const auto &path : forget_now)
-        {
-            fine = fine && !silent(client_.live_call(pool, "realtime.unsubscribe", {{"path", path}}));
-        }
-
-        for (const auto &path : watch_now)
-        {
-            fine = fine && watch(pool, path);
-        }
-
-        if (fine && ping_now)
-        {
-            fine = ping(pool);
-        }
-
-        if (!fine)
+        catch (const std::exception &)
         {
             failed();
         }
     }
+}
+
+// One round: it connects, tells the server what to hear, pings and catches up, never holding its lock while it calls, false when it should stop
+bool Realtime::round(http::Pool &pool)
+{
+    std::vector<std::string> watch_now;
+    std::vector<std::string> forget_now;
+    bool connect_now = false;
+    bool ping_now = false;
+    bool release = false;
+
+    {
+        std::unique_lock lock(mutex_);
+        auto now = Clock::now();
+        // Nobody listening waits for a listener, nothing else has a time
+        auto deadline = listeners_.empty() ? now + std::chrono::hours(1) : connected_ ? next_ping_ : retry_at_;
+
+        wake_.wait_until(lock, std::max(deadline, now + std::chrono::milliseconds(1)), [this] {
+            return stopping_ || !forgotten_.empty() || (connected_ && (!fresh_.empty() || refresh_)) || (!connected_ && !listeners_.empty() && Clock::now() >= retry_at_);
+        });
+
+        if (stopping_)
+        {
+            return false;
+        }
+
+        now = Clock::now();
+
+        if (listeners_.empty())
+        {
+            // Nobody hears anything: the road goes back to HTTP and what this client knew is forgotten
+            release = connected_;
+            connected_ = false;
+            seen_.clear();
+            fresh_.clear();
+            forgotten_.clear();
+            revision_ = 0;
+        }
+        else if (!connected_)
+        {
+            connect_now = now >= retry_at_;
+        }
+        else
+        {
+            if (refresh_)
+            {
+                for (const auto &[id, entry] : listeners_)
+                {
+                    fresh_.insert(entry.first);
+                }
+
+                refresh_ = false;
+            }
+
+            watch_now.assign(fresh_.begin(), fresh_.end());
+            forget_now.assign(forgotten_.begin(), forgotten_.end());
+            fresh_.clear();
+            forgotten_.clear();
+            ping_now = now >= next_ping_;
+        }
+    }
+
+    if (release)
+    {
+        client_.release_live();
+        return true;
+    }
+
+    if (connect_now)
+    {
+        if (!connect(pool))
+        {
+            failed();
+        }
+
+        return true;
+    }
+
+    bool fine = true;
+
+    for (const auto &path : forget_now)
+    {
+        fine = fine && !silent(client_.live_call(pool, "realtime.unsubscribe", {{"path", path}}));
+    }
+
+    for (const auto &path : watch_now)
+    {
+        fine = fine && watch(pool, path);
+    }
+
+    if (fine && ping_now)
+    {
+        fine = ping(pool);
+    }
+
+    if (!fine)
+    {
+        failed();
+    }
+
+    return true;
 }
 
 // Open the road and tell the server every path again, what changed while away shows up as changes
@@ -308,17 +329,17 @@ bool Realtime::watch(http::Pool &pool, const std::string &path)
     }
 
     json page = body_of(answer);
-    int64_t revision = page.value("revision", static_cast<int64_t>(0));
+    int64_t revision = whole_of(page, "revision");
     std::set<std::string> present;
 
     while (true)
     {
-        for (const auto &node : page.value("entries", json::array()))
+        for (const auto &node : field_of(page, "entries"))
         {
-            std::string at = node.value("path", "");
+            std::string at = text_of(node, "path");
 
             present.insert(at);
-            deliver({{"path", at}, {"value", node.value("value", json())}, {"deleted", false}, {"revision", node.value("version", static_cast<int64_t>(0))}});
+            deliver({{"path", at}, {"value", field_of(node, "value")}, {"deleted", false}, {"revision", whole_of(node, "version")}});
         }
 
         if (!page.contains("next") || !page["next"].is_string())
@@ -379,7 +400,7 @@ bool Realtime::ping(http::Pool &pool)
         return !silent(answer);
     }
 
-    int64_t revision = body_of(answer).value("revision", static_cast<int64_t>(0));
+    int64_t revision = whole_of(body_of(answer), "revision");
     int64_t known;
 
     {
@@ -403,28 +424,28 @@ bool Realtime::ping(http::Pool &pool)
     json changes = body_of(missed);
 
     // Too much was missed, the server asks for every path again
-    if (changes.value("reset", false))
+    if (flag_of(changes, "reset"))
     {
         signed_in_changed();
         return true;
     }
 
-    for (const auto &change : changes.value("changes", json::array()))
+    for (const auto &change : field_of(changes, "changes"))
     {
         deliver(change);
     }
 
     std::lock_guard lock(mutex_);
 
-    revision_ = std::max(revision_, changes.value("revision", revision));
+    revision_ = std::max(revision_, whole_of(changes, "revision", revision));
     return true;
 }
 
 // A change reaches every listener whose path covers it once, on the thread that polls
 void Realtime::deliver(const json &change)
 {
-    std::string path = change.value("path", "");
-    int64_t revision = change.value("revision", static_cast<int64_t>(0));
+    std::string path = text_of(change, "path");
+    int64_t revision = whole_of(change, "revision");
     std::vector<uint64_t> hearing;
 
     {
@@ -450,8 +471,8 @@ void Realtime::deliver(const json &change)
     Change heard;
 
     heard.path = path;
-    heard.deleted = change.value("deleted", false);
-    heard.value = heard.deleted ? "null" : change.value("value", json()).dump();
+    heard.deleted = flag_of(change, "deleted");
+    heard.value = heard.deleted ? "null" : write_json(field_of(change, "value"));
     heard.revision = revision;
 
     for (uint64_t id : hearing)

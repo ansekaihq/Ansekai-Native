@@ -1,5 +1,6 @@
 # The SDK on every platform it ships for, desktop and phones, with its test that needs no server on the desktop, the end to end tests of Ansekai run the rest against a real one
 # A tag like v1.0.3 makes a release with every library, the packages of the engines take them from there
+# Every action is named by its commit, a tag of it can move to other code; dependabot brings the new ones
 
 name: Build
 
@@ -30,7 +31,7 @@ jobs:
           - { name: Android arm64, os: ubuntu-24.04, flags: android, asset: libansekai-android-arm64.so, test: false }
           - { name: iOS arm64, os: macos-15, flags: ios, asset: libansekai-ios-arm64.a, test: false }
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
@@ -83,6 +84,17 @@ jobs:
           test=$(find build -name "ansekai_storage" -type f | head -1)
           "$test"
 
+      # The parts of the library against a server the tests bring themselves, on this machine
+      - name: Test the library from inside
+        if: matrix.test && runner.os != 'Windows'
+        shell: bash
+        run: |
+          for name in wire http roads client; do
+            test=$(find build -name "ansekai_test_$name" -type f | head -1)
+            echo "$name"
+            "$test"
+          done
+
       # The library under the name of its platform, the one file an engine takes
       - name: Collect the library
         shell: bash
@@ -98,7 +110,7 @@ jobs:
           fi
           ls -l dist
 
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ matrix.asset }}
           path: dist/${{ matrix.asset }}
@@ -111,7 +123,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: dist
           merge-multiple: true

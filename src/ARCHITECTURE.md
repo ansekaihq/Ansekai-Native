@@ -33,7 +33,7 @@ Normal call:
 
 ```
 ansekai_login(cb) -> start -> Client::call -> Job in jobs_ -> returns request id
-worker: run -> locate (GET /api/network/home, once) -> send
+worker: run -> locate (GET /api/network/home, once per start) -> send
    road open for this module? yes -> over_road (ws / wt / tcp / udp)
                               no  -> over_http -> request -> exchange -> Pool::send
    exchange: 421 = move home, 503 busy = retry (kBusyTries), >=400 = error
@@ -58,7 +58,7 @@ Realtime: `subscribe` starts a thread; `connect`, `watch` each path, ping every 
 ## State and where it lives
 
 - Memory: `Client` fields (jobs_, finished_, lanes, session, home, `webtransport_blocked_`), `Realtime` (`seen_`, `revision_`, listeners), `Room` (replies_, state, `Timeline` per object, clock offset), connection pools. Nothing is shared between clients.
-- Files: `Storage` keeps one small JSON file with keys `home`, `session`, `content` (mode 0600 on non-Windows; rewritten whole on every `set`). Downloads leave `path.part` and `path.part.etag` for resume.
+- Files: `Storage` keeps one small JSON file with keys `home` (with the address it belongs to), `session`, `content` and `hybrid` (the servers that agreed on X25519MLKEM768). It is rewritten whole on every `set`: a new file with a random name and mode 0600 (non-Windows) takes the place of the old one. Downloads leave `path.part` and `path.part.etag` for resume.
 - Database: none. The server holds all data. TLS tickets are kept in memory in `tls::Config`.
 
 ## Threads and locks
@@ -73,19 +73,20 @@ Realtime: `subscribe` starts a thread; `connect`, `watch` each path, ping every 
 
 - Bad URL, key or TLS setup: `problem_` is set and every call returns 0 (no callback comes).
 - `Result.status == 0` means no answer; errors such as `network_error`, `timeout`, `aborted`, `certificate_error` come as codes.
-- Stale home: `exchange` forgets it once and re-asks. 421 moves the home. 503 `busy` is retried 3 times with a random wait.
+- Home: the given address is asked at every start (3 s at most when a home is known) and again when the home does not answer, not more than once in 10 s. While it gives no answer the known home stays. 421 of the current home moves it. 503 `busy` is retried 3 times with a random wait.
 - A failed TCP/UDP link is not retried for 60 s (`kLinkRetry`); the client falls back to the browser modes. WebTransport that fails stays blocked for the life of the client.
 - Realtime reconnects with backoff 1 s up to 30 s plus jitter and then catches up with `realtime.sync`.
 - A UDP request is resent every 250 ms; a timeout marks the link not alive and a new link is opened.
-- TLS 1.3 refused: close, reconnect with TLS 1.2 (Mbed TLS).
+- TLS 1.3 refused: close, reconnect with TLS 1.2 (Mbed TLS), but not for a server that is known for the hybrid: that ends with `tls_error`.
+- An answer or a packet of the wrong shape: the call ends with `server_error`, a pushed message is left out, a round of `Realtime` starts again. No exception leaves a thread of the SDK or a C function.
 - A resumed download uses `.part` and `.part.etag`.
 
 ## Security boundaries
 
 - Trusts: the built-in roots (`roots.hpp`, from `third_party/cacert.pem`) or `ca_pem` given by the game; the server it is pointed at after the certificate check.
-- Checks: certificate chain and handshake signature; `insecure_tls` skips the chain only for localhost and 127.x (the handshake signature is still checked); an https game never goes down to http; Self packets carry a 16 byte tag and a bad tag is dropped silently; `Sec-WebSocket-Accept` is verified; server frames must be unmasked, client frames masked; size limits (HTTP head 64 KiB, body 64 MiB, WebSocket and WebTransport message 16 MiB, TCP frame from server 1 MiB, wire depth 32); `wire::Reader` throws `Broken` on bad data and handlers catch it.
+- Checks: certificate chain, that the certificate is one for servers, and the handshake signature; `insecure_tls` skips the chain only for this machine (`net::loopback`: localhost, 127.0.0.0/8, ::1; the handshake signature is still checked); every address a server names (home, room `url`, region probe) goes through `Client::address_of`: an https game never goes down to http; a server that took X25519MLKEM768 once is never taken without it; Self packets carry a 16 byte tag, a bad tag or a counter that came before is dropped silently; `Sec-WebSocket-Accept` is verified; server frames must be unmasked, client frames masked; size limits (HTTP head 64 KiB, body 64 MiB, WebSocket and WebTransport message 16 MiB, TCP frame from server 1 MiB, wire depth 32, JSON depth 300, 32 regions pinged); sizes are compared before anything is added to them; `wire::Reader` throws `Broken` on bad data and handlers catch it.
 - The token goes in `Authorization`; the game key in `X-Ansekai-Key`.
-- Weak spots to know: `bytes_of_hex` does not check its input; `random_bytes` in WebTransport does not check the PSA result; several C functions have no try/catch (see part 1, "Things that bite").
+- JSON of a server is read with `fields.hpp` (`read_json`, `text_of`, `whole_of`, ...), where a missing field or one of another type gives a fallback.
 
 ## Performance limits
 
@@ -103,7 +104,7 @@ More in "Settings, constants and limits" of each part.
 
 ## How it is tested
 
-Tests live in the `native-tests` module ([../tests/ARCHITECTURE.md](../tests/ARCHITECTURE.md)): `tests/siv.cpp` (SIV), `tests/storage.cpp` (Storage), `tests/timeline.c` (Timeline through the C API), `tests/tls_group.cpp` (key exchange group), `tests/netfault.c` (DNS and UDP loss faults), and the programs in `examples/` run against a real server by `Ansekai/backend/tests/e2e/native.py`. There are no unit tests for `Client`, `http`, `link` or `wire` on their own (unclear: none found in `tests/`).
+Tests live in the `native-tests` module ([../tests/ARCHITECTURE.md](../tests/ARCHITECTURE.md)): `tests/siv.cpp` (SIV), `tests/storage.cpp` (Storage), `tests/timeline.c` (Timeline through the C API), `tests/tls_group.cpp` (key exchange group), `tests/netfault.c` (DNS and UDP loss faults), and the programs in `examples/` run against a real server by `Ansekai/backend/tests/e2e/native.py`. `tests/wire.cpp`, `tests/http.cpp`, `tests/roads.cpp` (link and WebSocket) and `tests/client.cpp` (homes, joins, certificates, answers of the wrong shape) run against a small server of the tests themselves.
 
 ## How to add / change
 

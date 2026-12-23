@@ -201,9 +201,10 @@ Reader::Reader(const std::string &bytes) : bytes_(bytes)
 {
 }
 
-void Reader::need(std::size_t size) const
+// The size may be any number a packet names, it is held against what is left before anything is added to it
+void Reader::need(uint64_t size) const
 {
-    if (offset_ + size > bytes_.size())
+    if (size > bytes_.size() - offset_)
     {
         throw Broken();
     }
@@ -258,7 +259,7 @@ std::string Reader::text()
 {
     uint64_t size = varint();
 
-    need(static_cast<std::size_t>(size));
+    need(size);
 
     std::string value = bytes_.substr(offset_, static_cast<std::size_t>(size));
 

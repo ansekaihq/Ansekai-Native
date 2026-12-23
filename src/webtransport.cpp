@@ -1,5 +1,6 @@
 #include "webtransport.hpp"
 
+#include "fields.hpp"
 #include "net.hpp"
 #include "pico.hpp"
 
@@ -51,9 +52,10 @@ namespace
         return static_cast<ngtcp2_tstamp>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
     }
 
-    void random_bytes(uint8_t *data, std::size_t size)
+    // False when the crypto has no random numbers, nothing that has to be a secret goes out then
+    bool random_bytes(uint8_t *data, std::size_t size)
     {
-        psa_generate_random(data, size);
+        return psa_generate_random(data, size) == PSA_SUCCESS;
     }
 
     void put_varint(std::string &out, uint64_t value)
@@ -626,10 +628,8 @@ namespace
 
     int quic_new_cid(ngtcp2_conn *, ngtcp2_cid *cid, ngtcp2_stateless_reset_token *token, std::size_t size, void *)
     {
-        random_bytes(cid->data, size);
         cid->datalen = size;
-        random_bytes(token->data, sizeof(token->data));
-        return 0;
+        return random_bytes(cid->data, size) && random_bytes(token->data, sizeof(token->data)) ? 0 : NGTCP2_ERR_CALLBACK_FAILURE;
     }
 
     bool start_quic(State &state, const ansekai::tls::Config &tls, const std::string &host, int port)
@@ -661,8 +661,11 @@ namespace
 
         dcid.datalen = kCidSize;
         scid.datalen = kCidSize;
-        random_bytes(dcid.data, kCidSize);
-        random_bytes(scid.data, kCidSize);
+
+        if (!random_bytes(dcid.data, kCidSize) || !random_bytes(scid.data, kCidSize))
+        {
+            return false;
+        }
 
         ngtcp2_settings settings;
 
@@ -873,6 +876,13 @@ namespace
         {
             const char *protocol = ptls_get_negotiated_protocol(state.crypto.ptls);
 
+            // A server that took the hybrid once is never taken without it, like over TCP
+            if (!state.tickets.config->accept_group(state.tickets.server, state.verifier.host, ptls_get_negotiated_group(state.crypto.ptls) == PTLS_GROUP_X25519MLKEM768))
+            {
+                state.fail("tls_error");
+                return false;
+            }
+
             if (protocol == nullptr || std::string_view(protocol) != "h3" || !start_h3(state))
             {
                 state.fail("network_error");
@@ -1062,16 +1072,23 @@ void Transport::deliver()
 
     for (const auto &packet : arrived)
     {
-        if (!packet.empty() && static_cast<unsigned char>(packet[0]) >= 0x80)
+        // A packet that isn't what it should be is dropped, the ones after it still count
+        try
         {
-            if (bytes_)
+            if (!packet.empty() && static_cast<unsigned char>(packet[0]) >= 0x80)
             {
-                bytes_(packet);
+                if (bytes_)
+                {
+                    bytes_(packet);
+                }
+            }
+            else
+            {
+                take(packet);
             }
         }
-        else
+        catch (const std::exception &)
         {
-            take(packet);
         }
     }
 }
@@ -1362,7 +1379,7 @@ std::optional<json> Transport::file(const FileMove &move, std::string &error)
 
             if (take_varint(head, position, size) && head.size() - position >= size)
             {
-                json parsed = json::parse(head.substr(position, static_cast<std::size_t>(size)), nullptr, false);
+                json parsed = read_json(head.substr(position, static_cast<std::size_t>(size)));
 
                 reply = parsed.is_object() ? parsed : json::object();
                 length = reply->contains("length") && (*reply)["length"].is_number_unsigned() ? (*reply)["length"].get<uint64_t>() : 0;
@@ -1441,7 +1458,7 @@ bool Transport::send_datagram(const std::string &packet)
 
 void Transport::take(const std::string &text)
 {
-    json message = json::parse(text, nullptr, false);
+    json message = read_json(text);
 
     if (!message.is_object())
     {

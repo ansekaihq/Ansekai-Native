@@ -34,7 +34,7 @@ Adım adım:
 
 1. Yapıcı (constructor) URL'yi, anahtarı ve TLS ayarını kontrol eder. Bir sorun varsa `problem_` doldurulur (`invalid_url`, `invalid_key` veya bir TLS hatası) ve her çağrı 0 döndürür. Aksi halde kaydedilmiş "home" ve "session" bilgisini `Storage`'dan (cihazdaki dosyalar) yeniden yükler ve işçi iş parçacıklarını başlatır.
 2. `call()` o anki token ile bir `Job` oluşturur, onu `jobs_` içine koyar ve bir işçiyi uyandırır.
-3. İşçi `run()` çağırır. `locate()` oyunu hangi sunucunun tuttuğunu bir kez sorar (`GET /api/network/home`) ve hatırlar. `send()` bir road veya HTTP seçer. HTTP, `over_http` -> `request` -> `exchange` yolundan geçer.
+3. İşçi `run()` çağırır. `locate()` oyunu hangi sunucunun tuttuğunu her başlangıçta bir kez sorar (`GET /api/network/home`); cevap yokken cihazda saklanan home onun yerini tutar. `send()` bir road veya HTTP seçer. HTTP, `over_http` -> `request` -> `exchange` yolundan geçer.
 4. Sunucu başlıklarda (header) ipuçlarıyla cevap verebilir: `x-ansekai-protocol` (bu modülün hangi bağlantıyı istediği), `x-ansekai-lane`, `x-ansekai-browser` (tcp/udp açılamadığında ne kullanılacağı), `x-ansekai-files` (dosya baytlarının nereye gideceği). `follow()` bunları lane içine kaydeder ve işçi, cevap kuyruğa konduktan hemen sonra istenen road'u açar.
 5. `after()` oturum değişikliklerini uygular (bir login, token ve oyuncuyu cihaza kaydeder ve realtime modülüne haber verir).
 6. `finish()` callback'i kuyruğa koyar. Oyunun `poll()` fonksiyonu onu çalıştırır.
@@ -54,7 +54,7 @@ Oyunun istemciye verdikleri.
 - `storage_path`: küçük cihaz dosyalarının (home, session, content cache) tutulacağı yer. `Storage` tarafından kullanılır.
 - `timeout_ms` (varsayılan 10000): TLS ayarında ve her bağlantıda kullanılır. Hiçbir zaman 1'in altına inmez (`timeout_ms()` sınırlar).
 - `threads` (varsayılan 3): işçi iş parçacığı sayısı. Yapıcı bunu 1..`kMaxThreads` (16) aralığına sıkıştırır.
-- `ca_pem`: PEM biçiminde ek kök sertifikalar. `insecure_tls`: sertifika kontrolünü atlar (yalnızca yerel test için).
+- `ca_pem`: PEM biçiminde ek kök sertifikalar. `insecure_tls`: bu makinedeki bir sunucunun sertifika kontrolünü atlar (yalnızca yerel test için).
 - `sdk` (varsayılan `"native"`): sunucuya `X-Ansekai-SDK` içinde sürümle birlikte bildirilen ad (böylece bir Godot sarmalayıcısı `godot` diyebilir).
 
 #### `struct Result`
@@ -87,7 +87,7 @@ Kopyalama silinmiştir. Herkese açık metotlar, gerçeklemeleriyle birlikte aş
 - `struct Job`: kuyruğa konan bir birim: `id`, `method`, `params`, `session`, `token` (çağrı anında kopyalanır, böylece sonradan yapılan bir login eski bir çağrıyı değiştirmez), `done` ve `task` (çağrı yerine kendi işi, örneğin sırada beklemek veya bir aktarım).
 - `struct Lane`: modül anahtarı başına: `wanted` (varsayılan "http"), `road`, `opening` (bir iş parçacığı onu açıyor), `held` (HTTP istense bile realtime modülü road'unu tutar), `exchange` (tcp/udp için öğrenilen anahtar değişimi adı), `browser` (yedekler), `link_failed` (tcp/udp'nin başarısız olduğu zaman).
 - `struct Transfer`: bir yükleme/indirme için `done`, `total`, `cancelled` atomikleri.
-- Üyeler: `options_`, `origin_` (oyuna verilen adres), `home_` (oyunun gerçekte yaşadığı yer), `located_`, `storage_`, `tls_`, `problem_`, `session_` (JSON `{token, player, expiresAt}` veya null), `session_listener_`, mutex'ler `state_` (home ve session) ve `locating_` (home'u bir iş parçacığı sorar), `lanes_mutex_` altında `lanes_`/`plugin_lanes_`/`webtransport_ports_`/`file_road_`/`file_session_`/`webtransport_blocked_` (atomik bir bayrak, yani kilit olmadan da okunabilir), `jobs_mutex_` ile `jobs_` kuyruğu, `wake_`, `stopping_`, `next_id_`, `finished_mutex_` ile `finished_` kuyruğu, `threads_`, `realtime_`, odalar (`rooms_`, `next_room_`, `rooms_mutex_`), `match_round_`, `transfers_` (`transfers_mutex_` ile), `active_`, `cancelled_`, `matches_` kümeleri (üçü de `jobs_mutex_` altında) ve "atanmış oda" (assigned room) dinleyicisinin durumu (`assigned_`, `assigned_room_`, `assigned_asking_`, `assigned_next_`, `assigned_mutex_`).
+- Üyeler: `options_`, `origin_` (oyuna verilen adres), `home_` (oyunun gerçekte yaşadığı yer), `located_`, `asked_` (origin'e en son ne zaman sorulduğu, `locating_` altında), `storage_`, `tls_`, `problem_`, `session_` (JSON `{token, player, expiresAt}` veya null), `session_listener_`, mutex'ler `state_` (home ve session) ve `locating_` (home'u bir iş parçacığı sorar), `lanes_mutex_` altında `lanes_`/`plugin_lanes_`/`webtransport_ports_`/`file_road_`/`file_session_`/`webtransport_blocked_` (atomik bir bayrak, yani kilit olmadan da okunabilir), `jobs_mutex_` ile `jobs_` kuyruğu, `wake_`, `stopping_`, `next_id_`, `finished_mutex_` ile `finished_` kuyruğu, `threads_`, `realtime_`, odalar (`rooms_`, `next_room_`, `rooms_mutex_`), `match_round_`, `transfers_` (`transfers_mutex_` ile), `active_`, `cancelled_`, `matches_` kümeleri (üçü de `jobs_mutex_` altında) ve "atanmış oda" (assigned room) dinleyicisinin durumu (`assigned_`, `assigned_room_`, `assigned_asking_`, `assigned_next_`, `assigned_mutex_`).
 
 ### `src/client.cpp` — gerçekleme
 
@@ -108,8 +108,17 @@ Yerel sabitler: eşleştirmenin ne sıklıkla oda aradığı, atanmış oda dinl
 #### `browser_modes(text)`
 `x-ansekai-browser` başlığındaki virgüllü listeyi böler. Yalnızca `webtransport` ve `websocket` değerlerini, her birini bir kez ve sırayla tutar. Örnek: `"webtransport,foo,websocket,websocket"` sonucu `[webtransport, websocket]` verir.
 
-#### `text_of(value, name)`
-Güvenli string okuma: `name` konumundaki string'i döndürür; yoksa veya string değilse `""` döndürür. JSON istisnalarından kaçınmak için her yerde kullanılır.
+#### Güvenli JSON okuma (`src/fields.hpp`, `src/fields.cpp`)
+Sunucunun gönderdiği her şey bunlarla okunur, böylece eksik ya da başka türden bir alan asla istisna fırlatmaz. `read_json(text)` ayrıştırır; bozuk JSON ya da `kMaxDepth`'ten (300 seviye; sunucunun kendisi 256 okur) derin olan için atılmış (discarded) bir değer verir. `write_json(value)` oyun için bir metin yazar ve UTF-8 olmayan baytların yerine bilinmeyen harf işaretini koyar. `field_of(value, name)` bir alanı ya da null verir; `text_of`, `whole_of`, `number_of`, `flag_of` ve `port_of` onu string, tam sayı, sayı, bool ya da port olarak, olmazsa varsayılanını verir.
+
+#### `guarded(work)`
+Bir çağrının işini çalıştırır ve istisnayı başarısız bir `Result`'a çevirir, böylece hiçbir şey işçi iş parçacığını bitirmez: oyunun UTF-8 olmayan ya da çok derin bir metni için `invalid_json`, geri kalan her şey için `server_error`.
+
+#### `read_reply(reply, result)`
+Bir road üzerinden gelen cevaptan `Result`'ın status, body, error ve `retryAfter` alanlarını doldurur. İki `over_road` metodu da bunu kullanır.
+
+#### `open_beside(path, append)`
+Bir indirmenin `.part` ve `.part.etag` dosyalarını açar. Windows dışında bu adın altındaki bir sembolik bağ reddedilir (`O_NOFOLLOW`).
 
 #### `failed(error)`
 Yalnızca `error` alanı dolu (status 0) bir `Result` kurar.
@@ -118,7 +127,7 @@ Yalnızca `error` alanı dolu (status 0) bir `Result` kurar.
 Bir URL sorgusu için yüzde kodlaması (percent-encoding) yapar. Harfler, rakamlar ve `- _ . ~` kalır; diğer her bayt `%XX` olur. Örnek: `"a b"` sonucu `a%20b` olur.
 
 #### `hex_of(bytes)` ve `bytes_of_hex(hex)`
-Baytlardan küçük harfli hex'e ve geri. `bytes_of_hex` sondaki tek kalan basamağı yok sayar ve karakterleri doğrulamaz (kötü girdi hata değil, anlamsız bayt üretir).
+Baytlardan küçük harfli hex'e ve geri. Metin hex değilse ya da basamak sayısı tekse `bytes_of_hex` boş bir string verir.
 
 #### `module_of(method)`
 İlk noktadan önceki kısım: `"data.get"` sonucu `"data"` verir. Normal çağrıların lane anahtarı budur.
@@ -127,7 +136,7 @@ Baytlardan küçük harfli hex'e ve geri. `bytes_of_hex` sondaki tek kalan basam
 `options_.sdk + "/" + ANSEKAI_SDK_VERSION` döndürür (sürüm, CMake'teki proje sürümünden gelir). `X-Ansekai-SDK` olarak gönderilir.
 
 #### `Client::Client(options)`
-"Baştan sona" bölümünde anlatılmıştır. Sıra: URL'yi ayrıştır, anahtarı kontrol et, TLS hatasını kontrol et, `origin_` ve `home_` değerlerini ayarla, kaydedilmiş `home`u yükle (yalnızca https ise ya da verilen origin https değilse kabul edilir: güvenli bir oyun asla düşürülmez), kaydedilmiş `session`ı yükle (token'lı bir nesne olmalıdır), `Realtime` oluştur, iş parçacıklarını başlat. Hata durumunda `problem_` doldurulmuş ve iş parçacığı olmadan erken döner. Depolama hataları sessizdir (bunu storage nesnesi halleder).
+"Baştan sona" bölümünde anlatılmıştır. Sıra: URL'yi ayrıştır, anahtarı kontrol et, TLS hatasını kontrol et, `origin_` ve `home_` değerlerini ayarla, kaydedilmiş `home`u yükle (yalnızca aynı origin ile saklanmışsa ve `address_of`'tan geçerse; başkası silinir), `hybrid` altında saklanan sunucuları `tls_`'e ver ve yenilerini sakla, kaydedilmiş `session`ı yükle (token'lı bir nesne olmalıdır), `Realtime` oluştur, iş parçacıklarını başlat. Hata durumunda `problem_` doldurulmuş ve iş parçacığı olmadan erken döner. Depolama hataları sessizdir (bunu storage nesnesi halleder).
 
 #### `Client::~Client()`
 Kapatma sırası önemlidir: `stopping_` ayarlanır ve kuyruktaki işler temizlenir; sırada bekleyenler bitsin diye `match_round_` artırılır; her oda bırakılır (`rooms_` içinden dışarı alınıp kilidin dışında düşürülür); her road lane'lerden (ve `file_session_` içinden) alınıp `close()` edilir, böylece hiçbir iş parçacığı zaman aşımını beklemez; realtime durdurulur; tüm işçiler uyandırılıp birleştirilir (join). `finished_` içinde bekleyen callback'ler asla çalıştırılmaz.
@@ -182,9 +191,9 @@ JSON içerik türü ve gövde metniyle bir `http::Request` kurar, `exchange` ça
 
 #### `Client::exchange(pool, request, token, again, busy)`
 Her HTTP çağrısı için tek kapı. `X-Ansekai-Key`, `X-Ansekai-SDK` ve (token varsa) `Authorization: Bearer` ekler. `home_` adresine gönderir. Sonra:
-- Cevap yok: daha önce yeniden denenmemişse, hata `aborted`/`read_failed`/`write_failed` değilse ve hatırlanan bir home origin'den farklıysa, `forget_home` + `locate` ve bir yeniden deneme yapılır (kaydedilmiş home eski olabilir).
+- Cevap yok: daha önce yeniden denenmemişse ve hata ağdan geliyorsa (`aborted`, `read_failed`, `write_failed` ya da `invalid_request` değilse) `home_moved` origin'e yeniden sorar ve oyun başka bir yerdeyse çağrı bir kez daha gider.
 - `x-ansekai-protocol` (kabul edilen değerler http, websocket, webtransport, tcp, udp), `x-ansekai-lane`, `x-ansekai-files`, `x-ansekai-browser`, `etag` (`W/` ve tırnakları atar) başlıklarını okur.
-- Status 421: gövde yeni bir `home` adlandırır. Yalnızca https ise veya origin https değilse kabul edilir. Depolamaya kaydedilir ve çağrı bir kez tekrarlanır.
+- Status 421: gövde yeni bir `home` adlandırır. Sayılıp sayılmayacağına `told_home` karar verir ve onu saklar; sonra çağrı bir kez tekrarlanır.
 - `busy` hatalı Status 503 (en fazla `kBusyTries` kez): `retry-after` saniye (yoksa 1) çarpı rastgele 0.5..1.5 kadar uyur, böylece birlikte geri çevrilen bir kalabalık birlikte geri dönmez, ve yeniden dener.
 - Status >= 400: `error` gövdeden veya `server_error`, ve tam sayı ise `retryAfter`.
 - `body`, boşsa veya JSON değilse `"null"`, değilse ham metindir.
@@ -215,7 +224,7 @@ Bir modülün istediği road'u açar. Başka bir iş parçacığı zaten açıyo
 3. WebTransport (https gerekir ve engelli olmamalıdır), anahtar `/api/webtransport?key=...&module=...` adresinde.
 4. İzin veriliyorsa WebSocket `/api/socket?key=...&module=...`.
 5. Kilit altında: `opening` temizle, yeni road'u yerine koy, eskisini kilidin dışında kapat.
-Dikkat: `opening` ayarlıyken bir başarısızlık olursa `opening` yine de temizlenir (son kilit bloğu her zaman çalışır).
+Dikkat: fonksiyon nasıl biterse bitsin, istisnayla bitse bile `opening` temizlenir: ayarlandıktan hemen sonra yapılan bir koruma nesnesi bunu yapar.
 
 #### `Client::follow(key, protocol, browser, move)`
 Modül hangi bağlantıyı istediğini söyledi. `browser` saklanır, engelliyse `webtransport` `websocket`e eşlenir, `lane.wanted` ayarlanır. İstenen road yoksa, "dinlenmiyorsa" (resting) ve açılmıyorsa `move = key` ayarlanır (işçi onu cevaptan sonra açar). Lane'in canlı bir road'u varsa (yerine geçen) ve `link_failed` `kLinkRetry`den daha yakın bir zamandaysa, tcp/udp "dinleniyor" sayılır (böylece engelleyen bir ağ her çağrının zaman aşımını beklemesine yol açmaz). HTTP istiyorsa ve `held` olmayan bir road varsa o road'u kapatır.
@@ -224,10 +233,22 @@ Modül hangi bağlantıyı istediğini söyledi. `browser` saklanır, engelliyse
 Normalde `module_of(method)`. `plugin_lanes_` içinde bilinen bir `name` ile `plugins.call` için, o eklentinin kendi lane'i.
 
 #### `Client::locate(pool)`
-Home'un bilindiğinden emin olur. `locating_`, bir iş parçacığının sormasına, diğerlerinin beklemesine izin verir. Origin üzerinde `GET /api/network/home` çağırır. Bir https origin asla http home kabul etmez. Ne olursa olsun `located_` true olur (eski veya kapalı bir sunucu sadece verilen adresi korur). Bulunan home depolamaya kaydedilir.
+Bu çalışmada origin'e bir kez sorulduğundan emin olur. `locating_`, bir iş parçacığının sormasına, diğerlerinin beklemesine izin verir. `ask_home` çağırır ve ne olursa olsun `located_` true olur.
 
-#### `Client::forget_home()`
-Home origin'den farklıysa origin'e döner, `located_` ve kaydedilmiş home'u temizler; true döndürür. Aksi halde false.
+#### `Client::ask_home(pool)`
+Origin üzerinde `GET /api/network/home`, `locating_` altında çağrılır. Origin'den başka bir home biliniyorsa en çok `kKnownHomeWaitMs` bekler. 404 ya da boş bir `home` origin'in kendisi demektir, `address_of`'un kabul ettiği bir `home` şu ankinin yerine geçer, geri kalan her şeyde (cevap yok, 500) şu anki kalır.
+
+#### `Client::take_home(home)`
+`home_`'u ayarlar ve depolamada `home` altına `{origin, url}` yazar; home origin'in kendisiyse hiçbir şey saklanmaz. Dosya yalnızca bu not değiştiyse yazılır.
+
+#### `Client::told_home(server, home)`
+`server`'ın verdiği bir 421. Çağrı yoldayken home değiştiyse `server`'ın dediği yok sayılır ve çağrı yeni home'a gider. Aksi halde adlandırılan adres, `address_of` kabul ederse sayılır. Çağrının gideceği başka bir sunucu varsa true döndürür.
+
+#### `Client::home_moved(pool, silent)`
+`silent` home'u cevap vermedi. Başka bir çağrı yeni home'u zaten bulmadıysa, home origin'in kendisi değilse ve origin'e son `kHomeRest` içinde sorulmadıysa origin'e yeniden sorar. Home artık başka biriyse true. Aynı kalan bir home, origin kapalıyken de korunur.
+
+#### `Client::address_of(text)`
+Bir sunucunun adlandırdığı her adresin kuralı (home, odanın `url`'si, bölge probe'u): `Url::parse` kabul etmeli ve origin https ise adres de https olmalıdır. Başka bir alan adındaki adlar sorun değildir.
 
 #### `Client::after(job, result)`
 Bir çağrıdan sonra oturum muhasebesi, `state_` altında:
@@ -289,7 +310,7 @@ Dinleyiciyi ayarlar ve zamanlayıcıyı sıfırlar, böylece bir sonraki `poll` 
 Oda çağrıları bir oyuncu gerektirir (aksi halde `not_signed_in`) ve her zaman HTTP üzerinden gider: `locate`, sonra `over_http("rooms."+action)`.
 
 #### `Client::nearest_region(pool)`
-`rooms.regions` çağırır. İkiden az bölge varsa tek olanı veya varsayılanı döndürür. Aksi halde her bölgenin `probe` URL'sine ping atar (boş bir probe oyunun home'u demektir; `probe` alanı olmayan bölgeler atlanır): bir ısınma isteği, sonra `kPingRounds` zamanlı istek, en küçük süre kazanır. Hiçbiri cevap vermezse varsayılanı verir. Başarısız bir liste `""` döndürür.
+`rooms.regions` çağırır. İkiden az bölge varsa tek olanı veya varsayılanı döndürür. Aksi halde ilk `kMaxRegions` bölgenin `probe` URL'sine ping atar (boş bir probe oyunun home'u demektir; `probe` alanı olmayan ya da `address_of`'un reddettiği bölgeler atlanır), her seferinde en çok `kPingWaitMs` bekler: bir ısınma isteği, sonra `kPingRounds` zamanlı istek, en küçük süre kazanır. Hiçbiri cevap vermezse varsayılanı verir. Başarısız bir liste `""` döndürür.
 
 #### `Client::content(language, done)`
 Metinleri ve uzaktan yapılandırmayı (remote config) getirir. Dil harflere, rakamlara, `-` ve `_` karakterlerine temizlenir (adres için güvenli). Son cevap cihazda tutulur (`content` anahtarı: language, etag, body). `If-None-Match` gönderir. Aynı dil için saklanmış bir kopya varsa, 304 onu status 200 olarak döndürür; `network_error` veya `timeout` onu hata temizlenmiş olarak döndürür ama status olduğu gibi kalır (bu ikisi için 0). O dil için saklanmış kopya yoksa `If-None-Match` gönderilmez ve hatalar olduğu gibi geçer. Taze bir 200 kaydedilir; `no_content` kaydedilmiş kopyayı siler. Yalnızca bir dil tutulur. Not: kaynak koddaki yorumu yanlışlıkla sırada beklemeyi anlatır (yanlış yere konmuş bir yorum), ama kod content'tir.
@@ -301,7 +322,7 @@ Sırada bekleme. `match_round_` değerinin bir anlık görüntüsünü alır. G�
 `match_round_` değerini artırır: bekleyen her match `aborted` ile biter.
 
 #### `Client::join(room_id, binary, listener)`
-Bir oda tutamacı (handle) döndürür (istek id'si değil), ya da 0 (`room_id` boşsa veya istemcide sorun varsa da 0). Olayların bir yeri olsun diye hemen bir `Room` yapar, sonra bir görev: `rooms.join`, `ticket`, isteğe bağlı `url` (başka bir sunucudaki oda), `room.connection` (`mode`, `keyExchange`, `encryption`) ve `webtransport.port` içeren bir giriş verir. Bağlantı seçimi:
+Bir oda tutamacı (handle) döndürür (istek id'si değil), ya da 0 (`room_id` boşsa veya istemcide sorun varsa da 0). Olayların bir yeri olsun diye hemen bir `Room` yapar, sonra bir görev: `rooms.join`, `ticket`, isteğe bağlı `url` (başka bir sunucudaki oda), `room.connection` (`mode`, `keyExchange`, `encryption`) ve `webtransport.port` içeren bir giriş verir. `address_of`'un reddettiği bir `url`, katılımı `invalid_url` ile bitirir. Görevi hangi hata bitirirse bitirsin, görevin callback'i oyuna tek bir `Failed` olayıyla söyler. Bağlantı seçimi:
 1. mode tcp/udp ise ve değişim ile şifre (cipher) destekleniyorsa: `/api/rooms/link` adresine `open_link`; geçici bir `Room`a bağla (`attempt`).
 2. mode webtransport ise ve ikili (binary) biçim, https, engelli değilse: `/api/rooms/webtransport?ticket=` adresine `open_webtransport`.
 3. Aksi halde veya bir başarısızlıktan sonra (her başarısızlık başka bir `rooms.join` ile yeni bir bilet ister): bir WebSocket `/api/socket?ticket=`.
@@ -332,8 +353,13 @@ Bir işçide `Room::say("message", message)` çalıştırır. Tutamaç bilinmiyo
 | `kMatchPollMs` | 1000 | sırada beklemenin ne sıklıkla oda aradığı (durma kontrolü her 50 ms) |
 | `kAssignedEvery` | 2 s | atanmış oda dinleyicisinin ne sıklıkla sorduğu |
 | `kPingRounds` | 3 | bölge başına zamanlı ping sayısı |
+| `kMaxRegions` | 32 | ping atılan bölge sayısı |
+| `kPingWaitMs` | 3000 | tek bir ping için en uzun bekleme |
+| `kKnownHomeWaitMs` | 3000 | home biliniyorken bir başlangıcın origin'i ne kadar beklediği |
+| `kHomeRest` | 10 s | origin'e bundan önce yeniden sorulmaz |
+| `kMaxDepth` (fields.cpp) | 300 | okunan en derin JSON |
 | `send` içindeki boyut payı | +64 | `fits` kontrol edilirken çağrı boyutuna eklenen bayt |
-| storage anahtarları | `home`, `session`, `content` | cihazda tutulanlar |
+| storage anahtarları | `home` (`{origin, url}`), `session`, `content`, `hybrid` | cihazda tutulanlar |
 | gönderilen başlıklar | `X-Ansekai-Key`, `X-Ansekai-SDK`, `Authorization` | her istekte |
 | okunan başlıklar | `x-ansekai-protocol`, `-lane`, `-files`, `-browser`, `etag`, `retry-after` | sunucu ipuçları |
 
@@ -345,13 +371,13 @@ Bir işçide `Room::say("message", message)` çalıştırır. Tutamaç bilinmiyo
 - `open_lane`, aynı lane'i başka bir iş parçacığı zaten açıyorsa null döndürür. Çağıranlar null'ı kabul etmelidir.
 - Sırada bekleme (`match`) uzun süre bir işçi iş parçacığını alır. `threads = 1` iken diğer çağrılar onun arkasında bekler.
 - Çalışan normal bir çağrının `cancel`ı sunucuyu durdurmaz; yalnızca sonucu `aborted` olur.
-- Bir https oyun asla düz http'ye inmez: `locate` içinde, kaydedilmiş home'da ve bir 421 cevabında.
-- Kaydedilmiş bir home eski olabilir: `exchange` onu bir kez unutur ve origin'e yeniden sorar.
+- Bir https oyun asla düz http'ye inmez: bir sunucunun adlandırdığı her adres `address_of`'tan geçer. Yeni bir adres için de onu kullan.
+- Kaydedilmiş bir home eski olabilir: origin'e her başlangıçta ve home cevap vermeyince yeniden sorulur.
 - `webtransport_blocked_` istemcinin ömrü boyunca asla sıfırlanmaz.
 - Devam ettirilen bir indirme `.part` ve `.part.etag` dosyalarına bağlıdır; bir indirme çalışırken bunları elle silmeyin veya yeniden adlandırmayın.
 - `Session::End`, sunucu logout'u duymadan önce oturumu temizler; işin token'ı yine de gönderilir.
 - Oda çağrıları her zaman oturum açmış bir oyuncu gerektirir ve asla başka bir road'a taşınmaz.
-- `bytes_of_hex` girdisini kontrol etmez.
+- Sunucunun JSON'unu `read_json` ve `fields.hpp` yardımcılarıyla oku, asla `json::value` ya da sabit bir nesnede `operator[]` ile değil: başka türden bir alan orada istisna fırlatır, eksik olan ise tanımsız davranıştır.
 
 ## Nasıl değiştirilir
 

@@ -20,6 +20,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <string>
 #include <thread>
@@ -222,16 +223,23 @@ namespace ansekai
         int webtransport_port(http::Pool &pool, const http::Url &url);
         void follow(const std::string &key, const std::string &protocol, const std::vector<std::string> &browser, std::string &move);
         std::string lane_key(const std::string &method, const nlohmann::json &params);
+
+        // Where the game lives: asked once at every start, a home the device remembers stands in while there is no answer
         void locate(http::Pool &pool);
-        bool forget_home();
+        void ask_home(http::Pool &pool);
+        void take_home(const http::Url &home);
+        bool told_home(const http::Url &server, const std::string &home);
+        bool home_moved(http::Pool &pool, const http::Url &silent);
+        std::optional<http::Url> address_of(const std::string &text) const;
         void after(const Job &job, Result &result);
         void session_changed(SessionChange change, const std::string &error = "");
         void finish(Job &job, Result result);
 
         Options options_;
-        http::Url origin_;
+        http::Url origin_; // The address the game was given
         http::Url home_;
         bool located_ = false;
+        std::chrono::steady_clock::time_point asked_{}; // When the origin was last asked for the home, under locating_
         Storage storage_;
         tls::Config tls_;
         std::string problem_;

@@ -85,9 +85,32 @@ int main(void)
         return 1;
     }
 
+    /* A time or a number that isn't finite is left out, and no such time has numbers */
+    double broken[3] = {NAN, 0, 0};
+
+    ansekai_timeline_push(line, NAN, first);
+    ansekai_timeline_push(line, INFINITY, first);
+    ansekai_timeline_push(line, 104.0, broken);
+    ansekai_timeline_sample(line, 500, 0, out);
+
+    if (!check(near(out[0], 20) && near(out[1], 8), "a snapshot without a time or a place") || !check(ansekai_timeline_sample(line, NAN, 0, out) == 0, "no time"))
+    {
+        return 1;
+    }
+
     ansekai_timeline_clear(line);
 
     if (!check(ansekai_timeline_sample(line, 103, 0, out) == 0, "clear"))
+    {
+        return 1;
+    }
+
+    /* The first snapshot is the only one, whatever the time asked for */
+    ansekai_timeline_push(line, NAN, first);
+    ansekai_timeline_push(line, 100.0, first);
+
+    if (!check(ansekai_timeline_sample(line, NAN, 0, out) == 0, "no time with one snapshot") ||
+        !check(ansekai_timeline_sample(line, INFINITY, 0, out) && near(out[2], 3.0) && ansekai_timeline_sample(line, -INFINITY, 0, out) && near(out[2], 3.0), "an endless time"))
     {
         return 1;
     }

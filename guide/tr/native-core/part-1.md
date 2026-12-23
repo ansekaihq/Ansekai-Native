@@ -68,7 +68,7 @@ POST gövdesi, `Content-Type: application/json` ile gönderilen JSON parametrele
 
 ### Bir oyunun home'u
 
-Bir ağda çok sunucu vardır ve her oyun bunlardan birinde ömür boyu yaşar. SDK'ya bir adres verilir ve SDK bir kez sorar: `X-Ansekai-Key` ile `GET /api/network/home`, cevap `{ "home": "https://n1.example.com" }`. SDK home'u cihazda hatırlar ve her çağrıyı oraya gönderir. Ağ desteği olmayan eski bir sunucu cevap vermez; bu durumda çağrılar verilen adreste kalır. Oyunu tutmayan bir sunucu `{ "home": "<address>" }` ile `421` cevabı verir; SDK oraya geçer ve çağrıyı bir kez tekrarlar. Hatırlanan bir home'a ulaşılamıyorsa eskimiş olabilir: SDK onu unutur, verilen adrese yeniden sorar ve bir kez yeniden dener.
+Bir ağda çok sunucu vardır ve her oyun bunlardan birinde ömür boyu yaşar. SDK'ya bir adres verilir ve SDK ona her başlangıçta sorar: `X-Ansekai-Key` ile `GET /api/network/home`, cevap `{ "home": "https://n1.example.com" }`. Her çağrı home'a gider. Boş bir home (oyunu sunucunun kendisi tutar) ya da `404` (ağ desteği olmayan eski bir sunucu) verilen adres demektir. SDK home'u cihazda, ait olduğu verilen adresle birlikte saklar; başka bir adresin home'u atılır. Verilen adresin cevabı her zaman saklanan home'un yerine geçer; saklanan yalnızca cevap gelmediği sürece kullanılır (en çok 3 saniye beklenir). Oyunu tutmayan bir sunucu `{ "home": "<address>" }` ile `421` cevabı verir; SDK oraya geçer ve çağrıyı bir kez tekrarlar, ama yalnızca verilen adres ve şu anki home dinlenir. Bir home'a ulaşılamazsa verilen adrese yeniden sorulur (10 saniyede en çok bir kez) ve oyun artık başka bir yerdeyse çağrı bir kez tekrarlanır. Farklı alan adları sorun değildir, ama https ile verilen bir oyun home, oda (`url`) ve bölge probe'u için yalnızca https adreslerini kabul eder.
 
 ### İçerik (Content)
 
@@ -78,7 +78,7 @@ Panelin yayımladığı metinler ve uzaktan yapılandırma (remote config) yaln�
 
 `websocket` isteyen bir modül kendi soketini alır ve Realtime Database değişiklikleri her zaman bir soketten dinler. Oyunun home'unda açılır: `Upgrade: websocket`, sürüm 13 ile `GET /api/socket?key=<game key>&module=<module or lane>`. Tarayıcılar WebSocket'e başlık ekleyemediği için anahtar adrestedir. Bir ret sıradan bir cevaptır (401 `invalid_key` gibi). Sunucu `https` ise soket `wss` olur.
 
-Her mesaj tek bir JSON metnidir. Bir çağrı: `{ "id": 7, "method": "data.set", "params": {...}, "token": "..." }` (oturum kapalıyken `token` bırakılır). Cevap aynı kimliği taşır: `{ "id": 7, "reply": { "status": 200, "body": {...}, "protocol": "http", "lane": "..." } }`. `protocol`, `browser` ve `lane`, başlıkların ifade ettiği şeyi ifade eder. Sunucu, bir soketin mesajlarını sırayla, teker teker çalıştırır. `event` içeren bir mesaj, sunucunun ittiği (push) bir değişikliktir: `{ "event": "realtime", "path", "value", "deleted", "revision" }`. İstemci çerçeveleri maskelidir (WebSocket standardı); sunucu ping'e pong ile cevap verir.
+Her mesaj tek bir JSON metnidir. Bir çağrı: `{ "id": 7, "method": "data.set", "params": {...}, "token": "..." }` (oturum kapalıyken `token` bırakılır). Cevap aynı kimliği taşır: `{ "id": 7, "reply": { "status": 200, "body": {...}, "protocol": "http", "lane": "..." } }`. `protocol`, `browser` ve `lane`, başlıkların ifade ettiği şeyi ifade eder. Sunucu, bir soketin mesajlarını sırayla, teker teker çalıştırır. `event` içeren bir mesaj, sunucunun ittiği (push) bir değişikliktir: `{ "event": "realtime", "path", "value", "deleted", "revision" }`. İstemci çerçeveleri maskelidir (WebSocket standardı); iki taraf da ping'e pong ile cevap verir, SDK oyun hiçbir şey göndermezken de: sunucu sessiz bir sokete ping atar ve hiçbir şey duymadığını kapatır.
 
 Realtime Database'i dinlemek, yalnızca açık bir bağlantıda bulunan üç metot kullanır:
 
@@ -104,7 +104,7 @@ Oda çağrıları oturum açmış bir oyuncu gerektirir ve her zaman HTTP üzeri
 | `rooms.regions` | `{}` | `{ regions: [{ name, probe }], default }` (probe: ping atılacak sunucu, boş olan home'dur, null olan ping atılamaz demektir) |
 | `rooms.join` | `{ room }` | `{ ticket, url, room, webtransport }` |
 
-Bir oda nesnesi `{ id, template, region, tickRate, players, maxPlayers, closesIn, url, connection }` biçimindedir. Sırada beklemek, yeni bir oda görünene kadar her saniye `rooms.current` sormak demektir; oyuncuyu unutmuş bir sıra (`waiting` false) için tekrar `rooms.match` çağrılır. Bölge verilmezse SDK, `rooms.regions` içindeki probe'lara ping atar ve en hızlısını seçer (bağlantıyı açmak için bir kez `GET /api/network/ping`, sonra üçün en iyisi).
+Bir oda nesnesi `{ id, template, region, tickRate, players, maxPlayers, closesIn, url, connection }` biçimindedir. Sırada beklemek, yeni bir oda görünene kadar her saniye `rooms.current` sormak demektir; oyuncuyu unutmuş bir sıra (`waiting` false) için tekrar `rooms.match` çağrılır. Bölge verilmezse SDK, `rooms.regions` içindeki ilk 32 bölgenin probe'larına ping atar ve en hızlısını seçer (bağlantıyı açmak için bir kez `GET /api/network/ping`, sonra üçün en iyisi).
 
 Bir odanın soketi: `rooms.join` kısa ömürlü bir ticket verir. Soket, `url` adresinde (`url` boşsa home'da) `GET /api/socket?ticket=<ticket>` açar. İlk mesaj `hello`'dur; oda katılmayı duyar ve `{ room, players }` cevabını verir. Bir oda metin çerçevelerinde JSON, ikili (binary) çerçevelerde binary biçim konuşur; istemci gönderdiği çerçevelerle birini seçer. JSON'da bir çağrı `{ id, type, data }`, cevap `{ id, reply: { status, body } }` biçimindedir. Olaylar:
 
@@ -139,7 +139,7 @@ Bir değer bir etiketle (tag) başlar: 0 nil, 1 false, 2 true, 3 int (zigzag var
 
 ### Senkronize nesneler (Synced objects)
 
-Binary biçimde bir oyuncu, her istemcinin aynı şekilde gördüğü nesneler yaratabilir. `sync.spawn` verisi: `prefab`, `data` (en çok 1 KB JSON), `shape` (`kind` capsule/sphere/box, `radius`, `height`, `size`, `center`), `maxSpeed`, `step`, `skin`, `position`, `rotation`; cevap `{ object }`. `sync.despawn` `{ object }` oyuncunun kendi nesnesini kaldırır. Sınırlar: oyuncu başına 8 nesne, oda başına 256. Sahip her karede (dururken bile) bir `0x85` move paketi gönderir; oda diğerlerine hareket etmiş her nesneyi içeren bir snapshot gönderir. `sync.spawned` (`object`, `owner`, `prefab`, `data`, `position`, `rotation`) ve `sync.despawned` (`object`) olayları herkese gider; hello diyen bir istemci her nesneyi alır.
+Binary biçimde bir oyuncu, her istemcinin aynı şekilde gördüğü nesneler yaratabilir. `sync.spawn` verisi: `prefab`, `data` (en çok 1 KB JSON), `shape` (`kind` capsule/sphere/box, `radius`, `height`, `size`, `center`), `maxSpeed`, `step`, `skin`, `position`, `rotation`; cevap `{ object }`. Odanın neyle denetlediği (her `prefab` için şekil, hız, step ve skin) panelde odanın şablonunda ayarlanır; istemcinin gönderdiği değerler yalnızca Ansekai 1.18'e kadar olan sunucularda geçerlidir. `sync.despawn` `{ object }` oyuncunun kendi nesnesini kaldırır. Sınırlar: oyuncu başına 8 nesne, oda başına 256. Sahip her karede (dururken bile) bir `0x85` move paketi gönderir; oda diğerlerine hareket etmiş her nesneyi içeren bir snapshot gönderir. `sync.spawned` (`object`, `owner`, `prefab`, `data`, `position`, `rotation`) ve `sync.despawned` (`object`) olayları herkese gider; hello diyen bir istemci her nesneyi alır.
 
 UDP olayları kaybedebileceği için: saniyede bir snapshot tam olur (oyuncunun kendi nesnesi dışındaki her nesne; `total` tüm parçalarda toplam kaç olduğunu söyler). Bütün parçaları almış bir istemci, odada olmayan nesneleri düşürür; bir parçayı kaçıran hiçbir şey düşürmez. Snapshot'ta bilinmeyen bir nesne gören istemci `sync.list` sorar (en çok saniyede bir); bir çağrı, cevabı gelene kadar yeniden sorulur. Bir düzeltmeden 0.5 saniye sonra (ya da iki gidiş-dönüş sonra) gelmeye devam eden eski epoch'a ait hareketler aynı düzeltmeyi yeniden getirir.
 
@@ -163,7 +163,7 @@ ML-KEM (kuantum sonrası anahtar değişimi, post-quantum key exchange): bir mod
 
 Anahtar gerekenden uzun olabilir; ilk baytları anahtardır.
 
-Bir paket şunlardan oluşur: başlık (sürüm 1 bayt = 1, oturum kimliği 16 bayt, sayaç 8 bayt big endian), mühürlü kısım (kind 1 bayt, id 4 bayt big endian, gövde), etiket (tag) 16 bayt. Başlık etiketle doğrulanır ama gizlenmez. Nonce 12 bayttır: istemci paketleri için `00 00 00 00` + sayaç, sunucu paketleri için `01 00 00 00` + sayaç. Her taraf 1'den saymaya başlar; sunucu gördüğü bir sayacı reddeder, bu yüzden yeniden gönderilen bir paket bir sonraki sayaçla yeniden mühürlenir.
+Bir paket şunlardan oluşur: başlık (sürüm 1 bayt = 1, oturum kimliği 16 bayt, sayaç 8 bayt big endian), mühürlü kısım (kind 1 bayt, id 4 bayt big endian, gövde), etiket (tag) 16 bayt. Başlık etiketle doğrulanır ama gizlenmez. Nonce 12 bayttır: istemci paketleri için `00 00 00 00` + sayaç, sunucu paketleri için `01 00 00 00` + sayaç. Her taraf 1'den saymaya başlar ve bir sayacı bir kez kabul eder: gördüğü ya da en yeninin 64 veya daha fazla gerisindeki bir sayaç atılır, bu yüzden yeniden gönderilen bir paket bir sonraki sayaçla yeniden mühürlenir.
 
 | Kind | Sender | Body |
 | --- | --- | --- |
@@ -200,7 +200,7 @@ Dışa aktarılan fonksiyonları işaretler. `ANSEKAI_SHARED` tanımlıyken: Win
 Tek bir istemcinin tutamacı (handle). Oyun yalnızca bir işaretçi tutar. `capi.cpp` içinde `std::unique_ptr<Client>` etrafında bir sarmalayıcı olarak tanımlıdır.
 
 #### `ansekai_options` (struct)
-Bir istemcinin başlangıçta aldığı şey. Alanlar: `size` (init tarafından ayarlanır, sürümleme için kullanılır), `url` (`https://ansekai.dev` gibi sunucu adresi), `game_key`, `storage_path` (oturum ve home için bir dosya; NULL bunları bellekte tutar), `timeout_ms` (tek bir çağrı, varsayılan 10000), `threads` (aynı anda ağda bekleyebilecek çağrılar, varsayılan 3), `ca_pem` (PEM biçiminde ek güvenilen kökler), `insecure_tls` (1, sertifika denetimini yalnızca localhost ve 127.x için atlar; diğer ana makineler her zaman denetlenir), `sdk` (bu SDK'yı saran bir motor plugin'inin adı, örneğin "godot"; oyunda kapalıyken sunucu bunu reddeder; NULL "native" demektir). Sonradan eklenen alanlar varsayılanlarını korusun diye `ansekai_options_init`'ten sonra doldurulur.
+Bir istemcinin başlangıçta aldığı şey. Alanlar: `size` (init tarafından ayarlanır, sürümleme için kullanılır), `url` (`https://ansekai.dev` gibi sunucu adresi), `game_key`, `storage_path` (oturum ve home için bir dosya; NULL bunları bellekte tutar), `timeout_ms` (tek bir çağrı, varsayılan 10000), `threads` (aynı anda ağda bekleyebilecek çağrılar, varsayılan 3), `ca_pem` (PEM biçiminde ek güvenilen kökler), `insecure_tls` (1, sertifika denetimini yalnızca localhost, 127.x adresleri ve ::1 için atlar; diğer ana makineler her zaman denetlenir), `sdk` (bu SDK'yı saran bir motor plugin'inin adı, örneğin "godot"; oyunda kapalıyken sunucu bunu reddeder; NULL "native" demektir). Sonradan eklenen alanlar varsayılanlarını korusun diye `ansekai_options_init`'ten sonra doldurulur.
 
 #### `ansekai_result` (struct)
 Bir çağrının nasıl bittiği. `request` (çağrının döndürdüğü kimlik), `status` (HTTP durumu, cevap yoksa 0), `error` (kod ya da başarıda NULL), `retry_after` (saniye, "rate_limited" ile), `body` (JSON, yoksa "null"), `protocol` (modülün istediği bağlantı; mevcut olan doğruysa boş), `body_size` (body içindeki bayt sayısı; belleğe okunan bir dosya sıfır içerebilir, bu yüzden strlen değil bunu kullan). Metinler callback dönene kadar yaşar; gerekeni kopyala.
@@ -293,7 +293,7 @@ Diğerlerinin çizildiği an: oda saati eksi `delay` (delay 0 ya da daha azsa 0.
 `ANSEKAI_SHAPE_CAPSULE` = 0, `SPHERE` = 1, `BOX` = 2.
 
 #### `ansekai_sync_options` (struct)
-`size`, `prefab`, `data` (en çok 1 KB JSON), `shape`, `radius` (0.4), `height` (1, kapsülün düz kısmı), `box[3]` (1x1x1), `center[3]` (0), `max_speed` (0 hız kontrolü yok demektir), `step` (0.3, bu yükseklikteki merdivenler duvar sayılmaz), `skin` (0.08), `position[3]`, `rotation[4]` (x, y, z, w). Varsayılanları `ansekai_sync_options_init` ayarlar.
+`size`, `prefab`, `data` (en çok 1 KB JSON), `shape`, `radius` (0.4), `height` (1, kapsülün düz kısmı), `box[3]` (1x1x1), `center[3]` (0), `max_speed` (0 hız kontrolü yok demektir), `step` (0.3, bu yükseklikteki merdivenler duvar sayılmaz), `skin` (0.08), `position[3]`, `rotation[4]` (x, y, z, w). Varsayılanları `ansekai_sync_options_init` ayarlar. `shape` ile `skin` arasındaki alanlar yalnızca Ansekai 1.18'e kadar olan sunucularda geçerlidir: daha yeni olanlar, `prefab` için odanın şablonunda panelden ayarlananla denetler. SDK bunları eski sunucular için göndermeyi sürdürür.
 
 #### `ansekai_sync_options_init`
 Bu varsayılanları ayarlar.
@@ -311,7 +311,7 @@ Başka bir oyuncunun nesnesinin bir oda zamanında nerede olduğunu, snapshot'la
 `ansekai.room.state` ile kodun yazdığı her şeyi tek bir JSON nesnesi olarak bir tampona (buffer) yazar, `ansekai_player` gibi.
 
 #### `ansekai_timeline` ve fonksiyonları
-`ansekai_timeline_create(count, kept_seconds)`, `_destroy`, `_push(time, values)`, `_sample(time, angles, out)`, `_clear`. Oda zamanına göre sayı snapshot'ları (başka bir oyuncunun x, y, z ve dönüşü). Bir timeline, onu kullanan thread'e aittir; client gerektirmez. En yeni olanın gerisinde `kept_seconds` kadar snapshot kalır (0 ya da daha azsa 1). En yeniden eski birini push etmek onu yerine koyar. `angles` içindeki i. bit, i. sayıyı kısa yoldan dönen radyan cinsinden bir açı olarak işaretler. Snapshot yokken sample 0 döndürür.
+`ansekai_timeline_create(count, kept_seconds)`, `_destroy`, `_push(time, values)`, `_sample(time, angles, out)`, `_clear`. Oda zamanına göre sayı snapshot'ları (başka bir oyuncunun x, y, z ve dönüşü). Bir timeline, onu kullanan thread'e aittir; client gerektirmez. En yeni olanın gerisinde `kept_seconds` kadar snapshot kalır (0 ya da daha azsa 1). En yeniden eski birini push etmek onu yerine koyar; zamanı ya da bir sayısı sonlu olmayan snapshot alınmaz. `angles` içindeki i. bit, i. sayıyı kısa yoldan dönen radyan cinsinden bir açı olarak işaretler. Snapshot yokken ya da zaman bir sayı değilken sample 0 döndürür.
 
 #### `ansekai_upload`, `ansekai_upload_file`, `ansekai_download`, `ansekai_download_file`
 Dosya depolama. Baytlar storage modülünü izler: kendi WebSocket'i ya da bir WebTransport akışı, aksi halde HTTPS. Diğer storage çağrıları (`storage.list`, `info`, `update`, `delete`, `url`) `ansekai_call` üzerinden gider. `options` JSON ya da NULL'dır: `{"name","access","folder","contentType"}`; `"id"` ile baytlar o dosyanın yerini alır ve kimliği kalır. Upload baytları dönmeden önce kopyalar. Upload_file diskten parça parça okur, asla bütün olarak değil; seçenekler aksini söylemedikçe ad dosya adıdır. Download belleğe okur (`body`, `body_size`; `offset` ve `length` bir parçayı okur, length 0 sona kadar okur). Download_file önce `path.part` dosyasına yazar ve yalnızca tüm baytlar geldiğinde `path`'e taşır; ağ yüzünden kopan ya da oyunun durdurduğu bir indirme `path.part` ve `path.part.etag` dosyalarını saklar, böylece aynı yola yapılan sonraki indirme devam eder; değişmiş bir dosya baştan başlar. Diğer hatalar geride bir şey bırakmaz. Gövde `{"path","size"}` biçimindedir.
@@ -393,7 +393,7 @@ Beş statik metinden birini döndürür, böylece oyun işaretçiyi saklayabilir
 Bir şablon adı gerektirir. `Client::match(template, region, done)` çağırır.
 
 #### `ansekai_cancel_match`
-`Client::cancel_matches()` çağırır. try/catch ile sarılmamıştır.
+Yalnızca bir sayacı artıran `Client::cancel_matches()` fonksiyonunu çağırır.
 
 #### `ansekai_join`
 Bir oda kimliği gerektirir. `Client::join(id, binary != 0, lambda)` çağırır; lambda bir `ansekai_room_event` kurar (boşsa error NULL) ve C callback'ini çağırır; NULL bir callback onu no-op yapar. Tutamacı döndürür.
@@ -426,7 +426,7 @@ JSON'u ayrıştırır, odayı bulur, `input(value)` çağırır; 1 ya da 0.
 Odayı alır; kalmamışsa NULL. Protokolünü dört statik metinden birine eşler (başka her şey "websocket" olur).
 
 #### `ansekai_room_time`, `ansekai_room_render_time`, `ansekai_room_ping`
-Time: `server_time()` ya da kalmamış bir oda için 0.0. Render time: `server_time()` eksi delay (delay 0'ın üstünde değilse 0.1), kalmamış oda için 0.0. Ping: `ping()` ya da -1.0. Bu üçünde try/catch yoktur.
+Time: `server_time()` ya da kalmamış bir oda için 0.0. Render time: `server_time()` eksi delay (delay 0'ın üstünde değilse 0.1), kalmamış oda için 0.0. Ping: `ping()` ya da -1.0.
 
 #### `ansekai_room_state`
 `copy_out(room->state_json(), buffer, size)` çağırır, kalmamış oda için 0.
@@ -459,10 +459,10 @@ Boş olmayan bir yol gerektirir. `Client::download(id, 0, 0, path, done)` çağ�
 `ansekai::Timeline` sarar.
 
 #### `ansekai_timeline_create`, `_destroy`, `_push`, `_sample`, `_clear`
-Create, count 0'ı reddeder ve istisnaları yakalar. Destroy siler. Push ve sample NULL argümanları reddeder; sample 1 ya da 0 döndürür. Clear boşaltır. Yalnızca create'te try/catch vardır; push, sample ve clear'da yoktur. Thread güvenliği yoktur: timeline başına bir thread.
+Create, count 0'ı reddeder ve istisnaları yakalar. Destroy siler. Push ve sample NULL argümanları reddeder; sample 1 ya da 0 döndürür. Clear boşaltır. Thread güvenliği yoktur: timeline başına bir thread.
 
 #### `ansekai_on_assigned`
-`Client::on_assigned` üzerindeki atanmış oda (assigned-room) dinleyicisini ayarlar ya da temizler. Lambda oda JSON metnini C callback'ine iletir. Bu fonksiyonda try/catch yoktur. `Client` içinde poll yalnızca bir oyuncu token'ı varken sorar ve dinleyici en son bildirdiği oda kimliği için tekrar tetiklenmez.
+`Client::on_assigned` üzerindeki atanmış oda (assigned-room) dinleyicisini ayarlar ya da temizler. Lambda oda JSON metnini C callback'ine iletir. `Client` içinde poll yalnızca bir oyuncu token'ı varken sorar ve dinleyici en son bildirdiği oda kimliği için tekrar tetiklenmez.
 
 ## Ayarlar, sabitler ve sınırlar
 
@@ -470,7 +470,7 @@ Create, count 0'ı reddeder ve istisnaları yakalar. Destroy siler. Push ve samp
 | --- | --- | --- |
 | `timeout_ms` varsayılanı | 10000 | tek bir çağrı için süre |
 | `threads` varsayılanı | 3 | aynı anda ağda bekleyebilecek çağrılar (bir eşleştirme beklemesi birini tutar) |
-| `insecure_tls` | 1 or 0 | sertifika denetimini yalnızca localhost ve 127.x için atlar |
+| `insecure_tls` | 1 or 0 | sertifika denetimini yalnızca localhost, 127.x ve ::1 için atlar |
 | sync varsayılanları | radius 0.4, height 1, box 1x1x1, step 0.3, skin 0.08, rotation (0,0,0,1) | `ansekai_sync_options_init` tarafından ayarlanır |
 | `ansekai_on_assigned` poll | 2 seconds | istemcinin atanmış oda için ne sıklıkla sorduğu |
 | Realtime ping | 20 s | WebSocket revision denetimi |
@@ -495,7 +495,7 @@ Create, count 0'ı reddeder ve istisnaları yakalar. Destroy siler. Push ve samp
 - Bir çağrıdan 0 dönmesi, hiçbir callback'in gelmeyeceği anlamına gelir. Onu bekleme.
 - `ansekai_cancel` callback'i "aborted" ile çalıştırır (yine poll üzerinden). Zaten ağda olan bir çağrı sunucuda çalışmış olabilir.
 - `ansekai_call` oturum rolünü metot adına göre seçer. Oturumu değiştiren yeni bir auth benzeri metot oraya eklenmelidir, yoksa oturum kaydedilmez.
-- Birkaç fonksiyonda try/catch yoktur (`ansekai_cancel_match`, `ansekai_on_assigned`, `ansekai_room_time`, `ansekai_room_render_time`, `ansekai_room_ping`, `ansekai_cancel`, `ansekai_cancel_transfer`, `ansekai_transfer_progress`); oradaki bir `Client` istisnası C'ye kaçar. Dayanmadan önce `Client`'ı kontrol et (belirsiz: o `Client` metotları fırlatabilir mi).
+- Hiçbir istisna C'ye geçemez. İşi istisna fırlatabilen her fonksiyon `guarded(otherwise, work)` ya da kendi try/catch'i içinde çalışır ve kalmamış bir client için ne veriyorsa onu verir.
 - NULL message ile `ansekai_room_send` JSON `null` gönderir (parsed, NULL'ı `null` sayar), reddedilmez.
 - Bir callback başka bir thread'de çalışırken `ansekai_destroy` çağırmak oyunun hatasıdır: poll ve destroy aynı thread'e aittir.
 - `ansekai_player` ve `ansekai_room_state` sıfır dahil gereken boyutu döndürür. `size`'dan büyük bir dönüş, metnin kesildiği anlamına gelir.

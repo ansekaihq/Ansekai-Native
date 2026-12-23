@@ -82,7 +82,7 @@ Bir bayt dizisini ayrıştırır. Kurucu `explicit Reader(const std::string &byt
 - `byte()`, `varint()`, `f32()`, `f64()`, `text()`: bir öğeyi okur ve ofseti ilerletir. Veri bittiğinde hepsi `Broken` fırlatır.
 - `value(int depth = 0)`: etiketli bir değeri okur ve `nlohmann::json` olarak döndürür.
 - `done()`: ofset sona ulaştığında doğrudur. Çağıranlar daha fazla veri gelip gelmediğini bilmek için kullanır (örneğin bir paketin isteğe bağlı bölümleri).
-- `need(std::size_t)` özel: o kadardan az bayt kalmışsa `Broken` fırlatır.
+- `need(uint64_t)` özel: o kadardan az bayt kalmışsa `Broken` fırlatır.
 
 #### `bool is_vector(const nlohmann::json &)`
 
@@ -142,7 +142,7 @@ Uç durumlar: ikili (binary) ya da atılmış (discarded) bir JSON değeri harit
 
 #### `Reader::Reader`, `Reader::need`
 
-Kurucu referansı saklar. `need(size)`, `offset_ + size > bytes_.size()` ise `Broken` fırlatır.
+Kurucu referansı saklar. `need(size)`, `size > bytes_.size() - offset_` ise `Broken` fırlatır: boyut, bir paketin adlandırdığı herhangi bir 64 bit sayı olabilir, bu yüzden ona hiçbir şey eklenmez.
 
 #### `Reader::byte`
 
@@ -158,7 +158,7 @@ En çok 10 grup okur (kaydırma 0, 7, ... 63). Her grup alt 7 bitini kaydırılm
 
 #### `Reader::text`
 
-Varint uzunluğu okur, sonra `need(size)`, o kadar baytı `substr` ile kopyalar, ilerler. `need` kopyadan önce yapılır, bu yüzden sadece fazla büyük olan sahte bir uzunluk `Broken` fırlatır. Uç durum: `need` `offset_ + size` hesaplar ve 2^64'e yakın bir uzunluk için bu toplam küçük bir sayıya sarıp (wrap) denetimi geçebilir (belirsiz: denenmedi; `substr` sonra verinin kalanına kırpar ve `offset_` de sarar, yani böyle bir paket olması gerektiği gibi reddedilmez). `static_cast<std::size_t>(size)` dönüşümü 64 bitte sorun değildir; 32 bitlik bir platformda 4 GB üstü bir uzunluk sarardı (belirsiz: kodda ele alınmamış).
+Varint uzunluğu okur, sonra `need(size)`, o kadar baytı `substr` ile kopyalar, ilerler. `need` kopyadan önce yapılır, bu yüzden paketten uzun bir uzunluk, 2^64'e yakın olanı da, `Broken` fırlatır (`tests/wire.cpp`). Ondan sonra `static_cast<std::size_t>(size)` dönüşümü her platformda doğrudur.
 
 #### `Reader::value`
 

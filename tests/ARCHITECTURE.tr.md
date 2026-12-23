@@ -17,10 +17,11 @@ CMakeLists.txt ---- FetchContent --> mbedtls, nlohmann_json, mlkem-native, ngtcp
    tests/netfault.c  (ayrı .so, LD_PRELOAD)
    tests/siv.cpp + src/siv.cpp         (kütüphane yok, iç kod)
    tests/storage.cpp + src/storage.cpp (kütüphane yok, iç kod)
-   tests/tls_group.cpp + tls/pico/net/kem/webtransport.cpp (iç kod)
+   tests/tls_group.cpp + tls/pico/net/kem/fields/webtransport.cpp (iç kod)
+   tests/{wire,http,roads,client}.cpp --> ansekai_inside (statik: src/*.cpp + tests/server.cpp)
 ```
 
-Sürücü: `Ansekai/backend/tests/e2e/native.py` gerçek bir sunucu başlatır ve derlenmiş programları çalıştırır. CI (`.github/workflows/build.yml`) birkaç platformda derler ve `ansekai_timeline` ile `ansekai_storage` çalıştırır (Android ve iOS'ta çalıştırmaz).
+Sürücü: `Ansekai/backend/tests/e2e/native.py` gerçek bir sunucu başlatır ve derlenmiş programları çalıştırır. CI (`.github/workflows/build.yml`) birkaç platformda derler ve `ansekai_timeline`, `ansekai_storage` ile dört `ansekai_test_*` programını çalıştırır (Android ve iOS'ta hiçbirini, Windows'ta yalnızca ilkini).
 
 ## Ana veri akışları
 
@@ -50,7 +51,7 @@ Build akışı: configure sabitlenmiş arşivleri indirir, nghttp3'ü yamalar, n
 ## Durum ve nerede yaşar
 
 - Bellek: her program globaller (`client`, `last`, answer struct'ları) ve yardımcı tamponlar tutar; çıkıştan sonra hiçbir şey kalmaz.
-- Dosyalar: `smoke.c` oturumu argüman olarak verilen storage dosyasında tutar (başta silinir); `files.c` verilen klasöre `level.bin`, `level.copy`, `resume.bin` ve `.part` / `.part.etag` yan dosyalarını yazar; `storage.cpp` `ansekai-storage-<pid>` geçici klasörünü yapar; build `build/generated/` yazar (`roots.cpp`, `ngtcp2_crypto_mbedtls.c`).
+- Dosyalar: `smoke.c` oturumu argüman olarak verilen storage dosyasında tutar (başta silinir); `files.c` verilen klasöre `level.bin`, `level.copy`, `resume.bin` ve `.part` / `.part.etag` yan dosyalarını yazar; `storage.cpp` `ansekai-storage-<pid>`, `client.cpp` `ansekai-client-<pid>` geçici klasörünü yapar; build `build/generated/` yazar (`roots.cpp`, `ngtcp2_crypto_mbedtls.c`).
 - Veritabanı: bu modülde yok. Veriyi konuştuğu sunucu tutar.
 
 ## Thread'ler ve kilitler
@@ -58,6 +59,7 @@ Build akışı: configure sabitlenmiş arşivleri indirir, nghttp3'ü yamalar, n
 - Test programları tek thread'den poll eder. `files.c` `threads = 1` koyar, böylece çağrılar tek sırada bekler ve iptal testleri kesin sonuç verir.
 - `tls_group.cpp` `quic` modunda `wt::Transport` içindeki bir okuyucu thread'e güvenir; oturum bileti okunsun diye 300 ms uyur.
 - Mbed TLS SDK'nın kendi mutex'leriyle kilitler (`src/mbedtls/config.h`); picotls logu thread güvenli olmadığı için `PTLS_HAVE_LOG=0`.
+- `server.cpp` her bağlantıya kendi thread'ini verir, bir testin cevapları paylaştıklarını kilitler. Yıkıcısı soketleri kapatır ve thread'leri bekler.
 - `netfault.c` `rand_r` ile sabit tohum kullanır; kilit yok.
 
 ## Nasıl başarısız olur, nasıl toparlanır
@@ -70,7 +72,7 @@ Build akışı: configure sabitlenmiş arşivleri indirir, nghttp3'ü yamalar, n
 ## Güvenlik sınırları
 
 - Güvendikleri: işaret edildiği sunucu; `ca pem` verilmezse gömülü CA kökleri; `insecure_tls` sadece yerel test sunucusu için.
-- Kontrol ettikleri: sertifika hataları (`smoke.c untrusted` `certificate_error` bekler); sahte Self packet'ler reddedilir (`siv.cpp`); oyuncunun token'ını tutan oturum dosyası sadece sahibine açıktır (`storage.cpp`); anahtar değişimi grubu (`tls_group.cpp`, örneğin `X25519MLKEM768`); sunucu tarafı hile önleme düzeltmesi (`sync.c`).
+- Kontrol ettikleri: sertifika hataları (`smoke.c untrusted` `certificate_error` bekler); adresler, boyutlar, yeniden gönderilen paketler ve yanlış biçimli cevaplar (`wire.cpp`, `http.cpp`, `roads.cpp`, `client.cpp`); sahte Self packet'ler reddedilir (`siv.cpp`); oyuncunun token'ını tutan oturum dosyası sadece sahibine açıktır ve asla bir bağın üzerinden yazılmaz (`storage.cpp`); anahtar değişimi grubu (`tls_group.cpp`, örneğin `X25519MLKEM768`); sunucu tarafı hile önleme düzeltmesi (`sync.c`).
 - Örnekler JSON'u `snprintf` ile kurar, `strstr` ile okur: sadece test için, oyunlar için örnek desen değil.
 
 ## Performans sınırları
@@ -101,11 +103,12 @@ Build akışı: configure sabitlenmiş arşivleri indirir, nghttp3'ü yamalar, n
 | `tests/siv.cpp` | `test_native_siv` |
 | `examples/live.c` | `test_native_reconnect` (belirsiz: eşleme fonksiyon adından varsayıldı) |
 | `tests/storage.cpp` | CI (Windows dışı) |
+| `tests/wire.cpp`, `tests/http.cpp`, `tests/roads.cpp`, `tests/client.cpp` | CI (Windows dışı) |
 
 ## Nasıl eklenir / değiştirilir
 
 1. Yeni sunucu örneği: `examples/<name>.c` oluştur, `<name>` adını `foreach(example smoke rooms live links files sync)` listesine ekle, `heard` / bekleme yardımcısı / `failed` / `ok` desenini izle, `native.py` içine `test_native_<name>` ekle.
-2. Yeni iç test: `tests/<name>.cpp` yaz, gereken `src/*.cpp` ile `add_executable` ekle, `src` include'unu ver, sadece gerekeni bağla; hepsi `if(ANSEKAI_EXAMPLES)` içinde.
+2. Yeni iç test: `tests/<name>.cpp` yaz, gereken `src/*.cpp` ile `add_executable` ekle, `src` include'unu ver, sadece gerekeni bağla; hepsi `if(ANSEKAI_EXAMPLES)` içinde. Kütüphanenin çoğunu ya da bir sunucu isteyen bir test `foreach(test wire http roads client)` listesine girer: `ansekai_inside`'a bağlanır ve `tests/server.hpp`'yi kullanabilir.
 3. Yeni ağ hatası: `tests/netfault.c` içine `dlsym(RTLD_NEXT, ...)` ile bir override ekle, yeni bir `ANSEKAI_TEST_*` değişkeni oku, `test_native_faults` içinde ayarla.
 4. Yeni kütüphane kaynağı: `src/<name>.cpp` dosyasını `sources` listesine ekle; kaynakları doğrudan derleyen test hedefleri gerekiyorsa oraya da ekle.
 5. Yeni dışa açılan C fonksiyonu: ayrıca `src/exports.map` ve header'daki export makrosu (belirsiz: `exports.map` içeriği burada okunmadı).

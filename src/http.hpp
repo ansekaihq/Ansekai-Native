@@ -22,7 +22,7 @@ namespace ansekai::http
         int port = 0;
         std::string base; // Like /game, empty for the root
 
-        // Read an address like https://ansekai.dev:8443/base, nothing when it isn't one
+        // Read an address like https://ansekai.dev:8443/base, nothing when it isn't one or holds a letter no address has
         static std::optional<Url> parse(const std::string &text);
 
         // The address again without a slash at the end
@@ -51,6 +51,8 @@ namespace ansekai::http
 
         // How far the bytes went each way, false stops the call with "aborted"
         std::function<bool(uint64_t done, uint64_t total)> progress{};
+
+        int timeout_ms = 0; // For a server that isn't worth the whole wait of the pool, 0 takes that one
     };
 
     struct Response
@@ -76,6 +78,7 @@ namespace ansekai::http
         Pool &operator=(const Pool &) = delete;
 
         // Send a request and read its answer, error is "network_error", "timeout" or a TLS problem when no answer came
+        // A header with a line end or another control character in it is no header, the error is "invalid_request" and nothing goes out
         std::optional<Response> send(const Url &url, const Request &request, std::string &error);
 
     private:

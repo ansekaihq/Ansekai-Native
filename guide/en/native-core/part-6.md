@@ -82,7 +82,7 @@ Parses a byte string. Constructor `explicit Reader(const std::string &bytes)` ke
 - `byte()`, `varint()`, `f32()`, `f64()`, `text()`: read one item and move the offset. All throw `Broken` when data runs out.
 - `value(int depth = 0)`: read a tagged value and return it as `nlohmann::json`.
 - `done()`: true when the offset has reached the end. Callers use it to know if more data follows (for example, optional parts of a packet).
-- `need(std::size_t)` private: throws `Broken` if fewer than that many bytes remain.
+- `need(uint64_t)` private: throws `Broken` if fewer than that many bytes remain.
 
 #### `bool is_vector(const nlohmann::json &)`
 
@@ -142,7 +142,7 @@ Returns `bytes_`.
 
 #### `Reader::Reader`, `Reader::need`
 
-Constructor stores the reference. `need(size)` throws `Broken` if `offset_ + size > bytes_.size()`.
+Constructor stores the reference. `need(size)` throws `Broken` if `size > bytes_.size() - offset_`: the size may be any 64 bit number a packet names, so nothing is added to it.
 
 #### `Reader::byte`
 
@@ -158,7 +158,7 @@ Reads up to 10 groups (shift 0, 7, ... 63). Each group adds its low 7 bits shift
 
 #### `Reader::text`
 
-Reads the varint length, then `need(size)`, copies that many bytes with `substr`, advances. The `need` is done before the copy, so a fake length that is simply too big throws `Broken`. Edge case: `need` computes `offset_ + size`, and for a length near 2^64 that sum can wrap around to a small number and pass the check (unclear: not tested; `substr` then clamps to the rest of the data and `offset_` wraps too, so such a packet is not rejected as it should be). The cast `static_cast<std::size_t>(size)` is fine on 64 bit; on a 32 bit platform a length above 4 GB would wrap (unclear: not handled in code).
+Reads the varint length, then `need(size)`, copies that many bytes with `substr`, advances. The `need` is done before the copy, so a length longer than the packet throws `Broken`, also one near 2^64 (`tests/wire.cpp`). After it the cast `static_cast<std::size_t>(size)` holds on every platform.
 
 #### `Reader::value`
 

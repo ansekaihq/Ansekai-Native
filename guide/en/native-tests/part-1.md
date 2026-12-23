@@ -8,7 +8,7 @@ This part holds the files around the library, not the library itself:
 
 - `CMakeLists.txt` and `cmake/no_check.cmake`: how the SDK and all its third-party libraries are built.
 - `examples/*.c`: seven small programs (smoke, rooms, live, links, files, sync, dns). They are examples of the C API, but their real job is to be driven by the end-to-end tests of the backend (`Ansekai/backend/tests/e2e/native.py`) against a real running server. Each prints `ok` and returns 0, or prints `FAILED <step>` and returns 1 (usage error returns 2).
-- `tests/*`: small test programs that need no server or that reach inside the library: `timeline.c`, `siv.cpp`, `storage.cpp`, `tls_group.cpp`, and `netfault.c` (a fault-injection library loaded with `LD_PRELOAD`).
+- `tests/*`: small test programs that need no server or that reach inside the library: `timeline.c`, `siv.cpp`, `storage.cpp`, `tls_group.cpp`, `wire.cpp`, `http.cpp`, `roads.cpp` and `client.cpp` (with their own small server in `server.cpp`), and `netfault.c` (a fault-injection library loaded with `LD_PRELOAD`).
 
 ## How it works from start to finish
 
@@ -78,7 +78,7 @@ For `mbedcrypto`, `mbedx509`, `mbedtls` the folder `src/mbedtls` is added to the
 `third_party/cacert.pem` (Mozilla roots as curl publishes them) is read as HEX, turned into `0x..,` bytes with a regex, and written as `build/generated/roots.cpp`. It defines `ansekai::tls::kRoots` (bytes plus a trailing 0x00 so it is a C string) and `ansekai::tls::kRootsSize = sizeof(kRoots)`. This is the built-in set of CA roots a server certificate is checked against. Edge case: `kRootsSize` includes the terminating zero byte.
 
 #### Variable `sources`
-List of library sources: `capi`, `client`, `http`, `kem`, `link`, `net`, `pico`, `realtime`, `rooms`, `siv`, `storage`, `timeline`, `tls`, `webtransport`, `websocket`, `websocket_file`, `wire` (all `src/*.cpp`) plus the generated `roots.cpp`. To add a source file, add it here.
+List of library sources: `capi`, `client`, `fields`, `http`, `kem`, `link`, `net`, `pico`, `realtime`, `rooms`, `siv`, `storage`, `timeline`, `tls`, `webtransport`, `websocket`, `websocket_file`, `wire` (all `src/*.cpp`) plus the generated `roots.cpp`. To add a source file, add it here.
 
 #### Target `ansekai`
 `add_library(ansekai SHARED ...)` when `ANSEKAI_SHARED`, with `ANSEKAI_BUILDING` private and `ANSEKAI_SHARED` public definitions (the header uses them to choose export/import). Otherwise STATIC. Always `ANSEKAI_SDK_VERSION` as a private definition. Public include `include/`; private includes `src/` and the build `generated/` dir.
@@ -93,9 +93,10 @@ Links privately to `ansekai_quic mbedtls mbedx509 mbedcrypto ansekai_mlkem nlohm
 - For each of `smoke rooms live links files sync`: executable `ansekai_<name>` from `examples/<name>.c`, linked to `ansekai` (and `m` on non-Windows for math).
 - `ansekai_timeline` from `tests/timeline.c` (needs no server).
 - Only on Linux: `ansekai_dns` from `examples/dns.c`, and the shared library `ansekai_netfault` from `tests/netfault.c` linked with `${CMAKE_DL_LIBS}` (it uses `dlsym`).
-- `ansekai_tls_group` from `tests/tls_group.cpp` compiled together with `src/tls.cpp`, `src/pico.cpp`, `src/net.cpp`, `src/kem.cpp`, `src/webtransport.cpp` and `roots.cpp`, because it reaches inside the library (internal classes are hidden in the shared library). It links the same dependencies as the library.
+- `ansekai_tls_group` from `tests/tls_group.cpp` compiled together with `src/tls.cpp`, `src/pico.cpp`, `src/net.cpp`, `src/kem.cpp`, `src/fields.cpp`, `src/webtransport.cpp` and `roots.cpp`, because it reaches inside the library (internal classes are hidden in the shared library). It links the same dependencies as the library.
 - `ansekai_siv` from `tests/siv.cpp` plus `src/siv.cpp`, linked only to `mbedcrypto`.
-- `ansekai_storage` (non-Windows only) from `tests/storage.cpp` plus `src/storage.cpp`, linked only to nlohmann_json.
+- `ansekai_storage` (non-Windows only) from `tests/storage.cpp` plus `src/storage.cpp` and `src/fields.cpp`, linked only to nlohmann_json.
+- `ansekai_inside` (non-Windows only), a static library of all `sources` plus `tests/server.cpp`, and on top of it `ansekai_test_wire`, `ansekai_test_http`, `ansekai_test_roads` and `ansekai_test_client`. They need most of the library, so they share one build of it.
 
 ### `cmake/no_check.cmake` — patch script for nghttp3
 
@@ -396,7 +397,8 @@ Returns true if `stat` works and the mode has no group/other bits (`(mode & 077)
 1. `umask(022)` so that a normal file would be created world-readable if the code did not set modes itself.
 2. Makes a temp folder `ansekai-storage-<pid>` and a path `session.json`. Creates a `Storage`, `set("session","a token")`; the file must be private.
 3. Adds group and other read bits (as an old version could have left it). A new `Storage` on the same path must read back `a token`; then `set` another token; the file must be private again (the write closes it).
-4. Removes the folder, prints `ok`. On a failure it returns 1 without removing the folder (a leftover temp folder).
+4. Puts symbolic links to another file under `session.json.tmp` and under `session.json` itself and sets a token: the other file keeps its text, the session file is a real private file again, and nothing half written stays beside it.
+5. Removes the folder, prints `ok`. On a failure it returns 1 without removing the folder (a leftover temp folder).
 `Storage` is scoped in braces so its destructor runs and the file is written/closed before checks.
 
 ### `tests/timeline.c` — the timeline of the C API
@@ -415,7 +417,27 @@ True when the difference is under 1e-9.
 - Angle flag: the third argument of `_sample` is a bit mask of which slots are angles (`1u << 2` = slot 2). From 3 to -3 radians it must go the short way across pi, giving about +-pi. Without the flag, the plain number goes straight, giving 0.
 - Before the first snapshot (time 50) gives the first values; after the last (time 500) gives the last values.
 - Pushing time 103: snapshots older than one second behind the newest are dropped, so sampling at 100 gives the value 10 (the 101 snapshot, the older ones are gone); "the two newest always stay".
+- A snapshot with a time or a number that is not finite is left out, and sampling at NaN returns 0, also with one snapshot; an endless time gives the first or the last one.
 - `_clear` makes sampling return 0 again. `_destroy`. Prints `ok`.
+
+### `tests/server.hpp` and `tests/server.cpp` — the server of the inside tests
+
+Not a program: a small server on 127.0.0.1 that a test tells what to say, right or wrong. Only in the test programs, never in the library.
+
+- `make_certificate(for_server)`: a root and a certificate for `localhost` made for the run with Mbed TLS, with `serverAuth` or `clientAuth` as its extended key usage. No key lies in the repository.
+- `Server(talk, certificate, old)`: listens on a free port, each connection runs `talk` on its own thread. Plain without a certificate, TLS with one, `old` stops at TLS 1.2. `port()`, `connections()`.
+- `Connection`: `write(bytes)`, `read()`, `read(size)` and `request()` (a head with its body).
+- `answers(reply)`: a `talk` that answers every request with the `{status, body}` the function gives for its path.
+- `check(ok, what)`: prints `FAILED what` when not ok.
+
+### `tests/wire.cpp`, `tests/http.cpp`, `tests/roads.cpp`, `tests/client.cpp` — the library from inside
+
+They print `ok`, or the check that failed and return 1. No Ansekai server is needed.
+
+- `wire.cpp`: packets whose sizes go past their end or wrap around, lists without an end, JSON that nests too deep, fields of another type, texts that are not UTF-8, and which hosts count as this machine.
+- `http.cpp`: chunks of every size with and without a sink, headers without an end, what is an address and what is not, a header with a line end in it, and `timeout_ms` of one request.
+- `roads.cpp`: `Window`, a TCP link that hears a packet sent again only once, a WebSocket (plain and TLS) that answers a ping while nothing else happens and one that came with the answer to the upgrade, and messages of the wrong shape or callbacks that throw between good ones.
+- `client.cpp`: which server a whole `Client` goes to: the home of a first start, a new home, a home kept while the given address is down, one of another address, a 421, a home that went away (it waits 10 seconds for that), plain HTTP named by an https server for a home, a room and a region; the certificate of a client; servers known for the hybrid; answers of every wrong shape.
 
 ### `tests/tls_group.cpp` — which key exchange did a connection agree on
 
@@ -465,7 +487,7 @@ Note: `argv[5]` is the path for quic but `twice` for tls; with `quic` the option
 - The examples are tests of the backend, not stand-alone demos: they expect templates (`native_duel`, `native_pair`), a world with a wall at x=4.5, a published `tr` content with the word `Oyna`, and storage/data modules set to a specific protocol. Without the e2e setup they fail.
 - `ansekai_files` uses `threads = 1` on purpose, so cancel tests are deterministic. Do not raise it.
 - Some usage lines are shorter than the real argument list (`rooms.c`, `files.c`); the code is the truth.
-- Test programs that reach inside the library (`tls_group`, `siv`, `storage`) compile library sources directly. If you rename a source file or add a dependency to `src/tls.cpp`, `src/net.cpp`, `src/webtransport.cpp`, `src/pico.cpp`, `src/kem.cpp`, `src/siv.cpp` or `src/storage.cpp`, update the file lists in `CMakeLists.txt` for these executables too, otherwise the link fails.
+- Test programs that reach inside the library (`tls_group`, `siv`, `storage`) compile library sources directly. The four `ansekai_test_*` take the whole `sources` list. If you rename a source file or add a dependency to `src/tls.cpp`, `src/net.cpp`, `src/webtransport.cpp`, `src/pico.cpp`, `src/kem.cpp`, `src/siv.cpp` or `src/storage.cpp`, update the file lists in `CMakeLists.txt` for these executables too, otherwise the link fails.
 - `netfault` only works on Linux with `LD_PRELOAD` and only overrides `getaddrinfo`, `connect` and `recv`.
 - The nghttp3 `check` target patch and the picotls glue rewrite are text replaces of upstream files; changing a version of ngtcp2/nghttp3/picotls needs a configure test.
 - Hidden symbols: a new exported C function must also be in `src/exports.map` (Linux) and the header's export macro, or a shared build will not show it (unclear: the exact contents of `exports.map` were not part of this chunk).

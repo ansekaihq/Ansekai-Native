@@ -34,7 +34,7 @@ Step by step:
 
 1. The constructor checks the URL, the key and TLS setup. If something is wrong, `problem_` is set (`invalid_url`, `invalid_key`, or a TLS error) and every call returns 0. Otherwise it reloads the saved "home" and "session" from `Storage` (files on the device) and starts the worker threads.
 2. `call()` makes a `Job` with the current token, puts it in `jobs_`, and wakes a worker.
-3. The worker calls `run()`. `locate()` asks once (`GET /api/network/home`) which server holds the game, and remembers it. `send()` picks a road or HTTP. HTTP goes through `over_http` -> `request` -> `exchange`.
+3. The worker calls `run()`. `locate()` asks once per start (`GET /api/network/home`) which server holds the game; the home kept on the device stands in while there is no answer. `send()` picks a road or HTTP. HTTP goes through `over_http` -> `request` -> `exchange`.
 4. The server may reply with hints in headers: `x-ansekai-protocol` (which connection this module wants), `x-ansekai-lane`, `x-ansekai-browser` (what to use when tcp/udp can't open), `x-ansekai-files` (where file bytes go). `follow()` stores them in the lane and the worker opens the wanted road right after the answer has been queued.
 5. `after()` applies session changes (a login stores token + player on the device and tells the realtime module).
 6. `finish()` queues the callback. The game's `poll()` runs it.
@@ -54,7 +54,7 @@ What the game gives the client.
 - `storage_path`: where to keep the small device files (home, session, content cache). Used by `Storage`.
 - `timeout_ms` (default 10000): used by TLS config and every connection. Never below 1 (`timeout_ms()` clamps).
 - `threads` (default 3): worker threads. The constructor clamps to 1..`kMaxThreads` (16).
-- `ca_pem`: extra root certificates in PEM. `insecure_tls`: skip certificate check (for local testing only).
+- `ca_pem`: extra root certificates in PEM. `insecure_tls`: skip the certificate check of a server on this machine (for local testing only).
 - `sdk` (default `"native"`): name told to the server in `X-Ansekai-SDK` together with the version (so a Godot wrapper can say `godot`).
 
 #### `struct Result`
@@ -87,7 +87,7 @@ Copying is deleted. Public methods are described below with their implementation
 - `struct Job`: one queued unit: `id`, `method`, `params`, `session`, `token` (copied at call time, so a later login doesn't change an old call), `done`, and `task` (work of its own instead of a call, like waiting in line or a transfer).
 - `struct Lane`: per module key: `wanted` (default "http"), `road`, `opening` (a thread is opening it), `held` (the realtime module keeps its road even if HTTP is asked), `exchange` (key exchange name learned for tcp/udp), `browser` (fallbacks), `link_failed` (time tcp/udp failed).
 - `struct Transfer`: `done`, `total`, `cancelled` atomics for an upload/download.
-- Members: `options_`, `origin_` (the address the game was given), `home_` (where the game really lives), `located_`, `storage_`, `tls_`, `problem_`, `session_` (JSON `{token, player, expiresAt}` or null), `session_listener_`, mutexes `state_` (home and session) and `locating_` (one thread asks for the home), `lanes_`/`plugin_lanes_`/`webtransport_ports_`/`file_road_`/`file_session_`/`webtransport_blocked_` (an atomic flag, so it can also be read without the lock) under `lanes_mutex_`, the queue `jobs_` with `jobs_mutex_`, `wake_`, `stopping_`, `next_id_`, the queue `finished_` with `finished_mutex_`, `threads_`, `realtime_`, rooms (`rooms_`, `next_room_`, `rooms_mutex_`), `match_round_`, `transfers_` (with `transfers_mutex_`), the sets `active_`, `cancelled_`, `matches_` (all three under `jobs_mutex_`), and the "assigned room" listener state (`assigned_`, `assigned_room_`, `assigned_asking_`, `assigned_next_`, `assigned_mutex_`).
+- Members: `options_`, `origin_` (the address the game was given), `home_` (where the game really lives), `located_`, `asked_` (when the origin was last asked, under `locating_`), `storage_`, `tls_`, `problem_`, `session_` (JSON `{token, player, expiresAt}` or null), `session_listener_`, mutexes `state_` (home and session) and `locating_` (one thread asks for the home), `lanes_`/`plugin_lanes_`/`webtransport_ports_`/`file_road_`/`file_session_`/`webtransport_blocked_` (an atomic flag, so it can also be read without the lock) under `lanes_mutex_`, the queue `jobs_` with `jobs_mutex_`, `wake_`, `stopping_`, `next_id_`, the queue `finished_` with `finished_mutex_`, `threads_`, `realtime_`, rooms (`rooms_`, `next_room_`, `rooms_mutex_`), `match_round_`, `transfers_` (with `transfers_mutex_`), the sets `active_`, `cancelled_`, `matches_` (all three under `jobs_mutex_`), and the "assigned room" listener state (`assigned_`, `assigned_room_`, `assigned_asking_`, `assigned_next_`, `assigned_mutex_`).
 
 ### `src/client.cpp` — the implementation
 
@@ -108,8 +108,17 @@ Set of `realtime.subscribe`, `realtime.unsubscribe`, `realtime.ping`. Over HTTP 
 #### `browser_modes(text)`
 Splits a comma list from `x-ansekai-browser`. Keeps only `webtransport` and `websocket`, each once, in order. Example: `"webtransport,foo,websocket,websocket"` gives `[webtransport, websocket]`.
 
-#### `text_of(value, name)`
-Safe string read: returns the string at `name` or `""` if missing or not a string. Used everywhere to avoid JSON exceptions.
+#### Safe JSON reads (`src/fields.hpp`, `src/fields.cpp`)
+Everything a server sent is read through these, so a missing field or one of another type never throws. `read_json(text)` parses and gives a discarded value for broken JSON or one deeper than `kMaxDepth` (300 levels; the server itself reads 256). `write_json(value)` writes a text for the game and puts the sign for an unknown letter where bytes are not UTF-8. `field_of(value, name)` gives a field or null; `text_of`, `whole_of`, `number_of`, `flag_of` and `port_of` give it as a string, a whole number, a number, a bool or a port, or their fallback.
+
+#### `guarded(work)`
+Runs the work of a call and turns an exception into a failed `Result`, so nothing ends the worker thread: `invalid_json` for a text of the game that is not UTF-8 or nests too deep, `server_error` for anything else.
+
+#### `read_reply(reply, result)`
+Fills status, body, error and `retryAfter` of a `Result` from a reply that came over a road. Used by both `over_road` methods.
+
+#### `open_beside(path, append)`
+Opens the `.part` and `.part.etag` files of a download. On non-Windows a symbolic link under that name is refused (`O_NOFOLLOW`).
 
 #### `failed(error)`
 Builds a `Result` that has only `error` set (status 0).
@@ -118,7 +127,7 @@ Builds a `Result` that has only `error` set (status 0).
 Percent-encodes for a URL query. Letters, digits and `- _ . ~` stay; every other byte becomes `%XX`. Example: `"a b"` becomes `a%20b`.
 
 #### `hex_of(bytes)` and `bytes_of_hex(hex)`
-Bytes to lowercase hex, and back. `bytes_of_hex` ignores a last odd digit and does not validate characters (bad input gives garbage bytes, not an error).
+Bytes to lowercase hex, and back. `bytes_of_hex` gives an empty string when the text is not hex or has an odd digit.
 
 #### `module_of(method)`
 The part before the first dot: `"data.get"` gives `"data"`. This is the lane key of normal calls.
@@ -127,7 +136,7 @@ The part before the first dot: `"data.get"` gives `"data"`. This is the lane key
 Returns `options_.sdk + "/" + ANSEKAI_SDK_VERSION` (the version comes from the project version in CMake). Sent as `X-Ansekai-SDK`.
 
 #### `Client::Client(options)`
-Described in "start to finish". Order: parse URL, check key, check TLS error, set `origin_` and `home_`, load saved `home` (accepted only if it is https, or the given origin is not https: a secure game never downgrades), load saved `session` (must be an object with a token), create `Realtime`, start threads. On error it returns early with `problem_` set and no threads. Storage failures are silent (the storage object handles them).
+Described in "start to finish". Order: parse URL, check key, check TLS error, set `origin_` and `home_`, load the saved `home` (only one kept with the same origin, and through `address_of`; any other is removed), give the servers saved under `hybrid` to `tls_` and keep new ones, load saved `session` (must be an object with a token), create `Realtime`, start threads. On error it returns early with `problem_` set and no threads. Storage failures are silent (the storage object handles them).
 
 #### `Client::~Client()`
 Shutdown order matters: set `stopping_` and clear queued jobs; bump `match_round_` so waits in line end; let go every room (swap out of `rooms_` and drop them, outside the lock); take every road out of the lanes (and `file_session_`) and `close()` them so no thread waits for its timeout; stop realtime; wake and join all workers. Callbacks still sitting in `finished_` are never run.
@@ -182,9 +191,9 @@ Builds an `http::Request` with a JSON content type and the body text, calls `exc
 
 #### `Client::exchange(pool, request, token, again, busy)`
 The one door for every HTTP call. Adds `X-Ansekai-Key`, `X-Ansekai-SDK` and `Authorization: Bearer` (if a token). Sends to `home_`. Then:
-- No response: if not already retried, the error is not `aborted`/`read_failed`/`write_failed`, and a remembered home differs from the origin, `forget_home` + `locate` and one retry (the saved home may be stale).
+- No response: if not already retried and the error comes from the network (not `aborted`, `read_failed`, `write_failed` or `invalid_request`), `home_moved` asks the origin again and the call goes once more when the game lives somewhere else.
 - Reads headers `x-ansekai-protocol` (accepted values http, websocket, webtransport, tcp, udp), `x-ansekai-lane`, `x-ansekai-files`, `x-ansekai-browser`, `etag` (strips `W/` and quotes).
-- Status 421: the body names a new `home`. It is accepted only if https or the origin is not https. It is saved to storage and the call repeats once.
+- Status 421: the body names a new `home`. `told_home` decides whether it counts and keeps it; the call then repeats once.
 - Status 503 with error `busy` (up to `kBusyTries` times): sleeps `retry-after` seconds (1 if missing) times a random 0.5..1.5, so a crowd turned away together does not return together, and retries.
 - Status >= 400: `error` from the body or `server_error`, and `retryAfter` if an integer.
 - `body` is `"null"` when empty or not JSON, else the raw text.
@@ -215,7 +224,7 @@ Opens the road a module wants. Returns null if another thread is already opening
 3. WebTransport (needs https and not blocked), with the key in the address `/api/webtransport?key=...&module=...`.
 4. WebSocket `/api/socket?key=...&module=...` if allowed.
 5. Under the lock: clear `opening`, swap the new road in, close the old one outside the lock.
-Caution: with `opening` set and a failure, `opening` is cleared anyway (the final lock block always runs).
+Caution: `opening` is cleared however the function ends, also by an exception: a guard object made right after it was set does it.
 
 #### `Client::follow(key, protocol, browser, move)`
 The module said what connection it wants. Stores `browser`, maps `webtransport` to `websocket` if blocked, sets `lane.wanted`. If the wanted road is not there, not resting, and not being opened, sets `move = key` (the worker opens it after the answer). A tcp/udp counts as "resting" when the lane has an alive road (the one standing in) and `link_failed` is less than `kLinkRetry` ago (so a blocking network does not make each call wait for a timeout). If it wants HTTP and a road exists that is not `held`, closes that road.
@@ -224,10 +233,22 @@ The module said what connection it wants. Stores `browser`, maps `webtransport` 
 Normally `module_of(method)`. For `plugins.call` with a known `name` in `plugin_lanes_`, that plugin's own lane.
 
 #### `Client::locate(pool)`
-Makes sure the home is known. `locating_` lets one thread ask while others wait. It calls `GET /api/network/home` on the origin. An https origin never accepts an http home. Whatever happens, `located_` becomes true (an old server or a down server just keeps the given address). A found home is saved to storage.
+Makes sure the origin was asked once in this run. `locating_` lets one thread ask while others wait. It calls `ask_home`, and whatever happens `located_` becomes true.
 
-#### `Client::forget_home()`
-If the home differs from the origin, go back to the origin, clear `located_` and the saved home; returns true. Otherwise false.
+#### `Client::ask_home(pool)`
+`GET /api/network/home` on the origin, called under `locating_`. When a home other than the origin is known it waits `kKnownHomeWaitMs` at most. A 404 or an empty `home` means the origin itself, a `home` that `address_of` accepts replaces the current one, anything else (no answer, a 500) leaves the current one.
+
+#### `Client::take_home(home)`
+Sets `home_` and saves `{origin, url}` under `home` in the storage; nothing is saved when the home is the origin itself. The file is only written when the note changed.
+
+#### `Client::told_home(server, home)`
+A 421 of `server`. If the home changed while the call was on its way, what `server` says is ignored and the call goes to the new home. Otherwise the named address counts when `address_of` accepts it. Returns true when the call has another server to go to.
+
+#### `Client::home_moved(pool, silent)`
+The home `silent` did not answer. Unless another call already found a new home, the home is the origin itself, or the origin was asked in the last `kHomeRest`, it asks the origin again. True when the home is another one now. A home that stays the same is kept, also when the origin is down.
+
+#### `Client::address_of(text)`
+The rule for every address a server names (home, room `url`, region probe): `Url::parse` must accept it, and with an https origin it must be https. Names on another domain are fine.
 
 #### `Client::after(job, result)`
 Session bookkeeping after a call, under `state_`:
@@ -289,7 +310,7 @@ Sets the listener and resets the timer so the next `poll` asks at once.
 Rooms calls need a player (`not_signed_in` otherwise) and always go over HTTP: `locate`, then `over_http("rooms."+action)`.
 
 #### `Client::nearest_region(pool)`
-Calls `rooms.regions`. With less than two regions it returns the only one or the default. Otherwise it pings each region's `probe` URL (an empty probe means the game's home; regions with no `probe` field are skipped): one warm-up request, then `kPingRounds` timed requests, the smallest time wins. Nothing answers gives the default. A failed list returns `""`.
+Calls `rooms.regions`. With less than two regions it returns the only one or the default. Otherwise it pings the `probe` URL of each of the first `kMaxRegions` regions (an empty probe means the game's home; regions with no `probe` field, or one that `address_of` refuses, are skipped), waiting `kPingWaitMs` at most each time: one warm-up request, then `kPingRounds` timed requests, the smallest time wins. Nothing answers gives the default. A failed list returns `""`.
 
 #### `Client::content(language, done)`
 Fetches texts and remote config. The language is cleaned to letters, digits, `-` and `_` (safe for the address). The last answer is kept on the device (`content` key: language, etag, body). It sends `If-None-Match`. If a kept copy for the same language exists, a 304 returns it as status 200; a `network_error` or a `timeout` returns it with the error cleared but the status stays as it was (0 for those two). Without a kept copy for that language no `If-None-Match` is sent and errors pass through. A fresh 200 is saved; `no_content` deletes the saved copy. Only one language is kept. Note: its comment in the source describes waiting in line by mistake (a misplaced comment), but the code is content.
@@ -301,7 +322,7 @@ Waiting in line. Takes a snapshot of `match_round_`. The task: pick the region (
 Bumps `match_round_`: every waiting match ends with `aborted`.
 
 #### `Client::join(room_id, binary, listener)`
-Returns a room handle (not a request id), or 0 (also 0 when `room_id` is empty or the client has a problem). It makes a `Room` right away so events have a place, then a task: `rooms.join` gives an entry with `ticket`, optional `url` (room on another server), `room.connection` (`mode`, `keyExchange`, `encryption`) and `webtransport.port`. Connection choice:
+Returns a room handle (not a request id), or 0 (also 0 when `room_id` is empty or the client has a problem). It makes a `Room` right away so events have a place, then a task: `rooms.join` gives an entry with `ticket`, optional `url` (room on another server), `room.connection` (`mode`, `keyExchange`, `encryption`) and `webtransport.port`. A `url` that `address_of` refuses ends the join with `invalid_url`. Whatever error ends the task, the callback of the task tells the game with one `Failed` event. Connection choice:
 1. mode tcp/udp and the exchange and cipher are supported: `open_link` to `/api/rooms/link`; attach to a temporary `Room` (`attempt`).
 2. mode webtransport and binary format, https, not blocked: `open_webtransport` to `/api/rooms/webtransport?ticket=`.
 3. Otherwise or after a failure (each failure asks for a new ticket with another `rooms.join`): a WebSocket `/api/socket?ticket=`.
@@ -332,8 +353,13 @@ Runs `Room::say("message", message)` on a worker. 0 if the handle is unknown.
 | `kMatchPollMs` | 1000 | how often a wait in line looks for a room (checks stop every 50 ms) |
 | `kAssignedEvery` | 2 s | how often the assigned-room listener asks |
 | `kPingRounds` | 3 | timed pings per region |
+| `kMaxRegions` | 32 | regions that are pinged |
+| `kPingWaitMs` | 3000 | longest wait for one ping |
+| `kKnownHomeWaitMs` | 3000 | how long a start waits for the origin when a home is known |
+| `kHomeRest` | 10 s | the origin is not asked again sooner than this |
+| `kMaxDepth` (fields.cpp) | 300 | deepest JSON that is read |
 | size margin in `send` | +64 | bytes added to the call size when checking `fits` |
-| storage keys | `home`, `session`, `content` | what is kept on the device |
+| storage keys | `home` (`{origin, url}`), `session`, `content`, `hybrid` | what is kept on the device |
 | headers sent | `X-Ansekai-Key`, `X-Ansekai-SDK`, `Authorization` | on every request |
 | headers read | `x-ansekai-protocol`, `-lane`, `-files`, `-browser`, `etag`, `retry-after` | server hints |
 
@@ -345,13 +371,13 @@ Runs `Room::say("message", message)` on a worker. 0 if the handle is unknown.
 - `open_lane` returns null when another thread is already opening the same lane. Callers must accept null.
 - Waiting in line (`match`) takes a worker thread for a long time. With `threads = 1` other calls wait behind it.
 - `cancel` of a running normal call does not stop the server; only its result becomes `aborted`.
-- An https game never goes down to plain http, in `locate`, in the saved home and in a 421 answer.
-- A saved home can be stale: `exchange` forgets it once and re-asks the origin.
+- An https game never goes down to plain http: every address a server names goes through `address_of`. Use it for any new one.
+- A saved home can be stale: the origin is asked at every start, and again when the home does not answer.
 - `webtransport_blocked_` never resets for the life of the client.
 - A resumed download depends on the `.part` and `.part.etag` files; do not remove or rename them by hand while a download runs.
 - `Session::End` clears the session before the server hears the logout; the token of the job is still sent.
 - Rooms calls always need a signed-in player and never move to another road.
-- `bytes_of_hex` does not check its input.
+- Read JSON of a server with `read_json` and the helpers of `fields.hpp`, never with `json::value` or `operator[]` on a constant: a field of another type throws there, and a missing one is undefined.
 
 ## How to change it
 

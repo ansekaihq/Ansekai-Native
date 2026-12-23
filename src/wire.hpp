@@ -62,7 +62,7 @@ namespace ansekai::wire
         bool done() const;
 
     private:
-        void need(std::size_t size) const;
+        void need(uint64_t size) const;
 
         const std::string &bytes_;
         std::size_t offset_ = 0;

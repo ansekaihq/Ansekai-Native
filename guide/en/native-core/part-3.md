@@ -98,6 +98,9 @@ Waits for readability (`POLLIN`) up to `timeout_ms` (0 only looks), then does on
 #### `Socket::readable(timeout_ms)`
 Waits for something to read. 1 = ready, 0 = time ran out, -1 = broke or not open. It does not read. Used by the reader loops of `Link::read`, `websocket.cpp` and `websocket_file.cpp`.
 
+#### `loopback(host)`
+Is a host this machine: `localhost`, an address in 127.0.0.0/8 or `::1` (also in brackets). It parses the address, so a name that only starts like one is not. `Config::insecure` asks it.
+
 #### `Datagram::~Datagram()`
 Calls `close()`.
 
@@ -132,7 +135,7 @@ Where a server is. Fields: `secure` (https), `host`, `port`, `base` (a path pref
 A body too big to hold in memory. `size`, `read(buffer, max)` (bytes put in, below 0 when it broke), `rewind()` (back to the start, for a call sent again).
 
 #### `struct Request`
-`method` (GET or POST by the comment, the code sends any text), `path` (like `/api/data/set`), `headers` (list of name and value), `body`, `source` (sent instead of `body` when set), `sink` (gets the body of a 2xx answer piece by piece instead of memory; return false to stop), `reset` (drop what the sink took, for a call that goes again; (unclear: not called inside `http.cpp`, the callers use it)), `progress(done, total)` (return false to stop with `aborted`).
+`method` (GET or POST by the comment, the code sends any text), `path` (like `/api/data/set`), `headers` (list of name and value), `body`, `source` (sent instead of `body` when set), `sink` (gets the body of a 2xx answer piece by piece instead of memory; return false to stop), `reset` (drop what the sink took, for a call that goes again; (unclear: not called inside `http.cpp`, the callers use it)), `progress(done, total)` (return false to stop with `aborted`), `timeout_ms` (a shorter wait than the one of the pool, 0 takes that one).
 
 #### `struct Response`
 `status` (0 until read), `headers` (names in lower case), `body`, and `header(name)`.
@@ -153,15 +156,15 @@ One connection to one server, plain or TLS. Fields: `socket`, `session` (a `tls:
 - `send(data)`: through the TLS session or the socket; returns the count or a negative result.
 - `more(error)`: reads up to 16 KiB into `buffer`. False on end; `error` is `timeout` for `kTimeout`, else `network_error`.
 - `fill(size, error)`: reads until `buffer` has at least `size` bytes.
-- `line(out, error)`: reads until CRLF and removes it. Fails if the buffer grows past `kMaxHead` without a CRLF.
+- `line(out, error)`: reads until CRLF and removes it. Gives `network_error` when the buffer grows past `kMaxHead` without a CRLF.
 - `stream(request, error)`: sends the `Source` body in pieces of up to 64 KiB. `read_failed` when the source gives 0 or less, `network_error` when sending fails, `aborted` when `progress` says stop.
 - `take(...)`: gives body bytes to the sink (a 2xx answer with a sink) or appends them to `response.body`. `write_failed` when the sink returns false. For a GET with `progress` it calls it with (done, total); false means `aborted`.
 - `sinking(request, response)` (static): true when there is a request with a sink and the status is 200 to 299. So an error answer always lands in memory, never in the file.
-- `read(response, keep, error, request)`: reads one answer. Needs a status line starting `HTTP/1.` with at least 12 characters; the code is the three characters from position 9. `keep` starts as true for HTTP/1.1 and false for 1.0, then the `Connection` header (`close` or `keep-alive`) overrides. Headers are stored with lower-cased names. Body: `Transfer-Encoding: chunked` goes to `chunked`; a `Content-Length` with a sink streams to the sink without holding it all in memory; a `Content-Length` without a sink must be at most `kMaxBody` and is read whole; with no length the body is everything until the server closes (`keep` false; a timeout there is an error, a close is the end; the cap is checked only between reads). Errors: `network_error` for a bad status line or length, `timeout` from `more`.
-- `chunked(response, error, request)`: reads chunk sizes in hex (a `;extension` part is cut), checks that the memory body stays within `kMaxBody` (when there is no sink), reads each chunk plus its CRLF, then skips the trailers after the 0 chunk.
+- `read(response, keep, error, request)`: reads one answer. Needs a status line starting `HTTP/1.` with at least 12 characters; the code is the three characters from position 9. `keep` starts as true for HTTP/1.1 and false for 1.0, then the `Connection` header (`close` or `keep-alive`) overrides. Headers are stored with lower-cased names, all of them together may take `kMaxHead`. Body: `Transfer-Encoding: chunked` goes to `chunked`; a `Content-Length` with a sink streams to the sink without holding it all in memory; a `Content-Length` without a sink must be at most `kMaxBody` and is read whole; with no length the body is everything until the server closes (`keep` false; a timeout there is an error, a close is the end; the cap is checked only between reads). Errors: `network_error` for a bad status line or length, `timeout` from `more`.
+- `chunked(response, error, request)`: reads chunk sizes in hex (a `;extension` part is cut). A size may be any number, so it is compared with the room left in `kMaxBody` (when there is no sink) before anything is added to it. The bytes of a chunk go on as they come, a chunk is never held whole, and the CRLF after it must be there. The trailers after the 0 chunk are skipped, up to `kMaxHead` of them.
 
 #### `Url::parse(text)`
-Accepts only `https://` or `http://`. The part after the first `/` becomes `base` (trailing slashes removed). The authority is split into host and port; an IPv6 address in `[brackets]` is supported. Default port 443 or 80; a given port must be a number from 1 to 65535. Returns `nullopt` for another scheme, an empty host, a missing `]`, or a bad port. Example: `https://ansekai.dev:8443/game/` gives secure, host `ansekai.dev`, port 8443, base `/game`. Callers: `Client` in `client.cpp` (the options URL, the saved home, answers that name a `home`).
+Accepts only `https://` or `http://`. The part after the first `/` becomes `base` (trailing slashes removed). The authority is split into host and port; an IPv6 address in `[brackets]` is supported. Default port 443 or 80; a given port must be a number from 1 to 65535. Returns `nullopt` for another scheme, an empty host, a missing `]`, a bad port, a space or a control character anywhere, and for a user (`@`), a query or an anchor: the address goes into the lines of a request as it is. Example: `https://ansekai.dev:8443/game/` gives secure, host `ansekai.dev`, port 8443, base `/game`. Callers: `Client` in `client.cpp` (the options URL, and `address_of` for every address a server names).
 
 #### `Url::text()`
 Writes the address back: scheme, host (IPv6 in brackets when it has a colon), the port only when it is not the default, then `base`. This string is also the key of the connection pool.
@@ -173,7 +176,7 @@ Looks up a lower-case name; empty text when missing. The caller must pass the na
 Store the references; the destructor is the default one (the open connections close with it).
 
 #### `Pool::send(url, request, error)`
-Builds the head: `METHOD base+path HTTP/1.1`, `Host` (with the port when it is not the default), `Connection: keep-alive`, `Accept: application/json`, then the request headers; non-GET requests also get `Content-Length` (the source size or the body size). The key is `url.text()`.
+Builds the head: `METHOD base+path HTTP/1.1`, `Host` (with the port when it is not the default), `Connection: keep-alive`, `Accept: application/json`, then the request headers; non-GET requests also get `Content-Length` (the source size or the body size). A header with a control character in its name or value ends the call with `invalid_request` before anything goes out. The key is `url.text()`.
 
 It tries at most two times:
 1. Takes the pooled connection or makes one: `Socket::connect` with the timeout and, for https, a `tls::Session` and `handshake`. A failure erases it and returns `nullopt` with `error`.
@@ -228,11 +231,14 @@ What the server gave for one connection: `id` (16 raw bytes), `key` (raw bytes, 
 #### `session_of(answer, error)` and `supported(cipher)`
 Explained under `link.cpp`.
 
+#### `class Window`
+The packets of the server that came already. `take(counter)` returns true once for each counter: a higher one moves the window on, one up to 63 behind the newest counts when its bit in `seen_` is still free (UDP may bring packets late), anything else is false.
+
 #### `class Sealer`
 One direction of sealing (the link has two: `sending_` and `receiving_`). Constructor `(cipher, key)`, destructor, not copyable. `seal(nonce, header, text, out)` and `open(nonce, header, sealed, tag, out)`. The header is checked but not hidden; the tag follows the text. Private: a `Mode` enum (`Chacha`, `Gcm`, `Siv`), the stored `key_` (kept only for SIV, which derives keys for every message), an Mbed ChaCha-Poly context, an Mbed GCM context, and a mutex.
 
 #### `class Link : public Road`
-A TCP or UDP road to a server. Types `Push` (called with the body of a server push: JSON text, or a room packet when the first byte is 0x80 or more) and `Lost` (called without arguments). Public methods: `open`, `listen`, `protocol`, `alive`, `call`, `fits`, `close`, `request`, `post`, `shutdown`, `stale`. Private: `seal`, `write`, `read`, `take`. Private data: `udp_`, `session_`, `timeout_ms_`, `tcp_`, `datagram_`, the two sealers, atomics `counter_`, `alive_`, `stopping_`, `last_used_`, `write_mutex_`, the reader thread, the two callbacks, and for waiting calls a mutex, a condition variable `answered_`, a map `replies_` (id to optional body) and `next_id_` (starts at 1). Not copyable.
+A TCP or UDP road to a server. Types `Push` (called with the body of a server push: JSON text, or a room packet when the first byte is 0x80 or more) and `Lost` (called without arguments). Public methods: `open`, `listen`, `protocol`, `alive`, `call`, `fits`, `close`, `request`, `post`, `shutdown`, `stale`. Private: `seal`, `write`, `read`, `take`. Private data: `udp_`, `session_`, `timeout_ms_`, `tcp_`, `datagram_`, the two sealers, the `window_` of the reader, atomics `counter_`, `alive_`, `stopping_`, `last_used_`, `write_mutex_`, the reader thread, the two callbacks, and for waiting calls a mutex, a condition variable `answered_`, a map `replies_` (id to optional body) and `next_id_` (starts at 1). Not copyable.
 
 ### `src/link.cpp` — sealing, sending and reading Self packets
 
@@ -313,10 +319,10 @@ Sets `stopping_` and clears `alive_`, wakes waiters. Does not wait for the reade
 Calls `shutdown`, then joins the reader thread (or detaches it when called from the reader itself), then closes both sockets. Safe to call twice.
 
 #### `Link::read()` (private, the reader thread)
-UDP: `Datagram::receive` with a 200 ms time into a 64 KiB buffer, each packet goes to `take`; `kFailed` or `kClosed` ends the loop. TCP: `readable(200)`, one `receive`, append to a buffer, then cut frames: a 4 byte size (bigger than `kMaxIncoming` stops the link), wait for the whole frame, `take`. After the loop: `alive_` is cleared; waiters are woken; if the link was alive and was not told to stop, `lost_` is called. A link closed by the client is not reported lost.
+UDP: `Datagram::receive` with a 200 ms time into a 64 KiB buffer, each packet goes to `take`; `kFailed` or `kClosed` ends the loop. TCP: `readable(200)`, one `receive`, append to a buffer, then cut frames: a 4 byte size (bigger than `kMaxIncoming` ends the link as lost), wait for the whole frame, `take`. An exception from `take` or from the callback drops that packet only. After the loop: `alive_` is cleared; waiters are woken; if the link was alive and was not told to stop, `lost_` is called. A link closed by the client is not reported lost.
 
 #### `Link::take(packet)` (private)
-Silently drops a packet that is too short or has the wrong version byte, or whose tag fails (anyone can send a UDP packet). The nonce is `kFromServer` + 3 zero bytes + the 8 counter bytes of the header. After opening, updates `last_used_`. Kind `kPush`: calls `push_` with the body. Kind `kProbe`: answers at once with the same body as `kProbeBack` (id 0) so the server can verify a new address after the device changed network (Wi-Fi to mobile). Kind `kResponse`: finds the waiting slot by id, stores the body and wakes waiters; an unknown id is ignored. Other kinds are ignored. Note: the receive side does not check that server counters rise (unclear: no such check in this file).
+Silently drops a packet that is too short or has the wrong version byte, or whose tag fails (anyone can send a UDP packet). The nonce is `kFromServer` + 3 zero bytes + the 8 counter bytes of the header. After that it updates `last_used_`. Kind `kPush`: calls `push_` with the body. Kind `kProbe`: answers at once with the same body as `kProbeBack` (id 0) so the server can verify a new address after the device changed network (Wi-Fi to mobile). Kind `kResponse`: finds the waiting slot by id, stores the body and wakes waiters; an unknown id is ignored. Other kinds are ignored. The counter of an opened packet goes through `Window::take` first, a packet that came before is dropped like one with a wrong tag.
 
 ### `src/pico.hpp` — picotls glue interface
 
@@ -342,7 +348,7 @@ The signature algorithms the SDK accepts: `0x0403`, `0x0503`, `0x0603` (ECDSA wi
 picotls calls it with the handshake data and signature. Chooses the hash from the algorithm, hashes `data`, then checks the signature with the leaf certificate's key: RSA-PSS (needs an RSA key; salt length any) for `0x08xx`, ECDSA (needs an ECDSA-capable key) otherwise. Returns 0 or `PTLS_ALERT_DECRYPT_ERROR`. It always frees the certificate chain (`context` was allocated in `verify_certificate`), even when called with no data.
 
 #### `verify_certificate(self, ..., certificates, count)` (private)
-Parses the DER certificates the server sent into an `mbedtls_x509_crt` chain. If parsing fails, or (when `Config::insecure(host)` is false) `mbedtls_x509_crt_verify` against `Config::roots()` with the host name fails, returns `PTLS_ALERT_BAD_CERTIFICATE`. On success it hands `verify_signature` and the chain to picotls. The host check works for names and for IP addresses (against the certificate's addresses). For insecure local hosts nothing about the chain is checked except that it parses.
+Parses the DER certificates the server sent into an `mbedtls_x509_crt` chain. If parsing fails, or (when `Config::insecure(host)` is false) `mbedtls_x509_crt_verify` against `Config::roots()` with the host name fails, returns `PTLS_ALERT_BAD_CERTIFICATE`. The same helper (`vouched`) wants a certificate made for a server that signs: `digitalSignature` when it names a key usage and `serverAuth` when it names an extended key usage. On success it hands `verify_signature` and the chain to picotls. The host check works for names and for IP addresses (against the certificate's addresses). For insecure local hosts nothing about the chain is checked except that it parses.
 
 #### `struct Hybrid` (private)
 One X25519MLKEM768 key exchange in progress: `super` (picotls context, first), `mlkem` (an `ansekai::kem::Pair`), `x25519` (a picotls X25519 context from `ptls_mbedtls_x25519`), `pubkey` (the key share: ML-KEM public key then X25519 public key, 1184 + 32 bytes).
@@ -396,7 +402,7 @@ Sets the name prefix `ansekai_mlkem`, `MLK_CONFIG_MULTILEVEL_BUILD` (all levels 
 
 | Name | Value | Meaning |
 |---|---|---|
-| `kMaxHead` (http) | 64 KiB | Longest header line before giving up |
+| `kMaxHead` (http) | 64 KiB | Longest header line, and all headers together, before giving up |
 | `kMaxBody` (http) | 64 MiB | Biggest answer held in memory |
 | Read chunk (http) | 16 KiB | Bytes read per `more` |
 | Stream chunk (http) | 64 KiB | Bytes of a `Source` sent per step |
@@ -411,7 +417,8 @@ Sets the name prefix `ansekai_mlkem`, `MLK_CONFIG_MULTILEVEL_BUILD` (all levels 
 | Link header / message head / tag | 25 / 5 / 16 bytes | Packet layout |
 | `kMaxDatagram` (link) | 1400 bytes | UDP packet limit including the overhead |
 | `kMaxFrame` (link) | 16 KiB | TCP frame limit including the overhead |
-| `kMaxIncoming` (link) | 1 MiB | A bigger TCP frame from the server stops the link |
+| `kMaxIncoming` (link) | 1 MiB | A bigger TCP frame from the server ends the link |
+| `kWindow` (link) | 64 packets | How late a packet of the server may come |
 | `kResendMs` | 250 ms | UDP request resend interval |
 | `kListenMs` | 200 ms | Reader wake-up |
 | `kStale` | 4 minutes | `Link::stale` threshold |

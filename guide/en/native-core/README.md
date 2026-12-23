@@ -33,6 +33,7 @@ It calls the operating system sockets and these libraries: Mbed TLS, picotls, ml
 | `src/capi.cpp` | Turns each C function into a call on the C++ `Client`. | [part-1.md](part-1.md#srccapicpp--the-c-api-implemented-on-top-of-the-c-client) |
 | `src/client.hpp` | Public types and the private state of `Client`. | [part-2.md](part-2.md#srcclienthpp--public-types-and-the-private-state-of-client) |
 | `src/client.cpp` | Route table, worker threads, session, roads, home, rooms, files. | [part-2.md](part-2.md#srcclientcpp--the-implementation) |
+| `src/fields.hpp` and `src/fields.cpp` | Safe reads of JSON that a server sent. | [part-2.md](part-2.md#srcclientcpp--the-implementation) |
 | `src/net.hpp` | `Socket` and `Datagram` classes and result codes. | [part-3.md](part-3.md#srcnethpp--socket-classes) |
 | `src/net.cpp` | Name lookup and TCP/UDP sockets for all platforms. | [part-3.md](part-3.md#srcnetcpp--sockets-and-name-lookup) |
 | `src/http.hpp` | `Url`, `Source`, `Request`, `Response`, `Pool`. | [part-3.md](part-3.md#srchttphpp--http-types) |
@@ -76,7 +77,7 @@ Part 5 also has a short copy of the wire.cpp entry; part 6 is the full one.
 - **Module**: a group of server methods such as `auth`, `data`, `storage`, `rooms`. A method name is `module.method`.
 - **Self packet**: a packet on a TCP or UDP link, sealed with a key that both sides made over TLS (ML-KEM and HKDF).
 - **Session**: the saved login (token and player), kept in a small file by `Storage`.
-- **Home**: the server that holds the game. Found by `GET /api/network/home` and saved.
+- **Home**: the server that holds the game. Asked for at every start with `GET /api/network/home`, the saved one stands in while there is no answer.
 - **Room**: a live match on a server; `Room` is the player's side. **world / sync**: physics sync of objects (`sync.spawn`, `move`, snapshots).
 - **Realtime**: the Realtime Database listener: you subscribe to a path and hear changes.
 - **Plugin**: a server-side Luau script. The SDK only calls it.

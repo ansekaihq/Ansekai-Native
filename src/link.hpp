@@ -39,6 +39,18 @@ namespace ansekai::link
     // Can this client seal packets with a cipher
     bool supported(const std::string &cipher);
 
+    // The packets of the server that came already: each one counts once, one that UDP brings late counts while it isn't far behind the newest
+    class Window
+    {
+    public:
+        // Take a counter, false for one that came before or is too old to know
+        bool take(uint64_t counter);
+
+    private:
+        uint64_t newest_ = 0;
+        uint64_t seen_ = 0; // One bit for each packet behind the newest, which is the lowest one
+    };
+
     // One direction of sealing, each side counts its own packets
     class Sealer
     {
@@ -120,6 +132,7 @@ namespace ansekai::link
         net::Datagram datagram_;
         Sealer sending_;
         Sealer receiving_;
+        Window window_; // Only the reader touches it
         std::atomic<uint64_t> counter_{0};
         std::atomic<bool> alive_{false};
         std::atomic<bool> stopping_{false};

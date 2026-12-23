@@ -8,7 +8,7 @@ Bu modül **kütüphanenin kendisi değil**. Kütüphanenin etrafındaki, onu de
 
 - `CMakeLists.txt` ve `cmake/no_check.cmake`: SDK'yı ve tüm üçüncü parti kütüphaneleri derler.
 - `examples/*.c`: yedi küçük C programı (smoke, rooms, live, links, files, sync, dns). C API'yi gösterirler ama asıl işleri, backend'in uçtan uca testleri tarafından gerçek bir sunucuya karşı çalıştırılmaktır.
-- `tests/*`: sunucu istemeyen ya da kütüphanenin içine uzanan küçük test programları (`timeline.c`, `siv.cpp`, `storage.cpp`, `tls_group.cpp`) ve `LD_PRELOAD` ile yüklenen hata enjeksiyon kütüphanesi `netfault.c`.
+- `tests/*`: sunucu istemeyen ya da kütüphanenin içine uzanan küçük test programları (`timeline.c`, `siv.cpp`, `storage.cpp`, `tls_group.cpp` ve sunucuları `server.cpp` içinde olan `wire.cpp`, `http.cpp`, `roads.cpp`, `client.cpp`) ve `LD_PRELOAD` ile yüklenen hata enjeksiyon kütüphanesi `netfault.c`.
 
 Kısaca kullanılan kelimeler:
 
@@ -36,8 +36,8 @@ libansekai (src/*.cpp, CMakeLists.txt ile derlenir)
 Ansekai sunucusu (HTTP, WebSocket, TCP, UDP, WebTransport)
 ```
 
-- Onu kim çağırır: CMake derlemesi (CI için `.github/workflows/build.yml`) ve `Ansekai/backend/tests/e2e/native.py` (`test_native_sdk`, `test_native_rooms`, `test_native_sync`, `test_native_links`, `test_native_faults`, `test_native_tls`, `test_native_files`, `test_native_timeline`, `test_native_siv`, `test_native_reconnect` fonksiyonları). CI kendisi sadece `ansekai_timeline` ve `ansekai_storage` çalıştırır.
-- O ne çağırır: SDK'nın genel C API'si; üç testte de iç kaynak dosyalarını doğrudan.
+- Onu kim çağırır: CMake derlemesi (CI için `.github/workflows/build.yml`) ve `Ansekai/backend/tests/e2e/native.py` (`test_native_sdk`, `test_native_rooms`, `test_native_sync`, `test_native_links`, `test_native_faults`, `test_native_tls`, `test_native_files`, `test_native_timeline`, `test_native_siv`, `test_native_reconnect` fonksiyonları). CI kendisi sadece Ansekai sunucusu istemeyenleri çalıştırır: `ansekai_timeline`, `ansekai_storage` ve `ansekai_test_wire`, `_http`, `_roads`, `_client`.
+- O ne çağırır: SDK'nın genel C API'si; içeri uzanan testlerde de iç kaynak dosyalarını doğrudan.
 
 ## Dosyalar
 
@@ -56,6 +56,8 @@ Tüm bağlantılar [part-1.md](part-1.md) dosyasına gider.
 | `examples/sync.c` | senkronize nesneler ve hile önleme düzeltmesi | [part-1](part-1.md#examplessyncc--senkronize-nesneler-hile-önleme-düzeltmesi) |
 | `tests/netfault.c` | hata enjeksiyonu (`getaddrinfo`, `connect`, `recv`) | [part-1](part-1.md#testsnetfaultc--ld_preload-ile-hata-enjeksiyonu) |
 | `tests/siv.cpp` | bilinen vektörlere karşı AES-GCM-SIV | [part-1](part-1.md#testssivcpp--bilinen-vektörlere-karşı-aes-gcm-siv) |
+| `tests/server.hpp`, `tests/server.cpp` | aşağıdaki dört testin küçük sunucusu | [part-1](part-1.md#testsserverhpp-ve-testsservercpp--içeri-uzanan-testlerin-sunucusu) |
+| `tests/wire.cpp`, `tests/http.cpp`, `tests/roads.cpp`, `tests/client.cpp` | içeriden kütüphane: paketler ve JSON, HTTP, link ve WebSocket, bütün client | [part-1](part-1.md#testswirecpp-testshttpcpp-testsroadscpp-testsclientcpp--içeriden-kütüphane) |
 | `tests/storage.cpp` | oturum dosyasının izinleri | [part-1](part-1.md#testsstoragecpp--oturum-dosyasının-izinleri) |
 | `tests/timeline.c` | C API'nin interpolasyon timeline'ı | [part-1](part-1.md#teststimelinec--c-apinin-timelineı) |
 | `tests/tls_group.cpp` | TLS ya da QUIC bağlantısının hangi anahtar değişiminde anlaştığı | [part-1](part-1.md#teststls_groupcpp--bir-bağlantı-hangi-anahtar-değişiminde-anlaştı) |
@@ -70,7 +72,7 @@ Tüm modülün mimarisi: [tests/ARCHITECTURE.tr.md](../../../tests/ARCHITECTURE.
 - **Polling.** SDK'nın oyun döngüsü yoktur. Program `ansekai_poll(client)` fonksiyonunu tekrar tekrar çağırır (bir kare gibi) ve callback'ler sadece onun içinde çalışır. Her örnekte bir bekleme yardımcısı vardır: poll et, 5 ms uyu, bayrağa bak, N ms sonra vazgeç.
 - **Çıktı sözleşmesi.** Her program `ok` yazıp 0 döner, ya da `FAILED <step>` yazıp 1 döner. Yanlış komut satırı 2 döner. Python testi bunu okur.
 - **Örnekler aslında testtir.** Hazırlanmış bir sunucu isterler (`native_duel` ve `native_pair` şablonları, x 4.5'te duvarı olan bir world, `Oyna` kelimeli `tr` içeriği, belirli protokole ayarlı modüller).
-- **İçeri uzanan testler.** `tls_group`, `siv` ve `storage` kütüphane kaynaklarını doğrudan derler, çünkü iç sınıflar paylaşımlı kütüphanede gizlidir.
+- **İçeri uzanan testler.** `tls_group`, `siv` ve `storage` kütüphane kaynaklarını doğrudan derler, çünkü iç sınıflar paylaşımlı kütüphanede gizlidir. Dört `ansekai_test_*` programı bütün kütüphanenin tek bir statik derlemesini, `ansekai_inside`'ı paylaşır.
 - **Hata enjeksiyonu.** `libansekai_netfault.so` libc davranışını ortam değişkenleriyle değiştirir (`ANSEKAI_TEST_BLOCKED_PORTS`, `ANSEKAI_TEST_UDP_FROM`, `ANSEKAI_TEST_UDP_LOSS`, `.slow` host son eki).
 - **Gizli semboller.** Paylaşımlı kütüphaneden sadece C API çıkar.
 
@@ -81,5 +83,5 @@ Tüm modülün mimarisi: [tests/ARCHITECTURE.tr.md](../../../tests/ARCHITECTURE.
 3. [examples/smoke.c](part-1.md#examplessmokec--c-api-ile-tam-bir-oturum): bir örneğin tam deseni.
 4. `CMakeLists.txt`: nasıl derlendiği.
 5. Diğer örnekler: rooms, links, live, files, sync, dns.
-6. `netfault.c`, sonra içeri uzanan testler (`siv`, `storage`, `tls_group`).
+6. `netfault.c`, sonra içeri uzanan testler (`siv`, `storage`, `tls_group`, `wire`, `http`, `roads`, `client`).
 7. "Isıran şeyler" ve "Nasıl değiştirilir".

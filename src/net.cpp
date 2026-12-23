@@ -12,6 +12,7 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #else
+#include <arpa/inet.h>
 #include <cerrno>
 #include <fcntl.h>
 #include <netdb.h>
@@ -219,6 +220,25 @@ namespace
         return lookup->found;
     }
 } // namespace
+
+/**
+ * Is a host this machine
+ */
+bool ansekai::net::loopback(const std::string &host)
+{
+    // An IPv6 address may stand in brackets like in a URL
+    std::string address = host.size() > 2 && host.front() == '[' && host.back() == ']' ? host.substr(1, host.size() - 2) : host;
+    unsigned char bytes[16];
+
+    if (inet_pton(AF_INET, address.c_str(), bytes) == 1)
+    {
+        return bytes[0] == 127;
+    }
+
+    static const unsigned char kLoopback[16] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1};
+
+    return host == "localhost" || (inet_pton(AF_INET6, address.c_str(), bytes) == 1 && std::memcmp(bytes, kLoopback, sizeof(bytes)) == 0);
+}
 
 /**
  * Prepare the sockets of the platform

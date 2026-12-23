@@ -3,6 +3,7 @@
 #include "kem.hpp"
 
 #include <mbedtls/md.h>
+#include <mbedtls/oid.h>
 #include <mbedtls/pk.h>
 #include <mbedtls/x509_crt.h>
 #include <picotls/mbedtls.h>
@@ -84,6 +85,17 @@ namespace
         return result;
     }
 
+    // The chain up to a root and the name of the host, and a certificate made for a server that signs: one for a client or a mail isn't taken
+    bool vouched(const ansekai::pico::Verifier &verifier, mbedtls_x509_crt *chain)
+    {
+        uint32_t flags = 0;
+
+        // An address is checked against the addresses of the certificate, a name against its names
+        return mbedtls_x509_crt_verify(chain, verifier.tls->roots(), nullptr, verifier.host.c_str(), &flags, nullptr, nullptr) == 0 &&
+               mbedtls_x509_crt_check_key_usage(chain, MBEDTLS_X509_KU_DIGITAL_SIGNATURE) == 0 &&
+               mbedtls_x509_crt_check_extended_key_usage(chain, MBEDTLS_OID_SERVER_AUTH, MBEDTLS_OID_SIZE(MBEDTLS_OID_SERVER_AUTH)) == 0;
+    }
+
     int verify_certificate(ptls_verify_certificate_t *self, ptls_t *, const char *, int (**verify_sign)(void *, uint16_t, ptls_iovec_t, ptls_iovec_t), void **verify_data,
                            ptls_iovec_t *certificates, std::size_t count)
     {
@@ -99,10 +111,7 @@ namespace
             parsed = mbedtls_x509_crt_parse_der(chain, certificates[index].base, certificates[index].len) == 0;
         }
 
-        uint32_t flags = 0;
-
-        // An address is checked against the addresses of the certificate, a name against its names
-        if (!parsed || (!verifier.tls->insecure(verifier.host) && mbedtls_x509_crt_verify(chain, verifier.tls->roots(), nullptr, verifier.host.c_str(), &flags, nullptr, nullptr) != 0))
+        if (!parsed || (!verifier.tls->insecure(verifier.host) && !vouched(verifier, chain)))
         {
             mbedtls_x509_crt_free(chain);
             delete chain;

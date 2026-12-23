@@ -110,8 +110,8 @@ Soket sona erdiğinde `Client` tarafından çağrılır. Bağlıysa bağlı değ
 #### `Realtime::signed_in_changed()`
 Oturum açma/kapamadan sonra `Client` tarafından çağrılır (oyuncunun duyabildiği şey değişti). `refresh_` ayarlanır, böylece her yol sunucuya yeniden bildirilir. Sunucu `reset` dediğinde `ping` de bunu çağırır.
 
-#### `Realtime::loop()` (iş parçacığı gövdesi)
-Kendi `http::Pool` nesnesini oluşturur. Her turda: kilit altında yapılacak bir şey olana kadar bekler (durdurma, unutulan yollar, bağlıyken taze yollar veya yenileme, bağlı değilken yeniden deneme zamanı). Sonra karar verir:
+#### `Realtime::loop()` (iş parçacığı gövdesi) ve `Realtime::round(pool)`
+`loop` kendi `http::Pool` nesnesini oluşturur ve `round` false döndürene kadar (client durur) onu çalıştırır. Bir turdaki istisna, örneğin yanlış biçimli bir cevap, `failed()` sayılır: sonraki tur yeniden bağlanır. Bir tur: kilit altında yapılacak bir şey olana kadar bekler (durdurma, unutulan yollar, bağlıyken taze yollar veya yenileme, bağlı değilken yeniden deneme zamanı). Sonra karar verir:
 - Dinleyici yok: bağlıysa `release` ayarlanır (client `release_live` ile düz HTTP'ye döner) ve tüm durum unutulur (`seen_`, `revision_`).
 - Bağlı değil: yeniden deneme zamanı gelmişse `connect_now`.
 - Bağlı: taze ve unutulan listeleri alır, ping atıp atmayacağına karar verir.
@@ -253,15 +253,15 @@ JSON formatı. String bir `event` içeren bir nesne olmayan her şeyi yok sayar.
 - `kReply` (0x91): çağrı id'sini okur; bir çağrı bunu bekliyorsa paketi saklar ve `answered_` üzerinde uyandırır.
 - `kEvent` (0x92): ad ve değer, `event`'e gider.
 - `kPing` (0x94): f64 zaman ve f64 rtt (NaN yok demektir), `clock`'a gider.
-- `kSync` (0x95): f64 zaman, bir `full` baytı, full ise toplam sayı, sonra bir sayı ve nesne başına: varint id ve on f32 sayı. Bilinen her diğer nesne için bir anlık görüntü iter (quaternion son anlık görüntünün karşı tarafındaysa işaretini çevirir, böylece harmanlama kısa dönüşü alır). Bilinmeyen nesneler (bizim olmayan): spawn kaybolmuştur, bu yüzden `missing` ayarlanır ve client `sync_list` ister, en fazla saniyede bir. Tam bir anlık görüntünün parçaları bir zamanı paylaşır; `total` nesnenin hepsi görüldüğünde, client'ta olup odada olmayan nesneler kaldırılır ve `SyncDespawned` yayılır.
+- `kSync` (0x95): f64 zaman, bir `full` baytı, full ise toplam sayı, sonra bir sayı ve nesne başına: varint id ve on f32 sayı. Bilinen her diğer nesne için bir anlık görüntü iter (quaternion son anlık görüntünün karşı tarafındaysa işaretini çevirir, böylece harmanlama kısa dönüşü alır). Bir sayısı sonlu olmayan nesne son anlık görüntüsünü korur. Bilinmeyen nesneler (bizim olmayan): spawn kaybolmuştur, bu yüzden `missing` ayarlanır ve client `sync_list` ister, en fazla saniyede bir. Tam bir anlık görüntünün parçaları bir zamanı paylaşır; `total` nesnenin hepsi görüldüğünde, client'ta olup odada olmayan nesneler kaldırılır ve `SyncDespawned` yayılır.
 - `kState` (0x93): seq, `full` baytı, zaman, sonra yeni anahtar adları, sonra anahtar numarasına göre değerler, sonra kaldırılan anahtar numaraları. `seq`, `state_seq_` değerinden yeni değilse yok sayılır. Tam bir durum adları temizler. Sonra `change`. WebTransport'ta ayrıca en yeni seq ile bir `kAck` datagram'ı gönderir, böylece oda o zamandan beri değişeni gönderebilir.
-Bir `wire::Broken` istisnası (exception) paketi atar; sonraki durum yine tam olur.
+Bir anlık görüntünün ve bir durumun zamanı `moment` ile okunur: NaN, sonsuz ya da `kMaxTime`'ın ötesindeki bir zaman paketi bozuk yapar. Bir `wire::Broken` istisnası (exception) paketi atar; sonraki durum yine tam olur. Olayların alanları `fields.hpp` yardımcılarıyla okunur, `object` ya da `epoch` alanı olmayan bir olay yok sayılır.
 
 #### `Room::lost()` (özel)
 `ended_` ayarlar, bekleyen çağrıları uyandırır. `Lost` yalnızca oda katılmışsa ve zaten bitmemişse yayılır.
 
 #### `Room::clock(time, rtt)` (özel)
-`sample = time + rtt/2 - local_seconds()` hesaplar ve `offset_` değerini ona doğru yüzde 20 oynatır (ilki doğrudan ayarlar). rtt'yi saklar. Sonra odanın bir sonraki gidiş-dönüşü ölçebilmesi için bir `kPong` paketi (veya JSON `pong`) ile cevap verir.
+Zamanı ya da rtt'si sonlu olmayan ya da `kMaxTime`'ı aşan bir ping yok sayılır. `sample = time + rtt/2 - local_seconds()` hesaplar ve `offset_` değerini ona doğru yüzde 20 oynatır (ilki doğrudan ayarlar). rtt'yi saklar. Sonra odanın bir sonraki gidiş-dönüşü ölçebilmesi için bir `kPong` paketi (veya JSON `pong`) ile cevap verir.
 
 #### `Room::change(set, removed, full, time)` (özel)
 `state_` değerini günceller (tam olan onu sıfırlar, kaldırılan anahtarlar silinir, ayarlanan anahtarlar yazılır) ve `{"set","removed","full","time"}` ile `State` yayar.
@@ -331,13 +331,13 @@ Etiket ayrı gelir (16 bayt olmalı). Önce çözer, o metnin etiketini yeniden 
 
 ### `src/storage.hpp` ve `src/storage.cpp` — cihazda kalan şeyler
 
-Bir dosyaya kaydedilen küçük bir JSON nesnesi. Kullanımdaki anahtarlar (`client.cpp` içinde grep): `session`, `home`, `content`. `Client` tarafından `options_.storage_path` ile oluşturulur.
+Bir dosyaya kaydedilen küçük bir JSON nesnesi. Kullanımdaki anahtarlar (`client.cpp` içinde grep): `session`, `home`, `content`, `hybrid`. `Client` tarafından `options_.storage_path` ile oluşturulur.
 
 #### `path_of(text)` (özel yardımcı)
 Her platformda bir UTF-8 string'den `std::filesystem::path` yapar (Windows aksi halde makinenin kod sayfasını kullanırdı).
 
 #### `write_private(path, text)` (özel yardımcı)
-Yalnızca kullanıcısının okuyabildiği bir dosya yazar (dosya oyuncunun token'ını tutar). Windows'ta düz ikili yazma. Başka yerlerde: 0600 modu ile `open`, `fchmod` 0600 (eski bir dosya kısaltma sırasında modunu korur), bir döngüde yazma (EINTR'de yeniden dener), sonra `close`. Her başarısızlıkta false döner.
+Yalnızca kullanıcısının okuyabildiği yeni bir dosya yazar (dosya oyuncunun token'ını tutar) ve aldığı adı `path` içine koyar. Ad rastgele harflerle biter ve dosya önceden var olmamalıdır; böylece oturum dosyasının yanındaki bir adın altında bekleyen hiçbir şeye, örneğin bir bağa, yazılmaz. Windows dışında onu `mkstemp` 0600 modu ile oluşturur, sonra bir yazma döngüsü (EINTR'de yeniden dener) ve `close` gelir. Windows'ta `x` ile `_wfopen`'dır; dosya klasörünün haklarını alır, bu yüzden yol kullanıcının bir klasöründe olmalıdır. Bütünü yazılamayan bir dosya silinir. Her başarısızlıkta false döner.
 
 #### `Storage::Storage(path)`
 Boş yol = yalnızca bellek, oyun kapanınca gider. Aksi halde dosyayı okur; JSON nesnesi değilse boş sayılır (oyuncu yeniden oturum açar).
@@ -349,7 +349,7 @@ Değeri veya JSON null döndürür. Kilit altında.
 Null değer anahtarı kaldırır. Her değişiklikten sonra dosyayı yazar. Kilit altında.
 
 #### `Storage::write()` (özel)
-Üst klasörleri oluşturur, `<path>.tmp` dosyasını özel olarak yazar, sonra gerçek dosyanın üzerine yeniden adlandırır (rename); böylece yarıda bir çökme eski dosyayı bırakır. Hatalar sessizdir (değer o zaman yalnızca bellekte kalır).
+Üst klasörleri oluşturur, `<path>.tmp.<rastgele>` dosyasını `write_private` ile yazar, sonra gerçek dosyanın üzerine yeniden adlandırır (rename); böylece yarıda bir çökme eski dosyayı bırakır. Yeniden adlandırma başarısız olursa yeni dosya silinir. Hatalar sessizdir (değer o zaman yalnızca bellekte kalır).
 
 ### `src/timeline.hpp` ve `src/timeline.cpp` — zaman içinde sayı anlık görüntüleri
 
@@ -362,10 +362,10 @@ Doğrusal harmanlama; `angle` true ise fark `std::remainder(delta, 2*pi)` içind
 Anlık görüntü başına `count` sayı; en yeniden `kept` saniyeden daha eski anlık görüntüler atılır. `kept` <= 0 ise 1.0 olur.
 
 #### `Timeline::push(time, values)`
-Bir anlık görüntüyü zaman sırasına göre ekler (daha eski olan kendi yerine girer), `count` double kopyalar. Sonra `newest - kept` değerinden eski anlık görüntüleri atar, ama her zaman en az ikisini tutar.
+Zamanı ya da sayılarından biri sonlu olmayan bir anlık görüntüyü almaz. Diğerlerini zaman sırasına göre ekler (daha eski olan kendi yerine girer), `count` double kopyalar. Sonra `newest - kept` değerinden eski anlık görüntüleri atar, ama her zaman en az ikisini tutar.
 
 #### `Timeline::sample(time, angles, out)`
-Boşsa false. İlk anlık görüntüden önce veya sonuncudan sonra iki taraf da o anlık görüntüdür (extrapolation, öteleme yok). Aksi halde zamanı çevreleyen ikisini bulur ve her sayıyı harmanlar. `angles` değerinin `i` biti (ilk 32 sayı için) `i` sayısını radyan cinsinden bir açı olarak işaretler. Room 0 verir, çünkü quaternion parçalarını harmanlar.
+Boşsa ya da `time` NaN ise false. İlk anlık görüntüden önce veya sonuncudan sonra iki taraf da o anlık görüntüdür (extrapolation, öteleme yok). Aksi halde zamanı çevreleyen ikisini bulur ve her sayıyı harmanlar. `angles` değerinin `i` biti (ilk 32 sayı için) `i` sayısını radyan cinsinden bir açı olarak işaretler. Room 0 verir, çünkü quaternion parçalarını harmanlar.
 
 #### `Timeline::clear()` / `Timeline::count()`
 Tüm anlık görüntüleri bırakır / anlık görüntü başına sayıyı döndürür.
@@ -401,8 +401,11 @@ Erişimciler (accessor). `roots()` const'u kaldırır, çünkü Mbed TLS const o
 #### `Config::take_ticket(server)` / `keep_ticket(server, ticket, lifetime)`
 `host:port` ile bir oturum bileti önbelleği (`tickets_mutex_` ile korunur). Bir bilet, sunucu sertifikasını göndermeden bağlantının geri gelmesini sağlar. `take_ticket` onu kaldırır (her biri bir kez kullanılır) ve süresi dolmuşsa boş döner. `keep_ticket` onu bir ömürle saklar: sunucu 0 dediyse 3600 sn, asla 86400 sn'den fazla değil.
 
+#### `Config::remember_hybrid(known, changed)` / `knows_hybrid(server)` / `accept_group(server, host, hybrid)`
+X25519MLKEM768 üzerinde bir kez anlaşmış sunucular, `host:port` ile (WebTransport için `quic://host:port`). `Client` oturum dosyasındaki listeyi verir ve `changed` çağrıldığında onu saklar. `accept_group` her TLS 1.3 el sıkışmasından sonra çalışır: hibrit ile sunucu listeye katılır (sertifikası `insecure` ile atlanan katılmaz, `kMaxHybrid`'den fazlası da), onsuz ise listedeki bir sunucu için cevap false olur ve bağlantı `tls_error` ile biter.
+
 #### `Config::insecure(host)`
-Yalnızca `insecure` ayarlıysa VE host `localhost`, `::1`, `[::1]` ise veya `127.` ile başlıyorsa doğru. Başka yerdeki bir home her zaman denetlenir.
+Yalnızca `insecure` ayarlıysa VE `net::loopback(host)` ise doğru: `localhost`, 127.0.0.0/8 içindeki bir adres ya da `::1`. Başka yerdeki bir home her zaman denetlenir.
 
 #### `struct Session::Modern`
 Picotls durumunu tutar: bağlam, doğrulayıcı, biletler, bilet metni, `ptls_t`, el sıkışma özellikleri, `in` (soketten okunan ama henüz çözülmeyen baytlar) ve `plain` (çözülmüş ama henüz alınmamış baytlar). Yıkıcı `ptls_t` nesnesini serbest bırakır.
@@ -417,7 +420,7 @@ Picotls'un bir tampona koyduğu her şeyi gönderir (ya hep ya hiç) ve tamponu 
 Yapıcı Mbed TLS bağlamını başlatır. Yıkıcı bir close notify (Mbed TLS) veya bir uyarı close_notify alert'i (picotls, yalnızca el sıkışma bittiyse) gönderir, sonra serbest bırakır.
 
 #### `Session::handshake(host, port, error)`
-Son tarih = yapılandırma zaman aşımı. Bir picotls client'ı kurar (`pico::configure`), önbellekte bilet varsa onu yükler (`pico::remember`; anahtar değişimi yine çalışır, böylece anahtar yeni ve kuantum güvenli kalır), host sayısal bir adres değilse sunucu adını ayarlar. Döngü: `ptls_handshake`, çıktıyı flush, sürmekteyken soketten daha fazla oku. Başarıda true döner (el sıkışmadan sonraki fazla baytlar `in` içinde kalır). Sunucu `PROTOCOL_VERSION` veya `HANDSHAKE_FAILURE` peer alert'i gönderirse picotls'u bırakır, soketi kapatıp yeniden bağlar, sonra `classic_handshake` çalıştırır. Hatalar: `network_error`, `timeout`, `certificate_error` (kötü sertifika), `tls_error`.
+Son tarih = yapılandırma zaman aşımı. Bir picotls client'ı kurar (`pico::configure`), önbellekte bilet varsa onu yükler (`pico::remember`; anahtar değişimi yine çalışır, böylece anahtar yeni ve kuantum güvenli kalır), host sayısal bir adres değilse sunucu adını ayarlar. Döngü: `ptls_handshake`, çıktıyı flush, sürmekteyken soketten daha fazla oku. Başarıda true döner (el sıkışmadan sonraki fazla baytlar `in` içinde kalır). Başarıda `accept_group` da onaylamalıdır. Sunucu `PROTOCOL_VERSION` veya `HANDSHAKE_FAILURE` peer alert'i gönderirse ve hibrit ile bilinmiyorsa (bu kadar erken bir alert yoldaki herkesten gelebilir) picotls'u bırakır, soketi kapatıp yeniden bağlar, sonra `classic_handshake` çalıştırır. Hatalar: `network_error`, `timeout`, `certificate_error` (kötü sertifika), `tls_error`.
 
 #### `Session::classic_handshake(host, error)` (özel)
 Mbed TLS ile TLS 1.2: kurulum, BIO ve host adını ayarlama, `mbedtls_ssl_handshake` döngüsü. Başarısız sertifika denetimi, `config_.insecure(host)` değilse `certificate_error` olur. Zaman aşımı `timeout`, diğer başarısızlıklar `tls_error` verir.
@@ -452,6 +455,8 @@ Klasik: `receive_classic`. Picotls: önce `plain` içinde zaten olan baytları v
 | `kMaxText` | 2^36 bayt | Anahtar ve nonce başına RFC 8452 sınırı |
 | SIV anahtarı | 16 veya 32 bayt | AES-128 veya AES-256 |
 | Bilet ömrü | 0 ise 3600 sn, en fazla 86400 sn | `Config::keep_ticket` |
+| `kMaxHybrid` (tls.cpp) | 64 | hibrit için hatırlanan sunucular, ilk gelenler kalır |
+| `kMaxTime` (rooms.cpp) | 1e12 sn | bir odanın bunun ötesindeki zamanı sayılmaz |
 | Storage dosya modu | 0600 | yalnızca sahibi (Windows dışı) |
 | `kPersonal` | "ansekai native sdk" | RNG kişiselleştirmesi |
 | Paket türleri (wire.hpp) | call 0x81, input 0x82, ack 0x83, pong 0x84, move 0x85, reply 0x91, event 0x92, state 0x93, ping 0x94, sync 0x95 | İkili oda formatı |
@@ -473,6 +478,7 @@ Klasik: `receive_classic`. Picotls: önce `plain` içinde zaten olan baytları v
 - **SIV elle yazılmış kriptodur.** RFC 8452 test vektörleri olmadan alan matematiğini değiştirme (belirsiz: testlerin nerede olduğu; bu bölümde değil). Anahtar ve nonce uzunluğu `usable` ile denetlenir; aynı anahtarla yeniden kullanılan bir nonce yalnızca eşitliği sızdırır (SIV özelliği), yine de nonce'ları benzersiz tut.
 - **TLS geri dönüşü yeniden bağlanır.** TLS 1.2 geri dönüşünde soket kapatılır ve yeniden bağlanır, bu yüzden eski bağlantı durumunu tutan her şey geçersizdir.
 - **`insecure` yalnızca yerel içindir.** Bayrak olsa bile localhost/127.x/::1 olmayan her host doğrulanır.
+- **Hibrit hatırlanır.** Aynı host ve portta X25519MLKEM768 sunmayı bırakan bir sunucuyu, onu önceden tanıyan her istemci reddeder. Liste, oturum dosyasındaki `hybrid`'dir.
 - **Biletler tek kullanımlıktır** ve sertifikayı atlar; el sıkışma yine de yeni bir anahtar değişimi yapar.
 - **Storage hataları sessizce yazar**; salt okunur bir klasör, oturumun saklanmadığı anlamına gelir.
 - **Storage iş parçacığı güvenliği** her çağrının etrafındaki bir mutex'tir; dosya her `set` işleminde baştan yazılır.

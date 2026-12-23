@@ -17,10 +17,11 @@ CMakeLists.txt ---- FetchContent --> mbedtls, nlohmann_json, mlkem-native, ngtcp
    tests/netfault.c  (separate .so, LD_PRELOAD)
    tests/siv.cpp + src/siv.cpp         (no library, internals)
    tests/storage.cpp + src/storage.cpp (no library, internals)
-   tests/tls_group.cpp + tls/pico/net/kem/webtransport.cpp (internals)
+   tests/tls_group.cpp + tls/pico/net/kem/fields/webtransport.cpp (internals)
+   tests/{wire,http,roads,client}.cpp --> ansekai_inside (static: src/*.cpp + tests/server.cpp)
 ```
 
-Driver: `Ansekai/backend/tests/e2e/native.py` starts a real server and runs the built programs. CI (`.github/workflows/build.yml`) builds on several platforms and runs `ansekai_timeline` and `ansekai_storage` (not on Android and iOS).
+Driver: `Ansekai/backend/tests/e2e/native.py` starts a real server and runs the built programs. CI (`.github/workflows/build.yml`) builds on several platforms and runs `ansekai_timeline`, `ansekai_storage` and the four `ansekai_test_*` programs (not on Android and iOS, and only the first on Windows).
 
 ## Main data flows
 
@@ -50,7 +51,7 @@ Build flow: configure downloads pinned archives, patches nghttp3, rewrites the p
 ## State and where it lives
 
 - Memory: each program keeps globals (`client`, `last`, answer structs) and helper buffers; nothing persists after exit.
-- Files: `smoke.c` keeps a session in the storage file given as argument (deleted at start); `files.c` writes `level.bin`, `level.copy`, `resume.bin` and `.part` / `.part.etag` side files in a given folder; `storage.cpp` makes a temp folder `ansekai-storage-<pid>`; the build writes `build/generated/` (`roots.cpp`, `ngtcp2_crypto_mbedtls.c`).
+- Files: `smoke.c` keeps a session in the storage file given as argument (deleted at start); `files.c` writes `level.bin`, `level.copy`, `resume.bin` and `.part` / `.part.etag` side files in a given folder; `storage.cpp` makes a temp folder `ansekai-storage-<pid>`, `client.cpp` one named `ansekai-client-<pid>`; the build writes `build/generated/` (`roots.cpp`, `ngtcp2_crypto_mbedtls.c`).
 - Database: none in this module. The server it talks to holds the data.
 
 ## Threads and locks
@@ -58,6 +59,7 @@ Build flow: configure downloads pinned archives, patches nghttp3, rewrites the p
 - The test programs poll from one thread. `files.c` sets `threads = 1` so calls wait in one line and cancel tests are deterministic.
 - `tls_group.cpp` in `quic` mode relies on a reader thread inside `wt::Transport`; it sleeps 300 ms so the session ticket is read.
 - Mbed TLS locks through the SDK's own mutexes (`src/mbedtls/config.h`); `PTLS_HAVE_LOG=0` because the picotls log is not thread safe.
+- `server.cpp` gives every connection a thread of its own, the answers of a test lock what they share. Its destructor shuts the sockets down and joins them.
 - `netfault.c` uses a static seed with `rand_r`; no locks.
 
 ## How it fails and recovers
@@ -70,7 +72,7 @@ Build flow: configure downloads pinned archives, patches nghttp3, rewrites the p
 ## Security boundaries
 
 - Trusts: the server it is pointed at; the built-in CA roots unless `ca pem` is given; `insecure_tls` only for a local test server.
-- Checks: certificate errors (`smoke.c untrusted` expects `certificate_error`); forged Self packets are refused (`siv.cpp`); the session file with the player's token is owner-only (`storage.cpp`); key exchange group (`tls_group.cpp`, for example `X25519MLKEM768`); server-side anti-cheat correction (`sync.c`).
+- Checks: certificate errors (`smoke.c untrusted` expects `certificate_error`); addresses, sizes, sent again packets and answers of the wrong shape (`wire.cpp`, `http.cpp`, `roads.cpp`, `client.cpp`); forged Self packets are refused (`siv.cpp`); the session file with the player's token is owner-only and never written through a link (`storage.cpp`); key exchange group (`tls_group.cpp`, for example `X25519MLKEM768`); server-side anti-cheat correction (`sync.c`).
 - The examples build JSON with `snprintf` and parse with `strstr`: tests only, not a pattern for games.
 
 ## Performance limits
@@ -101,11 +103,12 @@ Build flow: configure downloads pinned archives, patches nghttp3, rewrites the p
 | `tests/siv.cpp` | `test_native_siv` |
 | `examples/live.c` | `test_native_reconnect` (unclear: mapping assumed from the function name) |
 | `tests/storage.cpp` | CI (non-Windows) |
+| `tests/wire.cpp`, `tests/http.cpp`, `tests/roads.cpp`, `tests/client.cpp` | CI (non-Windows) |
 
 ## How to add / change
 
 1. New server example: create `examples/<name>.c`, add `<name>` to `foreach(example smoke rooms live links files sync)`, follow the `heard` / wait helper / `failed` / `ok` pattern, add `test_native_<name>` in `native.py`.
-2. New inside test: write `tests/<name>.cpp`, add `add_executable` with the needed `src/*.cpp`, include `src`, link only what is needed, inside `if(ANSEKAI_EXAMPLES)`.
+2. New inside test: write `tests/<name>.cpp`, add `add_executable` with the needed `src/*.cpp`, include `src`, link only what is needed, inside `if(ANSEKAI_EXAMPLES)`. One that needs most of the library or a server goes into `foreach(test wire http roads client)`: it links `ansekai_inside` and may use `tests/server.hpp`.
 3. New network fault: add an override in `tests/netfault.c` with `dlsym(RTLD_NEXT, ...)`, read a new `ANSEKAI_TEST_*` variable, set it in `test_native_faults`.
 4. New library source: add `src/<name>.cpp` to `sources`; add to test targets that compile sources directly if needed.
 5. New exported C function: also `src/exports.map` and the header's export macro (unclear: contents of `exports.map` not read here).
