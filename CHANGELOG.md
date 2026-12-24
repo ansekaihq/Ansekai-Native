@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.4.1
 
 - Security: the home of a game is kept with the address it belongs to and is asked for again at every start, so a wrong one doesn't stay. While that address can't be reached the kept home is used, after 3 seconds at most. A home that an older version kept is asked for once more.
 - Security: a game given over HTTPS goes only to HTTPS addresses for its rooms and for the pings of the regions too. A join that names another one fails with `invalid_url`. Addresses with a space, a line end, a user or a query in them are none.
