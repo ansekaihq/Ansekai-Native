@@ -56,10 +56,28 @@ namespace ansekai
         // A sign in or a sign out changes what this client may hear
         void signed_in_changed();
 
+        // Another road took over, the server doesn't know on it what this client hears
+        void moved();
+
         void stop();
 
     private:
         using Clock = std::chrono::steady_clock;
+
+        // The newest a listener heard of a path
+        struct Seen
+        {
+            int64_t revision = 0;
+            bool deleted = false;
+        };
+
+        // What the game hears a path with. Each one knows for itself what it heard: another one on the same path starts with what is there now
+        struct Heard
+        {
+            std::string path;
+            Listener listener;
+            std::map<std::string, Seen> seen; // A change can come twice
+        };
 
         void loop();
         bool round(http::Pool &pool);
@@ -75,9 +93,8 @@ namespace ansekai
         std::condition_variable wake_;
         bool stopping_ = false;
 
-        std::map<uint64_t, std::pair<std::string, Listener>> listeners_;
-        std::map<std::string, int64_t> seen_; // The revision of every path, a change can come twice
-        int64_t revision_ = 0;
+        std::map<uint64_t, Heard> listeners_;
+        std::map<std::string, int64_t> known_; // The revision up to which nothing of a watched path is missing, each path has its own
         std::set<std::string> fresh_;     // Paths the server doesn't hear yet
         std::set<std::string> forgotten_; // Paths nobody hears anymore
         bool connected_ = false;

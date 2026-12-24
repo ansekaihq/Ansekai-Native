@@ -50,13 +50,21 @@ typedef struct ansekai_result
 {
     uint64_t request;     /* The id the call returned */
     int status;           /* The HTTP status, 0 when no answer came */
-    const char *error;    /* A code like "not_signed_in", "network_error" or "timeout", NULL on success */
+    const char *error;    /* A code like "not_signed_in", "network_error", "connection_lost" or "timeout", NULL on success */
     int retry_after;      /* Seconds to wait before trying again, set with "rate_limited" */
     const char *body;     /* The answer as JSON, "null" when there is none */
     const char *protocol; /* The connection the module asks for, like "websocket", empty when this one is right */
     size_t body_size;     /* The bytes in body, the bytes of a file read into memory may hold zeros */
 } ansekai_result;
 
+/*
+ * A call that got no answer has status 0 and one of three codes:
+ *   "network_error"    no server ran it, it can go again
+ *   "connection_lost"  it left and the connection broke before the answer came, the server may have run it
+ *   "timeout"          no answer came within timeout_ms, the server may have run it or never got it
+ * The SDK itself sends a call again only after the first one, or when the call changes nothing, like "data.get". After the other two a game reads
+ * what is there before it sends a write like "data.increment" again.
+ */
 typedef void (*ansekai_callback)(void *user, const ansekai_result *result);
 
 /* The version of the SDK, like "1.1.0" */
@@ -68,7 +76,10 @@ ANSEKAI_API void ansekai_options_init(ansekai_options *options);
 /* Make a client for one game, NULL when the url or the key is missing, a saved session is read at once */
 ANSEKAI_API ansekai_client *ansekai_create(const ansekai_options *options);
 
-/* Stop the client, waiting calls are dropped without their callbacks, one already on the network ends first, at most timeout_ms */
+/*
+ * Stop the client, waiting calls are dropped without their callbacks. One already on the network has 3 seconds to end, less when timeout_ms is less;
+ * uploads, downloads and waits in line stop at once. A callback may destroy the client it came from: no other one runs then, and the client ends with that ansekai_poll.
+ */
 ANSEKAI_API void ansekai_destroy(ansekai_client *client);
 
 /* Run the callbacks of the calls that ended, on the thread that calls this, it returns how many ran */
@@ -81,7 +92,10 @@ ANSEKAI_API int ansekai_poll(ansekai_client *client);
  */
 ANSEKAI_API uint64_t ansekai_call(ansekai_client *client, const char *method, const char *params, ansekai_callback callback, void *user);
 
-/* Create a player and sign them in, the session stays on the device */
+/*
+ * Create a player and sign them in, the session stays on the device.
+ * The newest sign in or sign out counts: the answer of an older one that comes after it signs nobody in and ends with "aborted".
+ */
 ANSEKAI_API uint64_t ansekai_register(ansekai_client *client, const char *email, const char *password, ansekai_callback callback, void *user);
 
 /*
@@ -224,10 +238,10 @@ ANSEKAI_API uint64_t ansekai_join(ansekai_client *client, const char *room_id, i
 /* Send JSON to the code of the room, it hears it in ansekai.on("message"), the answer says when the room took it */
 ANSEKAI_API uint64_t ansekai_room_send(ansekai_client *client, uint64_t room, const char *message, ansekai_callback callback, void *user);
 
-/* The same without waiting for anything, for inputs of every frame, 0 when the room is gone */
+/* The same without waiting for anything, for inputs of every frame: a network that takes nothing keeps the newest 32 and drops the older ones, 0 when the room is gone */
 ANSEKAI_API int ansekai_room_input(ansekai_client *client, uint64_t room, const char *message);
 
-/* Leave the room, its code hears leave and the handle stops working */
+/* Leave the room, its code hears leave, the handle stops working and no event of it comes anymore */
 ANSEKAI_API void ansekai_room_leave(ansekai_client *client, uint64_t room);
 
 /* The connection the room uses: "websocket", "webtransport", "tcp" or "udp", NULL for a room that is gone */

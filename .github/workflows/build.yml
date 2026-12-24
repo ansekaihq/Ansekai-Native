@@ -89,7 +89,7 @@ jobs:
         if: matrix.test && runner.os != 'Windows'
         shell: bash
         run: |
-          for name in wire http roads client; do
+          for name in wire http roads client calls; do
             test=$(find build -name "ansekai_test_$name" -type f | head -1)
             echo "$name"
             "$test"

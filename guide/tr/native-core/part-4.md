@@ -29,10 +29,10 @@ loop:
    connected      -> watch(path) for every fresh path: realtime.subscribe, then list pages,
                      deliver() each entry; then deliver "deleted" for known paths that vanished
                   -> ping() every 20 s (5 s on UDP): realtime.ping, compare revision,
-                     if different: realtime.sync since=<known> and deliver() what was missed
+                     if a path knows less: realtime.sync since=<oldest known> and deliver() what was missed
    server pushes an event on the socket -> Client calls Realtime::push -> deliver()
    socket dies -> Client calls Realtime::lost -> reconnect with backoff
-deliver(): remembers revision per path, drops duplicates, queues the listener call with client_.later
+deliver(): every listener remembers the revision it heard of each path, drops duplicates, queues its call with client_.later
            (the game's own thread runs it when it polls)
 ```
 
@@ -69,9 +69,8 @@ Bir dinleyicinin (listener) duyduğu şey. Alanlar: `subscription` (`subscribe`'
 `std::function<void(const Change &)>`. Bir oyunun `subscribe`'a verdiği fonksiyon.
 
 #### `class Realtime`
-Bir oyunun duyduğu haliyle Realtime Database; kendi bağlantısı üzerinde çalışır. Kopyalanamaz. Bilinmeye değer üyeler: `thread_` (çalışan iş parçacığı), `mutex_` ve `wake_` (kilit ve uyandırma sinyali), `listeners_` (id'den yol ve dinleyiciye), `seen_` (yol başına son revision, çünkü bir değişiklik iki kez gelebilir), `revision_` (bilinen en yeni revision), `fresh_` (sunucunun henüz bize göndermediği yollar), `forgotten_` (şu an kimsenin dinlemediği yollar), `connected_`, `refresh_`, `next_ping_`, `retry_at_`, `retry_ms_`, `next_id_`.
-
-Public metotlar aşağıda `realtime.cpp` altında anlatılır.
+Bir oyunun duyduğu haliyle Realtime Database, kendi bağlantısında. Kopyalanamaz. Bilmeye değer üyeler: `thread_` (işçi), `mutex_` ve `wake_` (kilit ve uyandırma), `listeners_` (id'den bir `Heard`'e: yolu, dinleyicisi ve `seen`, yani her yol için duyduğu en yeni `Seen` revision'ı; çünkü bir değişiklik iki kez gelebilir ve aynı yoldaki başka bir dinleyici orada şimdi olanla başlar), `known_` (izlenen her yol için, o yolda hiçbir şeyin eksik olmadığı revision), `fresh_` (sunucunun henüz göndermediği yollar), `forgotten_` (artık kimsenin duymadığı yollar), `connected_`, `refresh_`, `next_ping_`, `retry_at_`, `retry_ms_`, `next_id_`.
+Açık metotlar aşağıda `realtime.cpp` altında anlatılır.
 
 ### `src/realtime.cpp` — Realtime'ın çalışan iş parçacığı
 
@@ -100,6 +99,7 @@ Bir dinleyici ekler, id'sini döndürür (zaten duruyorsa 0). Yolu `fresh_` içi
 
 #### `Realtime::unsubscribe(id)`
 Dinleyiciyi kaldırır. Aynı yola sahip başka dinleyici yoksa, yol `fresh_` içinden `forgotten_` içine taşınır; böylece iş parçacığı sunucuya bildirir. Bilinmeyen id hiçbir şey yapmaz.
+`known_` kaydı da gider.
 
 #### `Realtime::push(text)`
 Bir soketten mesaj geldiğinde `Client` tarafından çağrılır. JSON'u ayrıştırır; `"event": "realtime"` içeren bir nesneyse `deliver` çağırır. Başka her şey yok sayılır.
@@ -109,10 +109,12 @@ Soket sona erdiğinde `Client` tarafından çağrılır. Bağlıysa bağlı değ
 
 #### `Realtime::signed_in_changed()`
 Oturum açma/kapamadan sonra `Client` tarafından çağrılır (oyuncunun duyabildiği şey değişti). `refresh_` ayarlanır, böylece her yol sunucuya yeniden bildirilir. Sunucu `reset` dediğinde `ping` de bunu çağırır.
+#### `Realtime::moved()`
+Sunucunun değişiklikleri gönderdiği road'un yerini başkası aldığında `Client` çağırır. `signed_in_changed` gibi, yenisinde her yolu yeniden ister.
 
 #### `Realtime::loop()` (iş parçacığı gövdesi) ve `Realtime::round(pool)`
 `loop` kendi `http::Pool` nesnesini oluşturur ve `round` false döndürene kadar (client durur) onu çalıştırır. Bir turdaki istisna, örneğin yanlış biçimli bir cevap, `failed()` sayılır: sonraki tur yeniden bağlanır. Bir tur: kilit altında yapılacak bir şey olana kadar bekler (durdurma, unutulan yollar, bağlıyken taze yollar veya yenileme, bağlı değilken yeniden deneme zamanı). Sonra karar verir:
-- Dinleyici yok: bağlıysa `release` ayarlanır (client `release_live` ile düz HTTP'ye döner) ve tüm durum unutulur (`seen_`, `revision_`).
+- Dinleyici yok: bağlıysa `release` ayarlanır (client `release_live` ile düz HTTP'ye döner) ve tüm durum unutulur (`known_`).
 - Bağlı değil: yeniden deneme zamanı gelmişse `connect_now`.
 - Bağlı: taze ve unutulan listeleri alır, ping atıp atmayacağına karar verir.
 Sonra kilidin dışında (ağı çağırırken kilidini asla tutmaz): release, connect, unutulan yollar için `realtime.unsubscribe` gönderme, taze yollar için `watch`, zamanı geldiyse `ping`. Her sessiz başarısızlık `failed()` çağırır.
@@ -124,13 +126,13 @@ Sonra kilidin dışında (ağı çağırırken kilidini asla tutmaz): release, c
 Bağlı değil olarak işaretler ve yeniden deneme zamanını jitter'lı üstel geri çekilme (exponential backoff) ile ayarlar: `retry_ms_` çarpı 0.5 ile 1.0 arasında rastgele bir sayı kadar bekler, sonra `retry_ms_` değerini 30 sn'ye kadar ikiye katlar. Bu, tüm client'ların geri dönen sunucuya aynı anda yüklenmesini önler.
 
 #### `Realtime::watch(pool, path)`
-Yol için `realtime.subscribe` çağırır. Cevapta `revision` ve `entries` (her biri `path`, `value`, `version`) ve belki `next` vardır. Her girdiyi teslim eder ve `next` bir string olduğu sürece `after` ile `realtime.list` çağırır. Sonra, `seen_` içinde olup `path` tarafından kapsanan ama girdilerde olmayan her yol için silinmiş bir değişiklik teslim eder (client uzaktayken şey silinmiştir). `revision_` değerini günceller. Yalnızca sessizlikte false döner. Not: silinmiş değişiklik, sayfanın `revision` değerini taşır ve o yol için `seen_` zaten bu kadar yüksekse veya daha yüksekse `deliver` onu atar.
+Yol için `realtime.subscribe` çağırır. Cevapta `revision` ve `entries` (her biri `path`, `value`, `version`) ve belki `next` vardır. Her girişi teslim eder, `next` bir metin oldukça `after` ile `realtime.list` çağırır. Sonra `path` altında bir dinleyicinin bildiği ama girişlerde olmayan her yol bir kez silinmiş olarak teslim edilir (istemci uzaktayken silinmiştir). Oyun yolu bu arada durdurmadıysa `known_[path]` sayfanın revision'ı olur. Yalnızca sessizlikte false döndürür. Not: silinme değişikliği sayfanın `revision`'ını taşır, daha yenisini duymuş bir dinleyici onu atar.
 
 #### `Realtime::ping(pool)`
-Sonraki ping zamanını ayarlar, `realtime.ping` çağırır. Sunucunun `revision` değeri `revision_` değerinden farklıysa `since` ile `realtime.sync` çağırır. Cevap `reset` diyorsa (çok şey kaçırıldı) her yolu yeniden istemek için `signed_in_changed` çağırır. Aksi halde her değişikliği teslim eder ve `revision_` değerini günceller.
+Sonraki ping zamanını kurar, `realtime.ping` çağırır. `known_` içindeki en eski revision sayılır: sonradan istenen bir yol, daha eskisinin kaçırmış olabileceğinden fazlasını bilir. O, sunucunun `revision`'ının gerisindeyse `since` olarak o en eskiyle `realtime.sync` çağrılır, her değişiklik teslim edilir ve her yol yeni revision'ı bilir. Cevap `reset` derse (çok şey kaçırıldı) her yolu yeniden istemek için `signed_in_changed` çağırır. Bir yolun bildiğinden küçük bir `revision`, oyunun baştan saymaya başladığını gösterir: dinleyicilerin gördükleri unutulur ve her yol yeniden istenir.
 
 #### `Realtime::deliver(change)`
-Kilit altında: `seen_[path]` zaten revision'a eşit veya ondan büyükse değişiklik eski veya yinelenmiştir ve atılır. Aksi halde revision saklanır ve yolu onu kapsayan dinleyicilerin id'leri toplanır. Bir `Change` oluşturur (değer JSON metnine dökülür, silindiğinde `"null"`) ve her dinleyici için `client_.later(...)` kuyruğa alır. Kuyruktaki iş dinleyiciyi yeniden arar (oyun yoklamadan önce duran bir dinleyici hiçbir şey duymaz), kopyalar, sonra çağırır. Yani dinleyiciler realtime iş parçacığında değil, oyunun yoklama (polling) iş parçacığında çalışır.
+Kilit altında: yolu değişeni kapsayan her dinleyici için, `seen`'indekinden yeni olmayan bir revision eskidir ya da tekrardır ve atılır, değilse saklanır ve id toplanır. Bir `Change` kurar (değer JSON metni, silindiyse `"null"`) ve toplanan her dinleyici için `client_.later(...)` kuyruğa koyar. Kuyruktaki iş dinleyiciyi yeniden arar (oyun yoklamadan duran bir dinleyici hiçbir şey duymaz), kopyalar, sonra çağırır. Yani dinleyiciler oyunun yoklayan iş parçacığında çalışır, realtime iş parçacığında değil.
 
 ### `src/road.hpp` — bir yolun arayüzü
 
@@ -138,17 +140,21 @@ Yalnızca bildirimler; .cpp yok. `http::Source` için `http.hpp` dahil eder.
 
 #### `struct FileMove`
 Bir yol üzerindeki tek bir dosya aktarımını tanımlar: `head` (`{"method":"upload","key","token","size",...}` veya `{"method":"download","key","token","id",...}` gibi JSON metni), `body` (yüklenecek baytlarla `http::Source *`), `sink` (indirilen baytlarla çağrılır; durdurmak için false döndürülür) ve `progress` (biten ve toplam ile çağrılır; false döndürmek aktarımı "aborted" ile durdurur).
+Bir de `stop`: bekleyen ve hiçbir şey taşımayan bir dosyayı bitiren `net::Stop`.
 
 #### `class Road`
-Açık kalan ve bir modülün çağrılarını taşıyan soyut bağlantı: WebSocket, TCP veya UDP. Metotlar:
-- `protocol()` "websocket", "tcp" veya "udp" döndürür.
+Açık kalan ve bir modülün çağrılarını taşıyan soyut bağlantı: WebSocket, WebTransport, TCP ya da UDP. Metotlar:
+- `protocol()` "websocket", "webtransport", "tcp" ya da "udp" döndürür.
 - `alive()`.
-- `call(method, params, token, error)` bir çağrı gönderir ve `{"status","body","protocol","lane"}` cevabını bekler; başarısızlıkta `nullopt` döndürür ve `error` ayarlar.
-- `fits(size)` varsayılan true; UDP bunu geçersiz kılar (override), çünkü tek paket taşır.
+- `call(method, params, token, error)` bir çağrı gönderir ve `{"status","body","protocol","lane"}` cevabını bekler; başarısızlıkta `nullopt` döndürür ve `error`'u kurar. Hata çağrının nereye kadar geldiğini söyler: `network_error` hiç bütünüyle gitmedi, `connection_lost` road bitmeden gitti, `timeout` zamanında hiçbir şey duymadı.
+- `answers(wait_ms)` hiçbir şeyi değiştirmeyen bir şeyle sunucudan yaşam belirtisi ister.
+- `stale()` yeni çağrıların başka yoldan gideceğini söyler: sunucu road'u unutmuş olabilir ya da bir çağrı bütün süresini beklerken üzerinde hiçbir şey duyulmamıştır (`silent_`).
+- `quiet()` sunucunun en son ne kadar önce duyulduğudur (`heard_`).
+- `fits(size)` varsayılan true; TCP ve UDP değiştirir, UDP tek paket taşır.
 - `carries_files()` varsayılan false.
-- `file(move, error)` varsayılan olarak `error = "unsupported"` ayarlar ve `nullopt` döndürür. Dosya taşıyan bir yol `{"status","headers","body","length"}` döndürür.
-- `close()`.
-Üç sınıf `Road`'dan türer: `ws::Socket` (`websocket.hpp`), `wt::Transport` (`webtransport.hpp`) ve `link::Link` (`link.hpp`). `Room` bunlardan birini tutar.
+- `file(move, error)` varsayılan olarak `error = "unsupported"` kurar ve `nullopt` döndürür. Dosya taşıyan bir road `{"status","headers","body","length"}` döndürür. Bir yükleme için `network_error`, baytlarının hiç bütünüyle çıkmadığı anlamına gelir.
+- `shutdown()` okuyucuyu beklemeden durdurur, `close()` onu da bekler.
+`Road`'dan üç sınıf türer: `ws::Socket` (`websocket.hpp`), `wt::Transport` (`webtransport.hpp`) ve `link::Link` (`link.hpp`). `Room` bunlardan birini tutar.
 
 ### `src/rooms.hpp` — Room sınıfı ve RoomEvent
 
@@ -194,6 +200,7 @@ Link'in veya transport'un protokol adını döndürür; ikisi de yoksa "websocke
 
 #### `Room::hello(info, error)` (özel)
 `say("hello")` çağırır. Hatada `error` ayarlar ve false döner. Aksi halde `joined_` ayarlar ve `{"info", "players"}` ile `Joined` yayar (oyuncular cevaptan, yoksa boş dizi).
+Burada `connection_lost`, `network_error` olur: oda duymuş olsun olmasın, bağlantı olmadan oyuncu içinde değildir.
 
 #### `Room::say(type, data)`
 Odanın cevapladığı bir çağrı. Yol işaretçilerini kilit altında kopyalar (bittiyse null). Hiçbir yol canlı değilse `room_not_found` hatası döner. Sonra yola göre:
@@ -202,12 +209,13 @@ Odanın cevapladığı bir çağrı. Yol işaretçilerini kilit altında kopyala
 - **Soket, JSON**: `socket->request({"type","data"})`.
 Sonuç: `status` ve `body`; status >= 400 ise hata gövdenin `error` string'i veya `room_error`.
 Yan etkiler: ağ trafiği, zaman aşımına kadar bloklayabilir.
+Cevap yoksa hata, bir road'unki gibi, çağrının gidip gitmediğini söyler: `timeout`, `connection_lost` ya da `network_error`.
 
 #### `Room::input(data)`
 Bekleme olmadan bir mesaj, kare başına girdi için. Bir `kInput` paketi oluşturur ve `post("message", data, packet)` çağırır. JSON formatında girdi paketi yoktur, bu yüzden beklenen cevabı olmayan bir "message" aynı şeyi yapar.
 
 #### `Room::post(type, data, packet)` (özel)
-Beklemeden gönderir. WebTransport: `send_datagram(packet)` (kaybolabilir, sonraki aynı şeyi veya daha fazlasını söyler). Link: ikili `post(packet)` veya JSON `post({"method","params"})`. Soket: ikili `send(packet, true)` veya JSON `{"id":0,"type","data"}`. Yol yoksa false döner.
+Bir sonrakinin eskittiğini, ne cevabı ne ağı bekleyerek gönderir: oyunun iş parçacığı onu her karede çağırır. WebTransport: `send_datagram(packet)` (kaybolabilir, sonraki aynısını ya da fazlasını söyler). Bağlantı: ikili `post(packet)` ya da JSON `post({"method","params"})`. Soket: `offer`, ikili ya da JSON `{"id":0,"type","data"}`. Ağ hiçbir şey almazken yalnızca en yeni 32'si bekler. Road yoksa false.
 
 #### `Room::leave()`
 `say("leave")` sonra `end()`. Artık olay gelmez.
@@ -243,7 +251,7 @@ Nesnelerimizden birinin şimdi nerede olduğunu gönderir. Bizim değilse veya b
 Başka bir oyuncunun bir nesnesinin bir zamanda nerede olduğu, `Timeline` üzerinden. Bilinmiyorsa veya henüz anlık görüntü yoksa false. Dönüş sayıları tek tek harmanlanır, sonra yeniden bir quaternion yapmak için uzunluklarına bölünür (uzunluk 0 ise kimlik verir).
 
 #### `Room::emit(event, data, error)`
-Dinleyici çağrısını `client_.later` üzerinden kuyruğa alır, böylece oyun onu yoklama iş parçacığında, sırayla duyar. Public.
+Dinleyici çağrısını `client_.later` ile kuyruğa koyar, böylece oyun onu yoklayan iş parçacığında sırayla duyar. Sırası geldiğinde oyun odayı bırakmışsa çağrılmaz. Herkese açık.
 
 #### `Room::text(text)` (özel)
 JSON formatı. String bir `event` içeren bir nesne olmayan her şeyi yok sayar. Sayısal `time` içeren `room.ping`, `clock` çağırır (verilmişse `rtt` ile). `room.state`, `change` çağırır. Başka her şey `event`'e gider; varsa `data` ile, yoksa tüm mesajla.
@@ -275,8 +283,8 @@ Zamanı ya da rtt'si sonlu olmayan ya da `kMaxTime`'ı aşan bir ping yok sayıl
 - `room.kicked`: `end()`, `Kicked` yayar.
 - `room.closed`: `end()`, `{"reason","result"}` ile `Closed` yayar.
 
-#### `Room::end()` (özel)
-`ended_` ayarlar, bekleyen çağrıları uyandırır ve yol üzerinde `shutdown()` çağırır (`close` değil): yol, oda yok edilene kadar yaşar. Yolun kendi iş parçacığında çalışabilir.
+#### `Room::end()`
+`ended_`'i kurar, bekleyen çağrıları uyandırır ve road'da `shutdown()` çağırır (`close` değil): road, oda yok edilene kadar yaşar. Road'un kendi iş parçacığında çalışabilir. Herkese açık: client'ın yıkıcısı her odayı onunla bitirir, bir çağrının hâlâ tuttuğunu da.
 
 ### `src/roots.hpp` — yerleşik güvenilir kökler
 
@@ -382,6 +390,7 @@ Mbed TLS'in kilitleri için `std::mutex` kullanmasını sağlar (`mbedtls_thread
 
 #### `send_bio`, `receive_bio`, `receive_now` (özel)
 Mbed TLS'in SDK'nın `net::Socket` nesnesi üzerinden okuyup yazması için geri çağrılar. `receive_bio` zaman aşımına sahiptir (timeout `MBEDTLS_ERR_SSL_TIMEOUT` olur, closed 0 olur). `receive_now` asla beklemez (timeout `WANT_READ` olur); `stop_waiting` sonrası kullanılır.
+Bağlamları `Session::Wire`'dır: soket ve bir yazmanın ne kadar bekleyebileceği, ya da oturum artık beklemiyorsa (`kept`) baytların onun yerine gittiği bir metin.
 
 #### `receive_classic(context, data, size, waiting)` (özel)
 Mbed TLS'ten okur. Orada hiçbir şey yoksa ve oturum beklemiyorsa `net::kTimeout` döner. `WANT_READ/WRITE` ve TLS 1.3 oturum biletlerini (session ticket) atlayarak döner. Karşı tarafın kapatması `net::kClosed`, diğer negatifler `net::kFailed` verir.
@@ -413,11 +422,14 @@ Picotls durumunu tutar: bağlam, doğrulayıcı, biletler, bilet metni, `ptls_t`
 #### `kPeerAlert` (özel)
 `PTLS_ERROR_CLASS_PEER_ALERT`. Karşı taraf bir alert gönderdiğinde `ptls_handshake` ve `ptls_receive` dönüşleriyle karşılaştırmak için bir alert numarasına eklenir.
 
-#### `flush(socket, buffer)` (özel yardımcı)
-Picotls'un bir tampona koyduğu her şeyi gönderir (ya hep ya hiç) ve tamponu bırakır.
+#### `flush(socket, buffer, timeout_ms)` (özel yardımcı)
+Picotls'in bir tampona koyduğu her şeyi gönderir, hiçbir şey almayan bir ağı en çok `timeout_ms` bekler ve tamponu bırakır. Sayıyı ya da bir `net` hatasını döndürür.
 
 #### `Session::Session(config, socket)` / `Session::~Session()`
-Yapıcı Mbed TLS bağlamını başlatır. Yıkıcı bir close notify (Mbed TLS) veya bir uyarı close_notify alert'i (picotls, yalnızca el sıkışma bittiyse) gönderir, sonra serbest bırakır.
+Yapıcı Mbed TLS bağlamını başlatır. Yıkıcı, bekleyen türden bir oturumun `goodbye()`'ını beklemeden ağa verir, sonra bırakır. Beklemeyen bir oturum onu outbox'ı üzerinden söylemiştir.
+
+#### `Session::goodbye()`
+Artık bir şey gelmeyeceğini söyleyen baytlar: Mbed TLS'in close notify'ı ya da picotls'in close_notify uyarısı (yalnızca el sıkışma bittiyse).
 
 #### `Session::handshake(host, port, error)`
 Son tarih = yapılandırma zaman aşımı. Bir picotls client'ı kurar (`pico::configure`), önbellekte bilet varsa onu yükler (`pico::remember`; anahtar değişimi yine çalışır, böylece anahtar yeni ve kuantum güvenli kalır), host sayısal bir adres değilse sunucu adını ayarlar. Döngü: `ptls_handshake`, çıktıyı flush, sürmekteyken soketten daha fazla oku. Başarıda true döner (el sıkışmadan sonraki fazla baytlar `in` içinde kalır). Başarıda `accept_group` da onaylamalıdır. Sunucu `PROTOCOL_VERSION` veya `HANDSHAKE_FAILURE` peer alert'i gönderirse ve hibrit ile bilinmiyorsa (bu kadar erken bir alert yoldaki herkesten gelebilir) picotls'u bırakır, soketi kapatıp yeniden bağlar, sonra `classic_handshake` çalıştırır. Hatalar: `network_error`, `timeout`, `certificate_error` (kötü sertifika), `tls_error`.
@@ -432,10 +444,16 @@ Picotls bir PSK (bilet) el sıkışması yaptıysa doğru: sunucu sertifika gön
 `pico::group_name` içinden anahtar değişimi adı, klasik için `"TLS 1.2"`, el sıkışmadan önce boş.
 
 #### `Session::stop_waiting()`
-Bundan sonra okumalar asla beklemez ve orada hiçbir şey yoksa `net::kTimeout` döndürür (başka bir iş parçacığının izlediği bir soket için). Klasik: BIO'yu `receive_now` ile değiştirir.
+Okumalar artık hiç beklemez ve bir şey yoksa `net::kTimeout` döndürür (başka bir iş parçacığının izlediği soket için), buradan sokete de artık bir şey yazılmaz: çıkanlar `seal`'dan gelir. Klasik: BIO'yu `receive_now`'a çevirir.
+
+#### `Session::seal(message, out)`
+Bir mesaj için hatta giden: bir ya da daha çok kayıt. Onları ağ aldıkça yazan bir `Outbox` için. Mühürlenemediyse false.
+
+#### `Session::idle()`
+HTTP istemcisinin iki isteği arasında: karşı taraf hâlâ orada ve sessiz mi. Beklemeden okur; TLS biletleri sayılmaz, bir kapanış ya da kimsenin istemediği veri false verir.
 
 #### `Session::send(data, size)`
-Picotls: `ptls_send` sonra flush; size veya `net::kFailed` döndürür. Klasik: hepsi yazılana kadar `mbedtls_ssl_write` döngüsü.
+Picotls: `ptls_send`, sonra flush; boyutu, ağ bütün bekleme boyunca hiçbir şey almadıysa `net::kTimeout`'u, yoksa `net::kFailed`'ı döndürür. Klasik: hepsi yazılana kadar `mbedtls_ssl_write` döngüsü.
 
 #### `Session::receive(data, size)`
 Klasik: `receive_classic`. Picotls: önce `plain` içinde zaten olan baytları verir; yoksa `in` içindeki baytları çözer (el sıkışma sonrası bir bilet hiçbir şeye çözülmez ve döngü sürer); yoksa soketi okur (`waiting_` ise yapılandırma zaman aşımına kadar bekler, değilse hiç beklemez). Bir close_notify alert'i `net::kClosed`, diğer hatalar `net::kFailed` verir.
@@ -466,10 +484,10 @@ Klasik: `receive_classic`. Picotls: önce `plain` içinde zaten olan baytları v
 
 - **Ağı çağırırken asla Realtime kilidini tutma.** `loop` listeleri kilit altında kopyalar ve sonra dışarıda çağırır. Bunu koru.
 - **Dinleyiciler sonra çalışır.** `deliver`, `client_.later` ile kuyruğa alır; dinleyici oyun yoklayınca çalışır ve bu arada kaldırılan bir dinleyici hiçbir şey duymaz.
-- **Revision tekilleştirme.** `seen_`, revision'ı o yol için sonuncudan yeni olmayan her değişikliği atar. Son dinleyici gidince `seen_` ve `revision_` bilerek temizlenir.
+- **Revision tekilleştirme.** Bir dinleyicinin `seen`'i, o yol için duyduğu sonuncudan yeni olmayan her değişikliği atar. `known_` başka bir şeydir: izlenen bir yolda nereye kadar hiçbir şeyin eksik olmadığı. Başka bir yol istendi diye bir yolunkini asla yükseltmeyin.
 - **Geri çekilme jitter'ı.** `failed()` yalnızca sessizlik içindir; canlı bir sunucudan gelen ret yeniden bağlanmayı tetiklemez.
 - **Room yıkımı.** `end()` yolu yalnızca `shutdown` eder; `close` yıkıcıda olur ve yıkıcı yolun iş parçacığında çalışmamalıdır.
-- **Cevap yuvaları.** İkili `say` içinde `replies_` yuvası göndermeden önce oluşturulur ve sonra silinir; oda biterse bekleyen çağrılar uyanır ve `network_error` verir.
+- **Cevap yuvaları.** İkili `say` içinde `replies_` yuvası göndermeden önce oluşturulur ve sonra silinir; oda biterse bekleyen çağrılar uyanır ve `connection_lost`, hiç gitmedilerse `network_error` verir.
 - **Sync için yalnızca ikili.** `spawn` JSON odalarını `sync_needs_binary` ile reddeder; `move` her zaman ikili paket oluşturur.
 - **Epoch sırası.** `sync.correction` üzerinde epoch bir sonraki `move`'dan önce değişmelidir, yoksa oda hareketleri atar. `sync.authority` üzerinde nesne seq 0'dan yeniden başlar.
 - **Quaternion işareti.** Anlık görüntüler son olanın karşı tarafındaysa çevrilir; kaldırma, yoksa avatarlar uzun yoldan döner. Not: `Room::sample` parçaları harmanlar ve yeniden normalleştirir.

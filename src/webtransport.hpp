@@ -27,7 +27,7 @@ namespace ansekai::wt
         using Lost = std::function<void()>;                          // The session ended without being closed
         using Bytes = std::function<void(const std::string &bytes)>; // A packet of a room, it starts with a byte from 0x80
 
-        Transport(const tls::Config &tls, int timeout_ms);
+        Transport(const tls::Config &tls, int timeout_ms, const net::Stop *stop = nullptr);
 
         // Destructor
         ~Transport();
@@ -48,23 +48,29 @@ namespace ansekai::wt
         std::optional<nlohmann::json> call(const std::string &method, const nlohmann::json &params, const std::string &token, std::string &error) override;
 
         // Send any JSON message with an id of its own and wait for the reply that names it
-        std::optional<nlohmann::json> request(nlohmann::json message, std::string &error);
+        // 0 waits the usual time
+        std::optional<nlohmann::json> request(nlohmann::json message, std::string &error, int wait_ms = 0);
+
+        bool answers(int wait_ms) override;
 
         // A file takes a stream of its own in the session: a zero byte, its head, its bytes, flow control of QUIC keeps the pace both ways
         bool carries_files() const override;
         std::optional<nlohmann::json> file(const FileMove &move, std::string &error) override;
 
-        // A packet on the stream, it arrives in order
-        bool send(const std::string &packet);
+        // A packet on the stream, it arrives in order, end is where it stops in everything the stream carries
+        bool send(const std::string &packet, uint64_t *end = nullptr);
 
-        // A packet that may get lost, one too big for a datagram takes the stream
+        // Did everything up to an end leave at least once
+        bool left(uint64_t end);
+
+        // A packet that may get lost, one too big for a datagram takes the stream. While the network takes nothing only the newest of them wait
         bool send_datagram(const std::string &packet);
 
         // Say goodbye to the server, waiting calls end with network_error
         void close() override;
 
         // Stop without waiting for the reader, safe from its own thread, close() still frees it later
-        void shutdown();
+        void shutdown() override;
 
         // The key exchange the TLS of QUIC agreed on, like X25519MLKEM768
         std::string group();
@@ -82,6 +88,7 @@ namespace ansekai::wt
 
         const tls::Config &tls_;
         int timeout_ms_;
+        const net::Stop *stop_;
         std::unique_ptr<State> state_;
         std::atomic<bool> alive_{false};
         std::atomic<bool> stopping_{false};

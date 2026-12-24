@@ -25,7 +25,7 @@ ansekai_destroy
 2. Every call (`ansekai_call`, `ansekai_login`, `ansekai_upload`...) goes through a helper in `capi.cpp`. The helper checks arguments, builds a JSON object, wraps the C callback in a C++ callback (`adapt`) and calls the matching `Client` method. A returned `0` always means "could not start, the callback will never run".
 3. Later the game calls `ansekai_poll` every frame. That runs finished callbacks.
 4. Realtime changes, room events and session changes also arrive through `ansekai_poll`.
-5. `ansekai_destroy` deletes the client.
+5. `ansekai_destroy` ends the client, a callback may call it too.
 
 The wire protocol (summarized below, section "The wire protocol") says what the SDK threads actually send.
 
@@ -197,13 +197,14 @@ One header, pure C, safe to include from C++ (it has `extern "C"`). Everything b
 Marks exported functions. When `ANSEKAI_SHARED` is defined: on Windows `__declspec(dllexport)` while building (`ANSEKAI_BUILDING`) and `dllimport` for users; elsewhere `visibility("default")`. Without `ANSEKAI_SHARED` it is empty (static library). The build also uses `exports.map` to limit symbols.
 
 #### `ansekai_client` (opaque struct)
-A handle to one client. The game only holds a pointer. Defined in `capi.cpp` as a wrapper around `std::unique_ptr<Client>`.
+A handle to one client. The game only holds a pointer. Defined in `capi.cpp` as a wrapper around `std::shared_ptr<Client>`.
 
 #### `ansekai_options` (struct)
 What a client starts with. Fields: `size` (set by init, used for versioning), `url` (server address like `https://ansekai.dev`), `game_key`, `storage_path` (a file for the session and the home; NULL keeps them in memory), `timeout_ms` (one call, default 10000), `threads` (calls that may wait on the network at once, default 3), `ca_pem` (extra trusted roots in PEM), `insecure_tls` (1 skips the certificate check for localhost, the addresses 127.x and ::1 only; other hosts always checked), `sdk` (name of an engine plugin wrapping this SDK, like "godot"; the server refuses it while the game has it off; NULL means "native"). Fill it after `ansekai_options_init` so fields added later keep their defaults.
 
 #### `ansekai_result` (struct)
 How a call ended. `request` (the id the call returned), `status` (HTTP status, 0 when no answer), `error` (code or NULL on success), `retry_after` (seconds, with "rate_limited"), `body` (JSON, "null" when none), `protocol` (the connection the module asks for; empty when the current one is right), `body_size` (bytes in body; a file read into memory may hold zeros, so use this and not strlen). Strings live until the callback returns; copy what you need.
+Without an answer `status` is 0 and the code says how far the call came: `network_error` means no server ran it, `connection_lost` means it left and the connection broke before the answer, `timeout` means no answer came in time. After the last two the server may have run the call, so a game reads what is there before it repeats a write.
 
 #### `ansekai_callback` (typedef)
 `void (*)(void *user, const ansekai_result *result)`. `user` is the pointer the game passed with the call.
@@ -218,7 +219,7 @@ Zero-fills the options and sets defaults.
 Makes a client for one game; NULL when url or key is missing. A saved session is read at once.
 
 #### `ansekai_destroy`
-Stops the client. Waiting calls are dropped without callbacks; one already on the network ends first, at most `timeout_ms`.
+Stops the client. Waiting calls are dropped without callbacks, uploads, downloads and waits in line stop at once, and one call already on the network has 3 seconds to end (less when `timeout_ms` is less). It may be called inside a callback: no other callback runs then.
 
 #### `ansekai_poll`
 Runs callbacks of ended calls on the calling thread. Returns how many ran. This is the only place callbacks run.
@@ -333,7 +334,7 @@ Writes the signed-in player JSON (no server ask) into a buffer. Returns the size
 Every function is a thin wrapper: check pointers, convert strings and JSON, call `Client`, catch every exception (a C++ exception must never cross into C) and return 0 / NULL / nothing. The file includes `client.hpp` and `timeline.hpp`.
 
 #### `ansekai_client` (struct definition)
-Holds `std::unique_ptr<Client> client`. Deleting the struct destroys the client.
+Holds `std::shared_ptr<Client> client`. `ansekai_poll` takes a copy for as long as it runs, so a callback that destroys the client frees this struct at once and the `Client` when the poll is over.
 
 #### `has` (two templates, in an anonymous namespace)
 Private. Tells if a field of the options struct lies inside the `size` the game filled. This is the version trick: an old game compiled with an older, smaller struct only sets the fields it knew; newer fields are not read, so they keep defaults. One overload for `ansekai_sync_options`, one for `ansekai_options`. Math: end of the field = offset + sizeof(Field), compared with `options->size`.
@@ -360,10 +361,10 @@ Ignores NULL. `memset` zero, sets `size = sizeof(*options)`, `timeout_ms = 10000
 Refuses NULL and a struct smaller than the offset of `storage_path` (so `size`, `url` and `game_key` must at least exist). Copies each field only if `has(...)` says the game knew it; `timeout_ms` and `threads` are used only when above 0; `sdk` only when non-empty. Builds `ansekai::Options` and `Client`. If `client->problem()` is not empty (the `Client` constructor sets it to `invalid_url`, `invalid_key`, or the TLS setup error) it returns NULL and the client is freed. Any exception gives NULL. Called by the engine wrappers and every example in `examples/`.
 
 #### `ansekai_destroy`
-`delete client` (NULL is fine). The destructor of `Client` waits for in-flight calls (up to `timeout_ms`) and drops queued ones.
+`Client::close()` so no callback runs anymore, then `delete client` (NULL is fine). The `Client` goes with its last holder: here, or at the end of the `ansekai_poll` this was called in.
 
 #### `ansekai_poll`
-Calls `Client::poll()` inside try/catch; returns count of callbacks run. Note: exceptions thrown by game callbacks are swallowed here and give 0.
+Holds the `Client` with a copy of the shared pointer and calls `Client::poll()` inside try/catch; returns the count of callbacks run. An exception thrown by a callback of the game ends this poll with 0, the callbacks behind it run in the next one.
 
 #### `ansekai_call`
 Parses `params` with `json::parse(..., allow_exceptions = false)`. Refuses a NULL method, unparsable JSON or a JSON that is not an object. Chooses the `Session` role by method name: `auth.register`, `auth.login`, `auth.guest`, `auth.google` are `Start`; `auth.upgrade` is `Upgrade`; `auth.logout` is `End`; `auth.me` is `Me`; anything else `None`. This is why a generic call to `auth.login` still saves the session just as `ansekai_login` does. Then `start(...)`.
@@ -497,7 +498,8 @@ Sets or clears the assigned-room listener on `Client::on_assigned`. The lambda p
 - `ansekai_call` picks the session role by method name. A new auth-like method that changes the session must be added there, or the session will not be saved.
 - No exception may cross into C. Every function whose work can throw runs inside `guarded(otherwise, work)` or its own try/catch and gives what it gives for a client that is gone.
 - `ansekai_room_send` with a NULL message sends JSON `null` (parsed treats NULL as `null`), it is not refused.
-- `ansekai_destroy` while a callback is running on another thread is the game's mistake: poll and destroy belong to the same thread.
+- `ansekai_destroy` while a callback is running on another thread is the game's mistake: poll and destroy belong to the same thread. Inside a callback it is fine, the client ends when the poll does.
+- `connection_lost` and `timeout` don't say that nothing happened. A game that sends `data.increment` again after them may add twice.
 - `ansekai_player` and `ansekai_room_state` return the size needed, including the zero. A return bigger than `size` means the text was cut.
 - `ansekai_room_protocol` and `ansekai_protocol` return static strings. `ansekai_protocol` maps unknown to "http" but `ansekai_room_protocol` maps unknown to "websocket".
 - A download to `path` leaves `path.part` and `path.part.etag` on a network break. Do not delete them if you want resume.

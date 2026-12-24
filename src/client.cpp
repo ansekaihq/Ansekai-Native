@@ -40,6 +40,10 @@ constexpr int kKnownHomeWaitMs = 3000; // How long a start waits for the address
 constexpr std::chrono::seconds kHomeRest(10); // A home that is down doesn't send every call to ask for it
 constexpr std::size_t kMaxRegions = 32;       // Regions whose servers are pinged, a game has a few
 constexpr int kPingWaitMs = 3000;             // A server that needs longer is no close one
+constexpr std::chrono::seconds kRested(40);   // A road quiet for longer is asked for a sign of life before a call that can't go twice
+constexpr int kAnswerMs = 3000;               // How long that sign may take
+constexpr int kLastCallMs = 3000;             // A call on its way when the client ends has this long, the thread that destroys it is the one the game draws on
+constexpr std::chrono::milliseconds kLook(50); // How often a wait looks whether it should stop
 
 namespace
 {
@@ -86,6 +90,12 @@ namespace
         {"rooms.regions", {"POST", "/api/rooms/regions"}},
         {"rooms.join", {"POST", "/api/rooms/join"}},
     };
+
+    // Calls that change nothing, or nothing more the second time: one whose answer got lost goes again
+    // The server may have run any other one already, the game hears "connection_lost" and decides
+    const std::set<std::string> kTwice = {"auth.me",       "data.get",      "data.list",     "realtime.get", "realtime.list",  "realtime.sync", "realtime.subscribe", "realtime.unsubscribe",
+                                          "realtime.ping", "storage.info",  "storage.list",  "storage.url",  "cache.get",      "rooms.current", "rooms.list",         "rooms.regions",
+                                          "rooms.join",    "rooms.cancel"};
 
     constexpr int kMatchPollMs = 1000;
     constexpr std::chrono::seconds kAssignedEvery(2); // How often a listener of assigned rooms asks
@@ -327,6 +337,8 @@ Client::Client(Options options)
  */
 Client::~Client()
 {
+    close();
+
     {
         std::lock_guard lock(jobs_mutex_);
 
@@ -334,46 +346,49 @@ Client::~Client()
         jobs_.clear();
     }
 
-    // Waits in line end, rooms let go, then the sockets close, so nothing waits for its timeout
+    // Waits in line, files and rooms end now, then the sockets close, so nothing waits for its timeout
+    // A call over HTTP that is on its way may be the last save, it has a moment to end
+    stop_.within(0);
+    calls_stop_.within(std::min(timeout_ms(), kLastCallMs));
     match_round_++;
 
-    std::map<uint64_t, std::shared_ptr<Room>> rooms;
+    {
+        std::lock_guard lock(transfers_mutex_);
+
+        for (auto &[id, transfer] : transfers_)
+        {
+            transfer->stop.within(0);
+        }
+    }
+
+    std::vector<std::shared_ptr<Room>> rooms;
 
     {
         std::lock_guard lock(rooms_mutex_);
 
-        rooms.swap(rooms_);
+        for (auto &[handle, room] : rooms_)
+        {
+            rooms.push_back(std::move(room));
+        }
+
+        for (const auto &leaving : leaving_)
+        {
+            if (auto room = leaving.lock())
+            {
+                rooms.push_back(std::move(room));
+            }
+        }
+
+        rooms_.clear();
+    }
+
+    for (auto &room : rooms)
+    {
+        room->end();
     }
 
     rooms.clear();
-
-    std::vector<std::shared_ptr<Road>> roads;
-
-    {
-        std::lock_guard lock(lanes_mutex_);
-
-        for (auto &[key, lane] : lanes_)
-        {
-            if (lane.road)
-            {
-                roads.push_back(std::move(lane.road));
-            }
-        }
-    }
-
-    {
-        std::lock_guard lock(lanes_mutex_);
-
-        if (file_session_)
-        {
-            roads.push_back(std::move(file_session_));
-        }
-    }
-
-    for (auto &road : roads)
-    {
-        road->close();
-    }
+    close_roads();
 
     if (realtime_)
     {
@@ -385,6 +400,49 @@ Client::~Client()
     for (auto &thread : threads_)
     {
         thread.join();
+    }
+
+    // One may have opened meanwhile, its thread must not find a client that is half gone
+    close_roads();
+}
+
+void Client::close()
+{
+    closed_ = true;
+}
+
+// Every road stops first and is waited for then, so all of them together take as long as one
+void Client::close_roads()
+{
+    std::vector<std::shared_ptr<Road>> roads;
+
+    {
+        std::lock_guard lock(lanes_mutex_);
+
+        for (auto &[key, lane] : lanes_)
+        {
+            roads.push_back(std::move(lane.road));
+        }
+
+        for (const auto &retired : retired_)
+        {
+            roads.push_back(retired.lock());
+        }
+
+        roads.push_back(std::move(file_session_));
+        retired_.clear();
+    }
+
+    std::erase(roads, nullptr);
+
+    for (auto &road : roads)
+    {
+        road->shutdown();
+    }
+
+    for (auto &road : roads)
+    {
+        road->close();
     }
 }
 
@@ -398,17 +456,19 @@ uint64_t Client::call(const std::string &method, json params, Session session, D
         return 0;
     }
 
-    Job job{0, method, std::move(params), session, "", std::move(done), nullptr};
+    Job job{0, method, std::move(params), session, "", std::move(done), nullptr, 0};
     bool signed_out = false;
 
     {
         std::lock_guard lock(state_);
 
         job.token = session_.is_object() ? text_of(session_, "token") : "";
+        job.turn = session == Session::Start || session == Session::End ? ++next_turn_ : 0;
 
         // Signing out leaves the device at once, even when the server can't hear it
         if (session == Session::End)
         {
+            session_turn_ = job.turn;
             signed_out = session_.is_object();
             session_ = nullptr;
             storage_.set("session", nullptr);
@@ -460,22 +520,28 @@ uint64_t Client::call(const std::string &method, json params, Session session, D
  */
 int Client::poll()
 {
-    std::deque<std::function<void()>> ready;
+    if (closed_)
+    {
+        return 0;
+    }
 
     // Code may send this player to a room any time, a question goes out every few seconds while someone listens
     {
         std::lock_guard lock(assigned_mutex_);
         auto now = std::chrono::steady_clock::now();
 
-        if (assigned_ && !assigned_asking_ && now >= assigned_next_ && !token().empty())
+        std::string player = token();
+
+        if (assigned_ && !assigned_asking_ && now >= assigned_next_ && !player.empty())
         {
             assigned_asking_ = true;
             assigned_next_ = now + kAssignedEvery;
 
             uint64_t asked = start([this](http::Pool &pool) { return rooms_call(pool, "current", json::object()); },
-                                   [this](const Result &result) {
+                                   [this, player](const Result &result) {
                                        std::function<void(const std::string &)> listener;
                                        std::string room;
+                                       bool same = token() == player; // A room of someone who signed out meanwhile is no room of the player here now
 
                                        {
                                            std::lock_guard lock(assigned_mutex_);
@@ -483,7 +549,7 @@ int Client::poll()
 
                                            assigned_asking_ = false;
 
-                                           if (result.error.empty() && answer.is_object() && answer.contains("room") && answer["room"].is_object() &&
+                                           if (same && result.error.empty() && answer.is_object() && answer.contains("room") && answer["room"].is_object() &&
                                                text_of(answer["room"], "id") != assigned_room_)
                                            {
                                                assigned_room_ = text_of(answer["room"], "id");
@@ -502,18 +568,38 @@ int Client::poll()
         }
     }
 
+    std::size_t waiting;
+    int ran = 0;
+
     {
         std::lock_guard lock(finished_mutex_);
 
-        ready.swap(finished_);
+        waiting = finished_.size();
     }
 
-    for (auto &callback : ready)
+    // One at a time: a callback may close the client, and one that throws takes no other with it
+    for (; waiting > 0 && !closed_; waiting--)
     {
+        std::function<void()> callback;
+
+        {
+            std::lock_guard lock(finished_mutex_);
+
+            // A callback that polled itself took them already
+            if (finished_.empty())
+            {
+                break;
+            }
+
+            callback = std::move(finished_.front());
+            finished_.pop_front();
+        }
+
+        ran++;
         callback();
     }
 
-    return static_cast<int>(ready.size());
+    return ran;
 }
 
 std::string Client::player()
@@ -560,6 +646,11 @@ const ansekai::tls::Config &Client::tls() const
     return tls_;
 }
 
+const ansekai::net::Stop *Client::stop() const
+{
+    return &stop_;
+}
+
 int Client::timeout_ms() const
 {
     return std::max(options_.timeout_ms, 1);
@@ -572,19 +663,16 @@ Result Client::live_call(http::Pool &pool, const std::string &method, const json
     std::string wanted;
     auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms());
 
-    while (true)
+    while (!stop_.passed())
     {
+        road = road_of("realtime");
+
         {
             std::lock_guard lock(lanes_mutex_);
             auto &lane = lanes_["realtime"];
 
             lane.held = true;
             wanted = lane.wanted == "tcp" || lane.wanted == "udp" || lane.wanted == "webtransport" ? lane.wanted : "websocket";
-
-            if (lane.road && lane.road->alive())
-            {
-                road = lane.road;
-            }
 
             // Another thread moves the road right now, it is soon there
             if (road || !lane.opening || std::chrono::steady_clock::now() > deadline)
@@ -621,16 +709,13 @@ void Client::release_live()
         }
     }
 
-    if (closing)
-    {
-        closing->close();
-    }
+    retire(std::move(closing));
 }
 
 // One thread of the client: it takes calls until the client stops, its connections stay open between them
 void Client::work()
 {
-    http::Pool pool(tls_, timeout_ms());
+    http::Pool pool(tls_, timeout_ms(), &calls_stop_);
 
     while (true)
     {
@@ -713,6 +798,7 @@ Result Client::run(http::Pool &pool, const Job &job, std::string &move)
 // A call takes the open road of its module when there is one, HTTP otherwise
 Result Client::send(http::Pool &pool, const std::string &key, const std::string &method, const json &params, const std::string &token, bool again)
 {
+    bool twice = kTwice.contains(method);
     auto road = road_of(key);
 
     // UDP carries one packet, a call that doesn't fit goes over HTTP this once
@@ -721,12 +807,25 @@ Result Client::send(http::Pool &pool, const std::string &key, const std::string 
         road = nullptr;
     }
 
+    // A road may be gone without a word, like after a sleep of the device: a call that can't go twice isn't given to one that was quiet for long and doesn't answer
+    if (road && !twice && road->quiet() > kRested && !road->answers(std::min(timeout_ms(), kAnswerMs)))
+    {
+        drop(key, road);
+        road = nullptr;
+    }
+
     Result result = road ? over_road(*road, method, params, token) : over_http(pool, method, params, token);
 
-    // The road broke under the call, it is HTTP again and the call goes there once
-    if (road && !road->alive() && result.status == 0 && !again)
+    // The road broke under the call, over HTTP it goes once more: when it never left whole, or when it changes nothing
+    if (road && result.status == 0 && !again && (!road->alive() || road->stale()) && (result.error == "network_error" || twice))
     {
         return send(pool, key, method, params, token, true);
+    }
+
+    // Nothing was changed, so nothing is unsure
+    if (twice && result.error == "connection_lost")
+    {
+        result.error = "network_error";
     }
 
     // A module that only takes its own connection refused this one, the same call goes once more on the right one
@@ -763,27 +862,21 @@ Result Client::over_http(http::Pool &pool, const std::string &method, const json
         return failed(kLiveOnly.contains(method) ? "live_connection_needed" : "unknown_method");
     }
 
-    bool post = std::string(route->second.verb) == "POST";
-    json body = params.is_object() ? params : json::object();
+    http::Request request{route->second.verb, route->second.path, {}, ""};
 
-    return request(pool, route->second.verb, route->second.path, post ? &body : nullptr, token);
-}
+    request.twice = kTwice.contains(method);
 
-// Every call to the server goes through here, it follows the game to the server that holds it
-Result Client::request(http::Pool &pool, const std::string &verb, const std::string &path, const json *body, const std::string &token, bool again)
-{
-    http::Request request{verb, path, {}, ""};
-
-    if (body)
+    if (request.method == "POST")
     {
         request.headers.emplace_back("Content-Type", "application/json");
-        request.body = body->dump();
+        request.body = (params.is_object() ? params : json::object()).dump();
     }
 
-    return exchange(pool, request, token, again);
+    return exchange(pool, std::move(request), token);
 }
 
-// A request that is ready, with the key and the token of the player added, a body for a sink stays out of the result
+// Every request with the key and the token of the player goes through here, it follows the game to the server that holds it
+// A body for a sink stays out of the result
 Result Client::exchange(http::Pool &pool, http::Request request, const std::string &token, bool again, int busy)
 {
     http::Url url;
@@ -809,13 +902,16 @@ Result Client::exchange(http::Pool &pool, http::Request request, const std::stri
 
     if (!response)
     {
+        // A server may have run what left whole
+        bool ran = pool.left() && !request.twice && request.method != "GET";
+
         // A home that doesn't answer may be a stale note, the address the game was given knows the one there is now
-        if (!again && error != "aborted" && error != "read_failed" && error != "write_failed" && error != "invalid_request" && home_moved(pool, url))
+        if (!again && !ran && error != "aborted" && error != "read_failed" && error != "write_failed" && error != "invalid_request" && home_moved(pool, url))
         {
             return retry(request, error) ? exchange(pool, std::move(request), token, true, busy) : failed(error);
         }
 
-        return failed(error);
+        return failed(ran && error == "network_error" ? "connection_lost" : error);
     }
 
     Result result;
@@ -854,7 +950,7 @@ Result Client::exchange(http::Pool &pool, http::Request request, const std::stri
         thread_local std::mt19937 random{std::random_device{}()};
         std::uniform_real_distribution<double> spread(0.5, 1.5);
 
-        std::this_thread::sleep_for(std::chrono::duration<double>((seconds > 0 ? seconds : 1) * spread(random)));
+        rest((seconds > 0 ? seconds : 1) * spread(random), request.stop);
         return retry(request, error) ? exchange(pool, std::move(request), token, again, busy + 1) : failed(error);
     }
 
@@ -879,6 +975,17 @@ bool Client::retry(const http::Request &request, std::string &error)
     }
 
     return true;
+}
+
+// A wait between two tries, it ends early with the client or with what waits
+void Client::rest(double seconds, const net::Stop *stop)
+{
+    auto until = std::chrono::steady_clock::now() + std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<double>(seconds));
+
+    while (std::chrono::steady_clock::now() < until && !stopping_ && !(stop && stop->passed()))
+    {
+        std::this_thread::sleep_for(kLook);
+    }
 }
 
 // The reply on a road is the same answer as over HTTP, with the wishes of the module inside it
@@ -928,10 +1035,8 @@ std::shared_ptr<ansekai::Road> Client::road_of(const std::string &key)
             return nullptr;
         }
 
-        auto link = std::dynamic_pointer_cast<link::Link>(lane->second.road);
-
-        // A road that broke, or a link the server forgot while it was quiet, is let go here and never on its own thread
-        if (!lane->second.road->alive() || (link && link->stale()))
+        // A road that broke, that kept silent under a call or that the server forgot is let go here and never on its own thread
+        if (!lane->second.road->alive() || lane->second.road->stale())
         {
             dead = std::move(lane->second.road);
         }
@@ -943,10 +1048,69 @@ std::shared_ptr<ansekai::Road> Client::road_of(const std::string &key)
 
     if (dead)
     {
-        dead->close();
+        retire(std::move(dead));
+
+        if (key == "realtime")
+        {
+            realtime_->lost();
+        }
     }
 
     return road;
+}
+
+// Let a road go that a call found gone, unless another one took its place already
+void Client::drop(const std::string &key, const std::shared_ptr<Road> &road)
+{
+    std::shared_ptr<Road> gone;
+
+    {
+        std::lock_guard lock(lanes_mutex_);
+        auto &lane = lanes_[key];
+
+        if (lane.road == road)
+        {
+            gone = std::move(lane.road);
+        }
+    }
+
+    if (gone)
+    {
+        retire(std::move(gone));
+
+        if (key == "realtime")
+        {
+            realtime_->lost();
+        }
+    }
+}
+
+// No new call takes this road, the ones on it still get their answers: whoever holds it last closes it, at once when nobody does
+void Client::retire(std::shared_ptr<Road> road)
+{
+    if (road)
+    {
+        std::lock_guard lock(lanes_mutex_);
+
+        std::erase_if(retired_, [](const auto &retired) { return retired.expired(); });
+        retired_.push_back(road);
+    }
+}
+
+// The road of the realtime module ended by itself, one that another took over from says nothing about the one in use
+void Client::road_lost(const Road *road)
+{
+    {
+        std::lock_guard lock(lanes_mutex_);
+        auto &lane = lanes_["realtime"];
+
+        if (lane.road && lane.road.get() != road && lane.road->alive())
+        {
+            return;
+        }
+    }
+
+    realtime_->lost();
 }
 
 // A key over TLS for a TCP or UDP link, then the link itself to the same host
@@ -970,6 +1134,9 @@ std::shared_ptr<ansekai::link::Link> Client::open_link(http::Pool &pool, const h
         }
 
         http::Request request{"POST", path, {{"X-Ansekai-Key", options_.game_key}, {"X-Ansekai-SDK", sdk_name()}, {"Content-Type", "application/json"}}, body.dump()};
+
+        request.twice = true; // A session nobody uses is forgotten
+
         auto response = pool.send(url, request, error);
 
         answer = response ? read_json(response->body) : json();
@@ -1014,7 +1181,7 @@ std::shared_ptr<ansekai::link::Link> Client::open_link(http::Pool &pool, const h
         return nullptr;
     }
 
-    auto link = std::make_shared<link::Link>(udp, std::move(*session), timeout_ms());
+    auto link = std::make_shared<link::Link>(udp, std::move(*session), timeout_ms(), &stop_);
 
     return link->open(url.host, error) ? link : nullptr;
 }
@@ -1049,7 +1216,7 @@ int Client::webtransport_port(http::Pool &pool, const http::Url &url)
 // A session over QUIC, a network that lets none through moves this client to the WebSocket for good like a browser without WebTransport
 std::shared_ptr<ansekai::wt::Transport> Client::open_webtransport(const http::Url &url, int port, const std::string &target)
 {
-    auto transport = std::make_shared<wt::Transport>(tls_, timeout_ms());
+    auto transport = std::make_shared<wt::Transport>(tls_, timeout_ms(), &stop_);
     std::string error;
 
     if (transport->open(url.host, port, target, error))
@@ -1138,10 +1305,10 @@ std::shared_ptr<ansekai::Road> Client::open_lane(http::Pool &pool, const std::st
                         realtime_->push(body);
                     }
                 },
-                [this, live] {
+                [this, live, self = link.get()] {
                     if (live)
                     {
-                        realtime_->lost();
+                        road_lost(self);
                     }
                 });
             road = link;
@@ -1191,10 +1358,10 @@ std::shared_ptr<ansekai::Road> Client::open_lane(http::Pool &pool, const std::st
                         realtime_->push(text);
                     }
                 },
-                [this, live] {
+                [this, live, self = transport.get()] {
                     if (live)
                     {
-                        realtime_->lost();
+                        road_lost(self);
                     }
                 });
             road = transport;
@@ -1204,7 +1371,7 @@ std::shared_ptr<ansekai::Road> Client::open_lane(http::Pool &pool, const std::st
     // A network that blocks UDP, a cipher this client can't speak or a server without TLS: the WebSocket, when the module takes it
     if (!road && std::ranges::find(fallbacks, "websocket") != fallbacks.end())
     {
-        auto socket = std::make_shared<ws::Socket>(tls_, timeout_ms());
+        auto socket = std::make_shared<ws::Socket>(tls_, timeout_ms(), &stop_);
 
         if (socket->open(url, "/api/socket?key=" + encode(options_.game_key) + "&module=" + encode(key), error))
         {
@@ -1215,10 +1382,10 @@ std::shared_ptr<ansekai::Road> Client::open_lane(http::Pool &pool, const std::st
                         realtime_->push(text);
                     }
                 },
-                [this, live] {
+                [this, live, self = socket.get()] {
                     if (live)
                     {
-                        realtime_->lost();
+                        road_lost(self);
                     }
                 });
             road = socket;
@@ -1238,7 +1405,13 @@ std::shared_ptr<ansekai::Road> Client::open_lane(http::Pool &pool, const std::st
 
     if (old)
     {
-        old->close();
+        retire(std::move(old));
+
+        // The server sends the changes to the old road, it is told every path again
+        if (live)
+        {
+            realtime_->moved();
+        }
     }
 
     return road;
@@ -1288,10 +1461,7 @@ void Client::follow(const std::string &key, const std::string &protocol, const s
         }
     }
 
-    if (closing)
-    {
-        closing->close();
-    }
+    retire(std::move(closing));
 }
 
 std::string Client::lane_key(const std::string &method, const json &params)
@@ -1442,15 +1612,21 @@ void Client::after(const Job &job, Result &result)
         {
             json answer = read_json(result.body);
 
-            if (job.session == Session::Start && answer.is_object() && !text_of(answer, "token").empty())
+            // The game signed someone else in or out since it asked, the answer comes too late to change who is here
+            if (job.session == Session::Start && job.turn < session_turn_)
             {
+                result = failed("aborted");
+            }
+            else if (job.session == Session::Start && answer.is_object() && !text_of(answer, "token").empty())
+            {
+                session_turn_ = job.turn;
                 session_ = {{"token", answer["token"]}, {"player", answer.value("player", json())}, {"expiresAt", answer.value("expiresAt", json())}};
                 storage_.set("session", session_);
                 changed = true;
                 heard = SessionChange::SignedIn;
             }
 
-            if (job.session == Session::Upgrade && answer.is_object() && session_.is_object() && answer.contains("player"))
+            if (job.session == Session::Upgrade && answer.is_object() && session_.is_object() && text_of(session_, "token") == job.token && answer.contains("player"))
             {
                 session_["player"] = answer["player"];
                 storage_.set("session", session_);
@@ -1555,7 +1731,7 @@ uint64_t Client::start(std::function<Result(http::Pool &)> task, Done done)
 
         id = next_id_++;
         active_.insert(id);
-        jobs_.push_back(Job{id, "", nullptr, Session::None, "", std::move(done), std::move(task)});
+        jobs_.push_back(Job{id, "", nullptr, Session::None, "", std::move(done), std::move(task), 0});
     }
 
     wake_.notify_one();
@@ -1618,9 +1794,10 @@ uint64_t Client::upload(std::shared_ptr<http::Source> source, json options, Done
 
             state.total = source->size;
             request.source = source.get();
+            request.stop = &state.stop;
             request.progress = [&state](uint64_t done, uint64_t) {
                 state.done = done;
-                return !state.cancelled.load();
+                return !state.stop.passed();
             };
 
             locate(pool);
@@ -1765,10 +1942,11 @@ uint64_t Client::download(const std::string &id, uint64_t offset, uint64_t lengt
 
                 return std::fflush(file.get()) == 0 && (std::filesystem::resize_file(part, have, cut), !cut) && std::fseek(file.get(), 0, SEEK_END) == 0;
             };
+            request.stop = &state.stop;
             request.progress = [&state, have, whole](uint64_t done, uint64_t total) {
                 state.done = have + done;
                 state.total = whole > 0 ? whole : total;
-                return !state.cancelled.load();
+                return !state.stop.passed();
             };
 
             Result result;
@@ -1867,7 +2045,7 @@ Result Client::over_road(http::Pool &pool, const json &head, http::Source *body,
         url = home_;
     }
 
-    FileMove move{head.dump(), body, request.sink, request.progress};
+    FileMove move{head.dump(), body, request.sink, request.progress, request.stop};
     std::vector<std::function<std::optional<json>(std::string &)>> tries;
 
     // WebTransport takes a stream of the session of storage, or a session of its own when storage is on another connection
@@ -1906,9 +2084,10 @@ Result Client::over_road(http::Pool &pool, const json &head, http::Source *body,
         auto reply = attempt(error);
 
         // A road that broke gives the file to the next one from its first byte, what the game stopped or couldn't read stays stopped
+        // An upload that left whole may be a file already, a second one would make another
         if (!reply)
         {
-            if (error == "aborted" || error == "read_failed" || error == "write_failed")
+            if (error == "aborted" || error == "read_failed" || error == "write_failed" || (body && (error == "connection_lost" || error == "timeout")))
             {
                 taken = true;
                 return failed(error);
@@ -1940,7 +2119,7 @@ std::shared_ptr<ansekai::Road> Client::file_session(http::Pool &pool)
     {
         std::lock_guard lock(lanes_mutex_);
 
-        if (file_session_ && file_session_->alive())
+        if (file_session_ && file_session_->alive() && !file_session_->stale())
         {
             return file_session_;
         }
@@ -1965,15 +2144,14 @@ std::shared_ptr<ansekai::Road> Client::file_session(http::Pool &pool)
     transport->listen([](const std::string &) {}, [] {});
 
     std::shared_ptr<Road> old;
-    std::lock_guard lock(lanes_mutex_);
 
-    old = std::exchange(file_session_, transport);
-
-    if (old)
     {
-        old->close();
+        std::lock_guard lock(lanes_mutex_);
+
+        old = std::exchange(file_session_, transport);
     }
 
+    retire(std::move(old));
     return transport;
 }
 
@@ -2033,7 +2211,7 @@ void Client::cancel(uint64_t request)
 
         if (auto found = transfers_.find(request); found != transfers_.end())
         {
-            found->second->cancelled = true;
+            found->second->stop.within(0);
         }
     }
 
@@ -2224,9 +2402,10 @@ uint64_t Client::content(const std::string &language, Done done)
 uint64_t Client::match(const std::string &template_name, const std::string &region, Done done)
 {
     uint64_t round = match_round_;
+    uint64_t turn = ++match_turn_;
 
     uint64_t id = start(
-        [this, template_name, region, round](http::Pool &pool) {
+        [this, template_name, region, round, turn](http::Pool &pool) {
             auto stopped = [this, round] { return stopping_ || match_round_ != round; };
             std::string where = region.empty() ? nearest_region(pool) : region;
             json body = {{"template", template_name}};
@@ -2241,7 +2420,10 @@ uint64_t Client::match(const std::string &template_name, const std::string &regi
             std::string earlier = known.is_object() && known.contains("room") && known["room"].is_object() ? text_of(known["room"], "id") : "";
             Result waiting = rooms_call(pool, "match", body);
 
-            if (!waiting.error.empty())
+            // Without an answer the player may be in line, the first question below tells and takes the line again when not
+            bool heard = waiting.error.empty();
+
+            if (!heard && waiting.error != "connection_lost" && waiting.error != "timeout")
             {
                 return waiting;
             }
@@ -2252,7 +2434,12 @@ uint64_t Client::match(const std::string &template_name, const std::string &regi
                 {
                     if (stopped())
                     {
-                        rooms_call(pool, "cancel", json::object());
+                        // A newer wait has the place in line now
+                        if (match_turn_ == turn)
+                        {
+                            rooms_call(pool, "cancel", json::object());
+                        }
+
                         return failed("aborted");
                     }
 
@@ -2262,10 +2449,25 @@ uint64_t Client::match(const std::string &template_name, const std::string &regi
                 Result now = rooms_call(pool, "current", json::object());
                 json state = read_json(now.body);
 
+                // Nobody is signed in anymore, no answer will ever have a room
+                if (now.error == "not_signed_in" || now.error == "token_expired")
+                {
+                    return now;
+                }
+
                 if (!now.error.empty() || !state.is_object())
                 {
+                    // Nothing was heard since the player asked for a place, the server is away
+                    if (!heard)
+                    {
+                        rooms_call(pool, "cancel", json::object());
+                        return waiting;
+                    }
+
                     continue;
                 }
+
+                heard = true;
 
                 if (state.contains("room") && state["room"].is_object() && text_of(state["room"], "id") != earlier)
                 {
@@ -2436,7 +2638,7 @@ uint64_t Client::join(const std::string &room_id, bool binary, RoomListener list
                 }
             }
 
-            auto socket = std::make_shared<ws::Socket>(tls_, timeout_ms());
+            auto socket = std::make_shared<ws::Socket>(tls_, timeout_ms(), &stop_);
 
             if (!socket->open(target, "/api/socket?ticket=" + encode(text_of(entry, "ticket")), error) || !room->attach(socket, info, error))
             {
@@ -2445,9 +2647,9 @@ uint64_t Client::join(const std::string &room_id, bool binary, RoomListener list
 
             return Result{};
         },
-        [handle, listener](const Result &result) {
-            // However the join went wrong the game hears it as an event of the room
-            if (!result.error.empty() && listener)
+        [this, handle, listener](const Result &result) {
+            // However the join went wrong the game hears it as an event of the room, unless it let the room go
+            if (!result.error.empty() && listener && this->room(handle))
             {
                 listener(handle, RoomEvent::Failed, "null", result.error);
             }
@@ -2488,6 +2690,8 @@ uint64_t Client::leave(uint64_t handle)
 
         room = std::move(found->second);
         rooms_.erase(found);
+        std::erase_if(leaving_, [](const auto &leaving) { return leaving.expired(); });
+        leaving_.push_back(room);
     }
 
     return start(

@@ -24,7 +24,7 @@ cmake --build build
 cmake --build build
 build/ansekai_timeline        # the test programs of tests/, CI runs them after the build
 build/ansekai_storage
-for name in wire http roads client; do build/ansekai_test_$name; done
+for name in wire http roads client calls; do build/ansekai_test_$name; done
 ```
 The programs in `examples/` (`ansekai_smoke`, `ansekai_links`, `ansekai_rooms`, ...) are run against a real server by the end to end tests of the main Ansekai repo: `python3 backend/tests/e2e backend/build/ansekai` there picks up `build/ansekai_smoke` when it is built. CI (`.github/workflows/build.yml`) builds on Linux, Windows, macOS, Android and iOS.
 

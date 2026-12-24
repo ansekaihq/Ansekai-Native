@@ -1,5 +1,6 @@
 #include "net.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <condition_variable>
 #include <cstring>
@@ -26,8 +27,19 @@
 /**
  * Usings
  */
+using ansekai::net::Outbox;
+using ansekai::net::Quiet;
 using ansekai::net::Socket;
+using ansekai::net::Stop;
 using Clock = std::chrono::steady_clock;
+
+/**
+ * Constants
+ */
+constexpr int kLookMs = 50;               // How often a wait looks whether it should stop
+constexpr std::size_t kMaxOffered = 32;   // Inputs that wait for the network, half a second of a game that sends one every frame
+constexpr std::size_t kTidyBytes = 65536; // Bytes that left are dropped from the front once there are this many
+constexpr int kFinishMs = 500;            // How long a connection that closes waits for what it still has to send
 
 namespace
 {
@@ -50,9 +62,15 @@ namespace
         closesocket(handle);
     }
 
-    bool set_blocking(Native handle, bool blocking)
+    // The network has no room for a packet right now
+    bool full(int error)
     {
-        u_long mode = blocking ? 0 : 1;
+        return error == WSAEWOULDBLOCK || error == WSAENOBUFS;
+    }
+
+    bool never_block(Native handle)
+    {
+        u_long mode = 1;
 
         return ioctlsocket(handle, FIONBIO, &mode) == 0;
     }
@@ -97,11 +115,17 @@ namespace
         ::close(handle);
     }
 
-    bool set_blocking(Native handle, bool blocking)
+    // The network has no room for a packet right now
+    bool full(int error)
+    {
+        return error == EWOULDBLOCK || error == EAGAIN || error == ENOBUFS;
+    }
+
+    bool never_block(Native handle)
     {
         int flags = fcntl(handle, F_GETFL, 0);
 
-        return flags >= 0 && fcntl(handle, F_SETFL, blocking ? flags & ~O_NONBLOCK : flags | O_NONBLOCK) == 0;
+        return flags >= 0 && fcntl(handle, F_SETFL, flags | O_NONBLOCK) == 0;
     }
 
     int wait(Native handle, short events, int timeout_ms)
@@ -141,6 +165,11 @@ namespace
         return left > 0 ? static_cast<int>(left) : 0;
     }
 
+    int64_t milliseconds(auto moment)
+    {
+        return std::chrono::duration_cast<std::chrono::milliseconds>(moment.time_since_epoch()).count();
+    }
+
     // A lookup that may outlive the one who asked, the last of the two frees what it found
     struct Lookup
     {
@@ -153,7 +182,7 @@ namespace
 
     // The addresses of a host within the time, nullptr when there are none or they didn't come in time
     // getaddrinfo can't be given a time, so a name runs on a thread of its own and a lookup that hangs on a bad network is left behind
-    addrinfo *resolve(const std::string &host, int port, int type, int protocol, int timeout_ms, std::string &error)
+    addrinfo *resolve(const std::string &host, int port, int type, int protocol, int timeout_ms, std::string &error, const std::function<bool()> &stopped)
     {
         addrinfo hints{};
         addrinfo *found = nullptr;
@@ -209,8 +238,14 @@ namespace
         }
 
         std::unique_lock lock(lookup->mutex);
+        auto deadline = Clock::now() + std::chrono::milliseconds(timeout_ms);
 
-        if (!lookup->done.wait_for(lock, std::chrono::milliseconds(timeout_ms), [&lookup] { return lookup->finished; }))
+        while (!lookup->finished && remaining(deadline) > 0 && !stopped())
+        {
+            lookup->done.wait_for(lock, std::chrono::milliseconds(std::min(remaining(deadline), kLookMs)), [&lookup] { return lookup->finished; });
+        }
+
+        if (!lookup->finished)
         {
             lookup->abandoned = true;
             error = "timeout";
@@ -257,6 +292,44 @@ void ansekai::net::start()
 }
 
 /**
+ * End the waits
+ */
+void Stop::within(int ms)
+{
+    int64_t at = milliseconds(Clock::now()) + ms;
+    int64_t set = at_;
+
+    while (at < set && !at_.compare_exchange_weak(set, at))
+    {
+    }
+}
+
+bool Stop::passed() const
+{
+    return milliseconds(Clock::now()) >= at_;
+}
+
+/**
+ * Constructor
+ */
+Quiet::Quiet()
+{
+    heard();
+}
+
+void Quiet::heard()
+{
+    steady_ = milliseconds(Clock::now());
+    wall_ = milliseconds(std::chrono::system_clock::now());
+}
+
+// The clock that never jumps stands still in some devices that sleep, the one on the wall goes on
+std::chrono::milliseconds Quiet::since() const
+{
+    return std::chrono::milliseconds(std::max(milliseconds(Clock::now()) - steady_, milliseconds(std::chrono::system_clock::now()) - wall_));
+}
+
+/**
  * Destructor
  */
 Socket::~Socket()
@@ -274,7 +347,7 @@ bool Socket::connect(const std::string &host, int port, int timeout_ms, std::str
 
     // Finding the name counts against the same time as connecting
     auto deadline = Clock::now() + std::chrono::milliseconds(timeout_ms);
-    addrinfo *found = resolve(host, port, SOCK_STREAM, IPPROTO_TCP, timeout_ms, error);
+    addrinfo *found = resolve(host, port, SOCK_STREAM, IPPROTO_TCP, timeout_ms, error, [this] { return stopped(); });
 
     if (!found)
     {
@@ -304,7 +377,8 @@ bool Socket::connect(const std::string &host, int port, int timeout_ms, std::str
 
         setsockopt(handle, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char *>(&nodelay), sizeof(nodelay));
 
-        if (!set_blocking(handle, false))
+        // It never blocks from here on: a wait is always one with an end
+        if (!never_block(handle))
         {
             close_native(handle);
             continue;
@@ -316,8 +390,14 @@ bool Socket::connect(const std::string &host, int port, int timeout_ms, std::str
         if (!connected && would_block(last_error()))
         {
             // A connect that failed shows up too, its error is read below
-            int ready = wait_connected(handle, remaining(deadline));
+            int ready = 0;
             int failure = 0;
+
+            while (ready == 0 && remaining(deadline) > 0 && !stopped())
+            {
+                ready = wait_connected(handle, std::min(remaining(deadline), kLookMs));
+            }
+
             socklen_t length = sizeof(failure);
 
             if (ready == 0)
@@ -328,7 +408,7 @@ bool Socket::connect(const std::string &host, int port, int timeout_ms, std::str
             connected = ready > 0 && getsockopt(handle, SOL_SOCKET, SO_ERROR, reinterpret_cast<char *>(&failure), &length) == 0 && failure == 0;
         }
 
-        if (connected && set_blocking(handle, true))
+        if (connected)
         {
             handle_ = static_cast<std::intptr_t>(handle);
             freeaddrinfo(found);
@@ -338,7 +418,7 @@ bool Socket::connect(const std::string &host, int port, int timeout_ms, std::str
 
         close_native(handle);
 
-        if (remaining(deadline) == 0)
+        if (remaining(deadline) == 0 || stopped())
         {
             break;
         }
@@ -348,38 +428,98 @@ bool Socket::connect(const std::string &host, int port, int timeout_ms, std::str
     return false;
 }
 
+void Socket::stop_with(const Stop *stop, const Stop *other)
+{
+    stop_ = stop;
+    other_ = other;
+}
+
+bool Socket::stopped() const
+{
+    return (stop_ && stop_->passed()) || (other_ && other_->passed());
+}
+
+// Wait for the socket, a stop ends it like the time does
+int Socket::wait_for(short events, int timeout_ms)
+{
+    auto deadline = Clock::now() + std::chrono::milliseconds(timeout_ms);
+
+    while (true)
+    {
+        int left = stopped() ? 0 : remaining(deadline);
+        int found = wait(native(handle_), events, stop_ || other_ ? std::min(left, kLookMs) : left);
+
+        if (found != 0 || left == 0)
+        {
+            return found;
+        }
+    }
+}
+
 /**
  * Write everything or fail
  */
-int Socket::send(const unsigned char *data, std::size_t size)
+int Socket::send(const unsigned char *data, std::size_t size, int timeout_ms)
+{
+    std::size_t sent = 0;
+
+    while (sent < size)
+    {
+        int written = send_some(data + sent, size - sent);
+
+        if (written < 0)
+        {
+            return written;
+        }
+
+        sent += static_cast<std::size_t>(written);
+
+        if (written == 0)
+        {
+            int room = wait_for(POLLOUT, timeout_ms);
+
+            if (room <= 0)
+            {
+                return room == 0 ? kTimeout : kFailed;
+            }
+        }
+    }
+
+    return static_cast<int>(sent);
+}
+
+int Socket::send_some(const unsigned char *data, std::size_t size)
 {
     if (!open())
     {
         return kClosed;
     }
 
-    std::size_t sent = 0;
-
-    while (sent < size)
+    while (true)
     {
-        auto written = ::send(native(handle_), reinterpret_cast<const char *>(data + sent), static_cast<int>(size - sent), kSendFlags);
+        auto written = ::send(native(handle_), reinterpret_cast<const char *>(data), static_cast<int>(size), kSendFlags);
 
-        if (written < 0)
+        if (written >= 0)
         {
-#if !defined(_WIN32)
-            if (errno == EINTR)
-            {
-                continue;
-            }
-#endif
-
-            return kFailed;
+            return static_cast<int>(written);
         }
 
-        sent += static_cast<std::size_t>(written);
-    }
+        int error = last_error();
 
-    return static_cast<int>(sent);
+        if (full(error))
+        {
+            return 0;
+        }
+
+#if !defined(_WIN32)
+        if (error == EINTR)
+        {
+            continue;
+        }
+#endif
+
+        return kFailed;
+    }
 }
 
 /**
@@ -392,14 +532,14 @@ int Socket::receive(unsigned char *data, std::size_t size, int timeout_ms)
         return kClosed;
     }
 
-    int ready = wait(native(handle_), POLLIN, timeout_ms);
+    int found = wait_for(POLLIN, timeout_ms);
 
-    if (ready == 0)
+    if (found == 0)
     {
         return kTimeout;
     }
 
-    if (ready < 0)
+    if (found < 0)
     {
         return kFailed;
     }
@@ -411,19 +551,138 @@ int Socket::receive(unsigned char *data, std::size_t size, int timeout_ms)
         return kClosed;
     }
 
-    return read < 0 ? kFailed : static_cast<int>(read);
+    return read > 0 ? static_cast<int>(read) : would_block(last_error()) ? kTimeout : kFailed;
 }
 
-int Socket::readable(int timeout_ms)
+int Socket::ready(int timeout_ms, bool or_room)
 {
     if (!open())
     {
         return -1;
     }
 
-    int ready = wait(native(handle_), POLLIN, timeout_ms);
+    int found = wait_for(static_cast<short>(or_room ? POLLIN | POLLOUT : POLLIN), timeout_ms);
 
-    return ready > 0 ? 1 : ready == 0 ? 0 : -1;
+    return found > 0 ? 1 : found == 0 ? 0 : -1;
+}
+
+int Socket::room(int timeout_ms)
+{
+    if (!open())
+    {
+        return -1;
+    }
+
+    int found = wait_for(POLLOUT, timeout_ms);
+
+    return found > 0 ? 1 : found == 0 ? 0 : -1;
+}
+
+void Outbox::seal_with(Seal seal)
+{
+    seal_ = std::move(seal);
+}
+
+std::optional<uint64_t> Outbox::add(const std::string &message)
+{
+    std::string sealed;
+
+    if (seal_ && !seal_(message, sealed))
+    {
+        return std::nullopt;
+    }
+
+    if (!waiting())
+    {
+        moved_ = Clock::now();
+    }
+
+    const std::string &bytes = seal_ ? sealed : message;
+
+    bytes_ += bytes;
+    added_ += bytes.size();
+    return added_;
+}
+
+void Outbox::offer(std::string message)
+{
+    if (!waiting())
+    {
+        moved_ = Clock::now();
+    }
+
+    offered_.push_back(std::move(message));
+
+    if (offered_.size() > kMaxOffered)
+    {
+        offered_.pop_front();
+    }
+}
+
+bool Outbox::flush(Socket &socket)
+{
+    while (waiting())
+    {
+        // An offered message is sealed only when it can go, before that a newer one may still take its place
+        if (gone_ == bytes_.size())
+        {
+            std::string next = std::move(offered_.front());
+
+            offered_.pop_front();
+
+            if (!add(next))
+            {
+                return false;
+            }
+
+            continue;
+        }
+
+        int written = socket.send_some(reinterpret_cast<const unsigned char *>(bytes_.data()) + gone_, bytes_.size() - gone_);
+
+        if (written <= 0)
+        {
+            return written == 0;
+        }
+
+        gone_ += static_cast<std::size_t>(written);
+        moved_ = Clock::now();
+
+        if (gone_ == bytes_.size() || gone_ >= kTidyBytes)
+        {
+            bytes_.erase(0, gone_);
+            gone_ = 0;
+        }
+    }
+
+    return true;
+}
+
+void Outbox::finish(Socket &socket)
+{
+    auto deadline = Clock::now() + std::chrono::milliseconds(kFinishMs);
+
+    offered_.clear();
+    socket.stop_with(nullptr);
+
+    while (flush(socket) && waiting() && socket.room(remaining(deadline)) > 0)
+    {
+    }
+}
+
+bool Outbox::waiting() const
+{
+    return gone_ < bytes_.size() || !offered_.empty();
+}
+
+bool Outbox::left(uint64_t end) const
+{
+    return added_ - (bytes_.size() - gone_) >= end;
+}
+
+bool Outbox::stuck(int ms) const
+{
+    return waiting() && Clock::now() - moved_ > std::chrono::milliseconds(ms);
 }
 
 /**
@@ -437,12 +696,12 @@ ansekai::net::Datagram::~Datagram()
 /**
  * Pick the address of the server
  */
-bool ansekai::net::Datagram::connect(const std::string &host, int port, int timeout_ms, std::string &error)
+bool ansekai::net::Datagram::connect(const std::string &host, int port, int timeout_ms, std::string &error, const Stop *stop)
 {
     close();
     start();
 
-    addrinfo *found = resolve(host, port, SOCK_DGRAM, IPPROTO_UDP, timeout_ms, error);
+    addrinfo *found = resolve(host, port, SOCK_DGRAM, IPPROTO_UDP, timeout_ms, error, [stop] { return stop && stop->passed(); });
 
     if (!found)
     {
@@ -463,7 +722,7 @@ bool ansekai::net::Datagram::connect(const std::string &host, int port, int time
 
     Native handle = ::socket(chosen->ai_family, chosen->ai_socktype, chosen->ai_protocol);
 
-    if (handle == kInvalid || ::connect(handle, chosen->ai_addr, static_cast<int>(chosen->ai_addrlen)) != 0)
+    if (handle == kInvalid || !never_block(handle) || ::connect(handle, chosen->ai_addr, static_cast<int>(chosen->ai_addrlen)) != 0)
     {
         if (handle != kInvalid)
         {
@@ -489,7 +748,8 @@ int ansekai::net::Datagram::send(const unsigned char *data, std::size_t size)
 
     auto sent = ::send(native(handle_), reinterpret_cast<const char *>(data), static_cast<int>(size), kSendFlags);
 
-    return sent < 0 ? kFailed : static_cast<int>(sent);
+    // A network with no room for it loses the packet, like any other may get lost on the way
+    return sent >= 0 ? static_cast<int>(sent) : full(last_error()) ? static_cast<int>(size) : kFailed;
 }
 
 int ansekai::net::Datagram::receive(unsigned char *data, std::size_t size, int timeout_ms)

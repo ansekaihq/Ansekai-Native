@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cctype>
 #include <charconv>
+#include <chrono>
 
 /**
  * Usings
@@ -16,6 +17,7 @@ using ansekai::http::Url;
  */
 constexpr std::size_t kMaxHead = 64 * 1024;
 constexpr std::size_t kMaxBody = 64 * 1024 * 1024; // An answer bigger than this is a broken server, files go by their own address
+constexpr std::chrono::seconds kRested(40);        // A connection quiet for longer may be gone without a word, like after a sleep of the device
 
 namespace
 {
@@ -57,12 +59,28 @@ struct Pool::Connection
     std::unique_ptr<tls::Session> session;
     std::string buffer; // Bytes that came after the last answer
     int timeout_ms = 0;
+    net::Quiet used;
 
-    int send(const std::string &data)
+    // Send all of it, the error is "timeout" when the network took nothing for the whole wait
+    bool send(const std::string &data, std::string &error)
     {
         auto bytes = reinterpret_cast<const unsigned char *>(data.data());
+        int sent = session ? session->send(bytes, data.size()) : socket.send(bytes, data.size(), timeout_ms);
 
-        return session ? session->send(bytes, data.size()) : socket.send(bytes, data.size());
+        if (sent < 0)
+        {
+            error = sent == net::kTimeout ? "timeout" : "network_error";
+        }
+
+        return sent >= 0;
+    }
+
+    // Between two requests: the server may have closed it meanwhile, what it says without being asked is an end too
+    bool alive()
+    {
+        int ready = socket.ready(0);
+
+        return ready == 0 || (ready > 0 && session && session->idle());
     }
 
     // Read more bytes into the buffer, false when the connection ended
@@ -135,9 +153,8 @@ struct Pool::Connection
                 return false;
             }
 
-            if (send(std::string(chunk, static_cast<std::size_t>(got))) < 0)
+            if (!send(std::string(chunk, static_cast<std::size_t>(got)), error))
             {
-                error = "network_error";
                 return false;
             }
 
@@ -467,7 +484,7 @@ std::string Response::header(const std::string &name) const
 /**
  * Constructor
  */
-Pool::Pool(const tls::Config &tls, int timeout_ms) : tls_(tls), timeout_ms_(timeout_ms)
+Pool::Pool(const tls::Config &tls, int timeout_ms, const net::Stop *stop) : tls_(tls), timeout_ms_(timeout_ms), stop_(stop)
 {
 }
 
@@ -481,6 +498,25 @@ Pool::~Pool() = default;
  */
 std::optional<Response> Pool::send(const Url &url, const Request &request, std::string &error)
 {
+    auto response = exchange(url, request, error);
+
+    if (!response && request.stop && request.stop->passed())
+    {
+        error = "aborted";
+    }
+
+    return response;
+}
+
+bool Pool::left() const
+{
+    return left_;
+}
+
+std::optional<Response> Pool::exchange(const Url &url, const Request &request, std::string &error)
+{
+    left_ = false;
+
     std::string host_header = url.host.find(':') != std::string::npos ? "[" + url.host + "]" : url.host;
 
     if (url.port != (url.secure ? 443 : 80))
@@ -509,11 +545,19 @@ std::optional<Response> Pool::send(const Url &url, const Request &request, std::
     std::string bytes = head + "\r\n" + request.body;
     std::string key = url.text();
     int timeout_ms = request.timeout_ms > 0 ? std::min(request.timeout_ms, timeout_ms_) : timeout_ms_;
+    bool twice = request.twice || request.method == "GET";
 
-    // A connection that stayed open may have been closed by the server meanwhile, a fresh one gets one more try
+    // A connection that stayed open may be closed by the server just now, a fresh one gets one more try
     for (int attempt = 0; attempt < 2; attempt++)
     {
         auto &connection = open_[key];
+
+        // What can't go twice isn't given to one that may be gone already
+        if (connection && (!connection->alive() || (!twice && connection->used.since() > kRested)))
+        {
+            connection.reset();
+        }
+
         bool reused = connection != nullptr;
 
         error.clear();
@@ -521,6 +565,7 @@ std::optional<Response> Pool::send(const Url &url, const Request &request, std::
         if (!connection)
         {
             connection = std::make_unique<Connection>();
+            connection->socket.stop_with(stop_, request.stop);
 
             if (!connection->socket.connect(url.host, url.port, timeout_ms, error))
             {
@@ -541,28 +586,39 @@ std::optional<Response> Pool::send(const Url &url, const Request &request, std::
         }
 
         connection->timeout_ms = timeout_ms;
-
-        Response response;
-        bool keep = false;
-        bool sent = connection->send(bytes) >= 0;
+        connection->socket.stop_with(stop_, request.stop);
 
         // A body that goes again starts from its first byte
-        if (sent && request.source && attempt > 0 && !request.source->rewind())
+        if (request.source && attempt > 0 && !request.source->rewind())
         {
             error = "read_failed";
             open_.erase(key);
             return std::nullopt;
         }
 
-        // A server may answer before the whole body came, like for a file too big, so a body that broke on the network still reads the answer
-        if (sent && request.source && !connection->stream(request, error) && (error == "aborted" || error == "read_failed"))
+        Response response;
+        bool keep = false;
+        bool sent = connection->send(bytes, error);
+
+        left_ = sent && (!request.source || connection->stream(request, error));
+
+        if (error == "aborted" || error == "read_failed")
         {
             open_.erase(key);
             return std::nullopt;
         }
 
-        if (sent && connection->read(response, keep, error, &request))
+        // A server may answer before the whole body came, like for a file too big, so a body that broke on the network still reads the answer
+        // One it stopped taking has its answer there already or none
+        std::string unread;
+        bool answered = left_ || (sent && (error != "timeout" || connection->socket.ready(0) > 0));
+
+        if (answered && connection->read(response, keep, unread, &request))
         {
+            error.clear();
+            connection->used.heard();
+            connection->socket.stop_with(stop_);
+
             if (!keep)
             {
                 open_.erase(key);
@@ -571,10 +627,12 @@ std::optional<Response> Pool::send(const Url &url, const Request &request, std::
             return response;
         }
 
+        // Why the body didn't go whole says more than the answer that didn't come
+        error = left_ ? unread : error;
         open_.erase(key);
 
-        // Only a connection that was open before and gave nothing back is tried again, the server may have run a call that broke halfway
-        if (!reused || error == "timeout" || error == "aborted" || error == "write_failed" || response.status != 0)
+        // It goes once more only when the server had closed a connection that was open before, and never when it may have run already
+        if (!reused || (left_ && !twice) || error == "timeout" || error == "aborted" || error == "write_failed" || response.status != 0)
         {
             return std::nullopt;
         }

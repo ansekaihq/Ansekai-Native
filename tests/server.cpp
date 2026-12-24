@@ -2,12 +2,14 @@
 
 #include "tls.hpp"
 
+#include <mbedtls/base64.h>
 #include <mbedtls/ctr_drbg.h>
 #include <mbedtls/ecp.h>
 #include <mbedtls/entropy.h>
 #include <mbedtls/net_sockets.h>
 #include <mbedtls/oid.h>
 #include <mbedtls/pk.h>
+#include <mbedtls/sha1.h>
 #include <mbedtls/ssl.h>
 #include <mbedtls/x509_crt.h>
 
@@ -395,6 +397,69 @@ test::Server::Talk test::answers(std::function<Reply(const std::string &path, co
             connection.write("HTTP/1.1 " + std::to_string(status) + " Test\r\nContent-Type: application/json\r\nContent-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body);
         }
     };
+}
+
+std::string test::upgrade(const std::string &request)
+{
+    std::string key = request.substr(request.find("Sec-WebSocket-Key: ") + 19, 24) + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+    unsigned char digest[20];
+    unsigned char proof[64];
+    std::size_t size = 0;
+
+    mbedtls_sha1(reinterpret_cast<const unsigned char *>(key.data()), key.size(), digest);
+    mbedtls_base64_encode(proof, sizeof(proof), &size, digest, sizeof(digest));
+
+    return "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " + std::string(reinterpret_cast<const char *>(proof), size) + "\r\n\r\n";
+}
+
+std::string test::server_frame(unsigned char opcode, const std::string &text)
+{
+    std::string head(1, static_cast<char>(0x80 | opcode));
+
+    if (text.size() < 126)
+    {
+        return head + static_cast<char>(text.size()) + text;
+    }
+
+    return head + static_cast<char>(126) + static_cast<char>(text.size() >> 8) + static_cast<char>(text.size() & 0xFF) + text;
+}
+
+std::string test::client_frame(Connection &connection)
+{
+    std::string head = connection.read(std::size_t{2});
+
+    if (head.empty() || (head[1] & 0x80) == 0)
+    {
+        return "";
+    }
+
+    std::size_t size = head[1] & 0x7F;
+    std::size_t more = size == 126 ? 2 : size == 127 ? 8 : 0;
+
+    if (more > 0)
+    {
+        size = 0;
+
+        for (unsigned char byte : connection.read(more))
+        {
+            size = size << 8 | byte;
+        }
+    }
+
+    std::string mask = connection.read(std::size_t{4});
+    std::string text = size == 0 ? "" : connection.read(size);
+
+    if (mask.empty() || text.size() != size)
+    {
+        return "";
+    }
+
+    for (std::size_t index = 0; index < text.size(); index++)
+    {
+        text[index] = static_cast<char>(text[index] ^ mask[index % 4]);
+    }
+
+    return head[0] + text;
 }
 
 bool test::check(bool ok, const std::string &what)

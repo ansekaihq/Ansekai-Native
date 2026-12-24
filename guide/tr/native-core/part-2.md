@@ -34,7 +34,7 @@ Adım adım:
 
 1. Yapıcı (constructor) URL'yi, anahtarı ve TLS ayarını kontrol eder. Bir sorun varsa `problem_` doldurulur (`invalid_url`, `invalid_key` veya bir TLS hatası) ve her çağrı 0 döndürür. Aksi halde kaydedilmiş "home" ve "session" bilgisini `Storage`'dan (cihazdaki dosyalar) yeniden yükler ve işçi iş parçacıklarını başlatır.
 2. `call()` o anki token ile bir `Job` oluşturur, onu `jobs_` içine koyar ve bir işçiyi uyandırır.
-3. İşçi `run()` çağırır. `locate()` oyunu hangi sunucunun tuttuğunu her başlangıçta bir kez sorar (`GET /api/network/home`); cevap yokken cihazda saklanan home onun yerini tutar. `send()` bir road veya HTTP seçer. HTTP, `over_http` -> `request` -> `exchange` yolundan geçer.
+3. İşçi `run()` çağırır. `locate()` oyunu hangi sunucunun tuttuğunu her başlangıçta bir kez sorar (`GET /api/network/home`); cevap yokken cihazda saklanan home onun yerini tutar. `send()` bir road veya HTTP seçer. HTTP, `over_http` -> `exchange` yolundan geçer.
 4. Sunucu başlıklarda (header) ipuçlarıyla cevap verebilir: `x-ansekai-protocol` (bu modülün hangi bağlantıyı istediği), `x-ansekai-lane`, `x-ansekai-browser` (tcp/udp açılamadığında ne kullanılacağı), `x-ansekai-files` (dosya baytlarının nereye gideceği). `follow()` bunları lane içine kaydeder ve işçi, cevap kuyruğa konduktan hemen sonra istenen road'u açar.
 5. `after()` oturum değişikliklerini uygular (bir login, token ve oyuncuyu cihaza kaydeder ve realtime modülüne haber verir).
 6. `finish()` callback'i kuyruğa koyar. Oyunun `poll()` fonksiyonu onu çalıştırır.
@@ -59,16 +59,16 @@ Oyunun istemciye verdikleri.
 
 #### `struct Result`
 Bir çağrının nasıl bittiği. Her `Done` callback'ine verilir.
-- `request`: çağrının aldığı id (`finish` içinde atanır).
-- `status`: HTTP durumu veya bir road cevabındaki durum. 0, "hiçbir cevaba ulaşılamadı" (ağ sorunu) demektir.
-- `error`: başarıda boş, aksi halde sunucudan (`not_signed_in`, `busy`...) veya istemciden (`network_error`, `timeout`, `aborted`, `unknown_method`, `live_connection_needed`, `write_failed`, `read_failed`, `file_not_found`...) gelen kısa bir kod.
-- `retry_after`: saniye cinsinden, bir hata gövdesindeki `retryAfter` değerinden.
-- `body`: cevap, JSON metni olarak; boşsa veya JSON değilse `"null"`. Bellek indirmesinde ham baytlardır.
-- `protocol`: sunucunun bu modülden kullanmasını istediği bağlantı. Mevcut olan doğruysa boştur.
-- `lane`: sunucunun bu çağrı için adlandırdığı, kendine ait bir road (kendi ayarları olan eklenti fonksiyonları için kullanılır).
-- `browser`: tcp/udp açılamadığında sırayla denenecek yedek modlar (`webtransport`, `websocket`).
-- `files`: dosya baytlarının gideceği yer: `http`, `websocket`, `webtransport`.
-- `etag`: If-None-Match için, `W/` ve tırnaklar atılmış ETag.
+- `request`: çağrının aldığı kimlik (`finish` içinde konur).
+- `status`: HTTP durumu ya da bir road cevabındaki durum. 0 "cevap yok" demektir.
+- `error`: başarıda boş, yoksa sunucudan (`not_signed_in`, `busy`...) ya da istemciden (`network_error`, `connection_lost`, `timeout`, `aborted`, `unknown_method`, `live_connection_needed`, `write_failed`, `read_failed`, `file_not_found`...) kısa bir kod. `network_error` hiçbir sunucunun çalıştırmadığı, `connection_lost` bağlantısı kopmadan önce giden bir çağrıdır.
+- `retry_after`: saniye, hata gövdesindeki `retryAfter`'dan.
+- `body`: JSON metni olarak cevap, boşsa ya da JSON değilse `"null"`. Belleğe indirmede ham baytlardır.
+- `protocol`: sunucunun bu modülden istediği bağlantı. Şimdiki doğruysa boştur.
+- `lane`: sunucunun bu çağrı için adını verdiği ayrı road (kendi ayarları olan eklenti fonksiyonları için).
+- `browser`: tcp/udp açılamadığında sırayla yedekler (`webtransport`, `websocket`).
+- `files`: dosya baytlarının gittiği yer: `http`, `websocket`, `webtransport`.
+- `etag`: `W/` ve tırnaklar olmadan ETag, If-None-Match için.
 
 #### `using Done`
 `std::function<void(const Result &)>`. `poll()` içinden çağrılır.
@@ -86,8 +86,9 @@ Bir çağrının, çağırmanın yanında oturumla ne yaptığı: `None`, `Start
 Kopyalama silinmiştir. Herkese açık metotlar, gerçeklemeleriyle birlikte aşağıda anlatılır. Özel kısımlar burada anlatılır:
 - `struct Job`: kuyruğa konan bir birim: `id`, `method`, `params`, `session`, `token` (çağrı anında kopyalanır, böylece sonradan yapılan bir login eski bir çağrıyı değiştirmez), `done` ve `task` (çağrı yerine kendi işi, örneğin sırada beklemek veya bir aktarım).
 - `struct Lane`: modül anahtarı başına: `wanted` (varsayılan "http"), `road`, `opening` (bir iş parçacığı onu açıyor), `held` (HTTP istense bile realtime modülü road'unu tutar), `exchange` (tcp/udp için öğrenilen anahtar değişimi adı), `browser` (yedekler), `link_failed` (tcp/udp'nin başarısız olduğu zaman).
-- `struct Transfer`: bir yükleme/indirme için `done`, `total`, `cancelled` atomikleri.
+- `struct Transfer`: `done` ve `total` (atomik) ile `stop`: bir yükleme ya da indirmenin bütün beklemelerini bitiren bir `net::Stop`.
 - Üyeler: `options_`, `origin_` (oyuna verilen adres), `home_` (oyunun gerçekte yaşadığı yer), `located_`, `asked_` (origin'e en son ne zaman sorulduğu, `locating_` altında), `storage_`, `tls_`, `problem_`, `session_` (JSON `{token, player, expiresAt}` veya null), `session_listener_`, mutex'ler `state_` (home ve session) ve `locating_` (home'u bir iş parçacığı sorar), `lanes_mutex_` altında `lanes_`/`plugin_lanes_`/`webtransport_ports_`/`file_road_`/`file_session_`/`webtransport_blocked_` (atomik bir bayrak, yani kilit olmadan da okunabilir), `jobs_mutex_` ile `jobs_` kuyruğu, `wake_`, `stopping_`, `next_id_`, `finished_mutex_` ile `finished_` kuyruğu, `threads_`, `realtime_`, odalar (`rooms_`, `next_room_`, `rooms_mutex_`), `match_round_`, `transfers_` (`transfers_mutex_` ile), `active_`, `cancelled_`, `matches_` kümeleri (üçü de `jobs_mutex_` altında) ve "atanmış oda" (assigned room) dinleyicisinin durumu (`assigned_`, `assigned_room_`, `assigned_asking_`, `assigned_next_`, `assigned_mutex_`).
+- Diğer üyeler: `Job` içindeki `turn` ile `next_turn_` ve `session_turn_` (girişler ve çıkışlar, oyunun istediği sırayla), `stop_` (dosyalar, açılan road'lar ve realtime iş parçacığı client ile hemen biter) ve `calls_stop_` (HTTP üzerindeki bir çağrının biraz daha zamanı vardır), `closed_` (artık callback çalışmaz), `retired_` (yerini başkasının aldığı road'lar), `leaving_` (leave'i cevap bekleyen odalar) ve `match_turn_` (sıradaki yer en yeni beklemenindir).
 
 ### `src/client.cpp` — gerçekleme
 
@@ -104,6 +105,8 @@ Yerel sabitler: eşleştirmenin ne sıklıkla oda aradığı, atanmış oda dinl
 
 #### `kLiveOnly`
 `realtime.subscribe`, `realtime.unsubscribe`, `realtime.ping` kümesi. HTTP üzerinden bunlar `unknown_method` yerine `live_connection_needed` döndürür.
+#### `kTwice`
+Hiçbir şey değiştirmeyen ya da ikinci seferde başka bir şey değiştirmeyen metotlar (`data.get`, `storage.list`, `rooms.current`, `realtime.*` okumaları, ...). Cevabı kaybolduktan sonra yalnızca bunlar yeniden gider. Yalnızca okuyan yeni bir metot buraya yazılır; yazan bir metot asla.
 
 #### `browser_modes(text)`
 `x-ansekai-browser` başlığındaki virgüllü listeyi böler. Yalnızca `webtransport` ve `websocket` değerlerini, her birini bir kez ve sırayla tutar. Örnek: `"webtransport,foo,websocket,websocket"` sonucu `[webtransport, websocket]` verir.
@@ -139,13 +142,20 @@ Baytlardan küçük harfli hex'e ve geri. Metin hex değilse ya da basamak sayı
 "Baştan sona" bölümünde anlatılmıştır. Sıra: URL'yi ayrıştır, anahtarı kontrol et, TLS hatasını kontrol et, `origin_` ve `home_` değerlerini ayarla, kaydedilmiş `home`u yükle (yalnızca aynı origin ile saklanmışsa ve `address_of`'tan geçerse; başkası silinir), `hybrid` altında saklanan sunucuları `tls_`'e ver ve yenilerini sakla, kaydedilmiş `session`ı yükle (token'lı bir nesne olmalıdır), `Realtime` oluştur, iş parçacıklarını başlat. Hata durumunda `problem_` doldurulmuş ve iş parçacığı olmadan erken döner. Depolama hataları sessizdir (bunu storage nesnesi halleder).
 
 #### `Client::~Client()`
-Kapatma sırası önemlidir: `stopping_` ayarlanır ve kuyruktaki işler temizlenir; sırada bekleyenler bitsin diye `match_round_` artırılır; her oda bırakılır (`rooms_` içinden dışarı alınıp kilidin dışında düşürülür); her road lane'lerden (ve `file_session_` içinden) alınıp `close()` edilir, böylece hiçbir iş parçacığı zaman aşımını beklemez; realtime durdurulur; tüm işçiler uyandırılıp birleştirilir (join). `finished_` içinde bekleyen callback'ler asla çalıştırılmaz.
+Kapanış sırası önemlidir. Önce `close()`, sonra `stopping_` ve kuyruktaki işler gider. `stop_` dosyaları, açılmakta olan road'ları ve realtime iş parçacığını hemen bitirir; `calls_stop_` HTTP'de yolda olan bir çağrıya `kLastCallMs` kadar süre verir, çünkü oyunun son kaydı olabilir ve client'ı yok eden iş parçacığı oyunun çizim yaptığı iş parçacığıdır. `match_round_` sırada beklemeleri bitirir. `leave`'i bekleyenler dahil her oda `end()` alır, böylece çağrıları uyanır. `close_roads` bütün road'ları bitirir, realtime durur, işçiler beklenir ve bu arada açılmış olabilecek bir road için `close_roads` bir kez daha çalışır. `finished_` içinde kalan callback'ler hiç çalışmaz.
+
+#### `Client::close()`
+`closed_`'u kurar: ondan sonra `poll` callback çalıştırmaz. C API bunu client'ı bırakmadan önce çağırır, böylece bir callback geldiği client'ı yok edebilir.
+
+#### `Client::close_roads()` (özel)
+Lane'lerdeki bütün road'ları, `file_session_`'ı ve `retired_` içindekileri alır, hepsine `shutdown()`, sonra `close()` çağırır; böylece hepsi birlikte bir tanesi kadar sürer.
 
 #### `Client::call(method, params, session, done)`
 Herkese açık. İstek id'sini döndürür; istemcide sorun varsa veya duruyorsa 0 döndürür. O anki token'ı işe kopyalar. `Session::End` için oturum bellekten ve cihazdan hemen silinir (sunucu bunu hiç duymasa bile), ardından yalnızca gerçekten bir oturum varsa `realtime_->signed_in_changed()` ve bir `SignedOut` olayı gelir. Token'ı olmayan `Me` veya `End` için ağa hiç çıkmadan hemen cevap verir (`{"player":null}` veya `null`). Aksi halde iş kuyruğa konur ve bir işçi uyandırılır. Sınır durumu: işteki token, çağrı anındaki token'dır. Çağıran: C API.
+Bir giriş ya da çıkış sıradaki `turn`'ü alır, çıkış hemen sayılır.
 
 #### `Client::poll()`
-Herkese açık, oyun iş parçacığında. Önce, `on_assigned` ile biri dinliyorsa, kimse zaten sormuyorsa, 2 sn'lik zamanlayıcı dolmuşsa ve bir token varsa, gizli bir `rooms.current` isteği başlatır. Bu cevap geldiğinde, id'si en son duyurulandan farklı olan bir oda, oda JSON'uyla dinleyiciyi çağırır (yeni oda başına bir kez). Sonra `finished_` kuyruğunu dışarı alır ve her callback'i sırayla çalıştırır. Kaç tane çalıştığını döndürür. Callback'ler hiçbir kilit tutulmadan çalışır, bu yüzden istemciyi geri çağırabilirler.
+Herkese açık, oyun iş parçacığı. `close()`'dan sonra 0 verir. Önce, `on_assigned` ile dinleyen biri varsa, kimse zaten sormuyorsa, 2 saniyelik süre geçtiyse ve bir token varsa gizli bir `rooms.current` isteği başlatır. O cevap geldiğinde ve hâlâ aynı oyuncu giriş yapmışken, kimliği en son duyurulandan farklı bir oda dinleyiciyi odanın JSON'u ile çağırır (her yeni oda için bir kez). Sonra başladığında `finished_` içinde olan callback'leri sırayla ve teker teker çalıştırır: birini alır, çalıştırır ve `closed_`'a yeniden bakar; böylece bir callback client'ı yok edebilir ve istisna atan bir callback başkasını götürmez. Kaç tanesinin çalıştığını döndürür. Callback'ler hiçbir kilit tutulmadan çalışır, bu yüzden client'ı yeniden çağırabilirler.
 
 #### `Client::player()`
 Oyuncu JSON string'ini döndürür; kimse oturum açmamışsa `""` döndürür. `state_` altında.
@@ -169,10 +179,10 @@ Herhangi bir fonksiyonu `finished_` içine iter, böylece bir sonraki `poll()` i
 TLS ayarını ve zaman aşımını (en az 1) döndürür.
 
 #### `Client::live_call(pool, method, params)`
-Realtime modülü içindir. `realtime` lane'ini `held` olarak işaretler, istenen protokolü belirler (istenirse tcp/udp/webtransport, aksi halde websocket, çünkü HTTP değişiklikleri duyamaz), başka bir iş parçacığı road'u açarken zaman aşımına kadar bekler (her 10 ms'de bir yoklayarak), gerekirse `open_lane` ile açar, sonra `over_road` ile onun üzerinden çağırır. Hiçbir road açılamazsa `network_error` döndürür. Çağıran: realtime.cpp.
+Realtime modülü içindir. `realtime` lane'ini `held` olarak işaretler, istenen protokole karar verir (istenen tcp/udp/webtransport, yoksa websocket, çünkü HTTP değişiklik duyamaz), lane'in road'unu `road_of` ile alır (sessiz kalmış olan orada bırakılır), başka bir iş parçacığı onu açarken zaman aşımına kadar bekler (10 ms'de bir bakar), gerekirse `open_lane` ile açar, sonra `over_road` ile üzerinde çağrı yapar. Road açılamazsa `network_error` döndürür. Client biterse erken biter. Çağıran: realtime.cpp.
 
 #### `Client::release_live()`
-`held` bayrağını temizler. Modül HTTP istiyorsa road alınıp kapatılır (kilidin dışında).
+`held`'i temizler. Modül HTTP istiyorsa road lane'den alınır ve emekliye ayrılır (`retire`).
 
 #### `Client::work()`
 İşçi iş parçacığı döngüsü. Tek bir `http::Pool` sahiplenir (böylece HTTP bağlantıları çağrılar arasında açık kalır). `wake_` üzerinde bekler, bir iş çeker, çalıştırır (`task(pool)` veya `run`), sonra `heard_files`, `after`, `finish`. `run`, `move` ayarlamışsa o lane'i hemen `open_lane` ile açar. `stopping_` olduğunda döner.
@@ -181,32 +191,43 @@ Realtime modülü içindir. `realtime` lane'ini `held` olarak işaretler, istene
 Lane anahtarını alır, `locate`, `send`. Durumu olan bir `plugins.call` için, `result.lane` değerine göre eklentinin kendi lane'ini (`plugin_lanes_[name]`) saklar veya siler. `rooms` dışındaki her modül için lane ve ipuçlarıyla `follow` çağırır. Odalar asla taşınmaz: HTTP ve kendi soketlerini kullanırlar.
 
 #### `Client::send(pool, key, method, params, token, again)`
-Bir anahtar için road seçer. Road boyutu taşıyamıyorsa (`fits`; UDP tek bir paket taşır; boyut method + params + token + 64 olarak tahmin edilir) bu seferlik HTTP ile gider. Road bozulmuşsa ve status 0 ise bir kez HTTP üzerinden yeniden dener (`again`). Sunucu `wrong_connection` cevabı verip bir protokol adlandırırsa, tarayıcı yedeklerini saklar, o lane'i açar ve çağrıyı bir kez tekrarlar; yalnızca açılan road istenen protokol veya yedeklerden biri ise. Özyineleme `again` ile sınırlıdır.
+Bir anahtar için road seçer. Road bu boyutu taşıyamıyorsa (`fits`, UDP tek paket taşır; boyut method + params + token + 64 olarak tahmin edilir) bu seferlik HTTP ile gider. `kTwice` içinde olmayan bir çağrı yalnızca kesin orada olan bir road'a verilir: üzerinde `kRested` boyunca hiçbir şey duyulmadıysa önce `answers` bir yaşam belirtisi ister (`kAnswerMs`); vermeyen road bırakılır ve çağrıyı HTTP alır.
+
+Road çağrının altında koptuysa ya da sessiz kaldıysa (durum 0, `alive` değil ya da `stale`), çağrı hiç bütünüyle gitmediyse (`network_error`) ya da `kTwice` içindeyse HTTP üzerinden bir kez daha gider. Diğerleri `connection_lost` ya da `timeout` ile biter, sunucu onları çalıştırmış olabilir. Bir okuma asla `connection_lost` ile bitmez, o durumda `network_error` olur.
+
+Sunucu `wrong_connection` cevabı verip bir protokol adı söylerse tarayıcı yedeklerini kaydeder, o lane'i açar ve çağrıyı bir kez tekrarlar; yalnızca açılan road istenen protokol ya da yedeklerden biriyse. Özyineleme `again` ile sınırlıdır.
 
 #### `Client::over_http(pool, method, params, token)`
-`kRoutes` içinde arar. Bilinmeyen metot `unknown_method` (veya `live_connection_needed`) verir. POST gövdeleri, params bir nesne ise params'tır, değilse `{}`. `request` çağırır.
-
-#### `Client::request(pool, verb, path, body, token, again)`
-JSON içerik türü ve gövde metniyle bir `http::Request` kurar, `exchange` çağırır.
+`kRoutes` içinde arar. Bilinmeyen `unknown_method` (ya da `live_connection_needed`) verir. `http::Request`'i kurar: POST gövdesi, nesne ise params, değilse `{}`; `twice` metodun `kTwice` içinde olup olmadığını söyler. `exchange` çağırır.
 
 #### `Client::exchange(pool, request, token, again, busy)`
-Her HTTP çağrısı için tek kapı. `X-Ansekai-Key`, `X-Ansekai-SDK` ve (token varsa) `Authorization: Bearer` ekler. `home_` adresine gönderir. Sonra:
-- Cevap yok: daha önce yeniden denenmemişse ve hata ağdan geliyorsa (`aborted`, `read_failed`, `write_failed` ya da `invalid_request` değilse) `home_moved` origin'e yeniden sorar ve oyun başka bir yerdeyse çağrı bir kez daha gider.
-- `x-ansekai-protocol` (kabul edilen değerler http, websocket, webtransport, tcp, udp), `x-ansekai-lane`, `x-ansekai-files`, `x-ansekai-browser`, `etag` (`W/` ve tırnakları atar) başlıklarını okur.
-- Status 421: gövde yeni bir `home` adlandırır. Sayılıp sayılmayacağına `told_home` karar verir ve onu saklar; sonra çağrı bir kez tekrarlanır.
-- `busy` hatalı Status 503 (en fazla `kBusyTries` kez): `retry-after` saniye (yoksa 1) çarpı rastgele 0.5..1.5 kadar uyur, böylece birlikte geri çevrilen bir kalabalık birlikte geri dönmez, ve yeniden dener.
-- Status >= 400: `error` gövdeden veya `server_error`, ve tam sayı ise `retryAfter`.
-- `body`, boşsa veya JSON değilse `"null"`, değilse ham metindir.
-Not: gövde bir sink'e akıtılan indirme olabilir (bu durumda gövde boştur).
+Her HTTP çağrısının tek kapısı. `X-Ansekai-Key`, `X-Ansekai-SDK` ve (token varsa) `Authorization: Bearer` ekler. `home_`'a gönderir. Sonra:
+- Cevap yok: istek bütünüyle gittiyse (`pool.left()`) ve iki kez gidemiyorsa sunucu onu çalıştırmış olabilir: `connection_lost` (ya da `timeout`) ile biter. Değilse, daha önce tekrarlanmadıysa ve hata ağdan geliyorsa (`aborted`, `read_failed`, `write_failed` ya da `invalid_request` değilse) `home_moved` origin'e yeniden sorar ve oyun başka bir yerde yaşıyorsa çağrı bir kez daha gider.
+- `x-ansekai-protocol` (kabul edilenler http, websocket, webtransport, tcp, udp), `x-ansekai-lane`, `x-ansekai-files`, `x-ansekai-browser`, `etag` (`W/` ve tırnaklar atılır) başlıklarını okur.
+- Durum 421: gövde yeni bir `home` söyler. Sayılıp sayılmayacağına `told_home` karar verir ve saklar; çağrı bir kez tekrarlanır, o sunucu onu çalıştırmadı.
+- `busy` hatalı durum 503 (en çok `kBusyTries` kez): `retry-after` saniyesini (yoksa 1) rastgele 0.5..1.5 ile çarpıp `rest` ile bekler, böylece birlikte geri çevrilen kalabalık birlikte dönmez, ve yeniden dener.
+- Durum >= 400: gövdeden `error` ya da `server_error`, tamsayıysa `retryAfter`.
+- `body` boşsa ya da JSON değilse `"null"`, yoksa ham metin.
+Gövde bir sink'e akıtılan indirme olabilir (o zaman body boştur).
 
 #### `Client::retry(request, error)`
 Bir isteği tekrarlamadan önce, dosya kaynağını başa sarar ve sink'i sıfırlar. Bu başarısız olursa tekrar `read_failed` veya `write_failed` ile iptal edilir.
+
+#### `Client::rest(seconds, stop)`
+İki deneme arasında 50 ms'lik adımlarla uyku; client durursa ya da `stop` geçtiyse erken biter.
 
 #### `Client::over_road(road, method, params, token)` (bir road üzerinden çağrı)
 `road.call` çağırır. `{status, body, protocol, lane, files, browser}` cevabını HTTP yoluyla birebir aynı şekilde bir `Result`a çevirir (böylece çağıranlar hangi road olduğunu umursamaz). Hata ve `retryAfter` aynı şekilde okunur. nullopt cevabı `failed(error)` olur.
 
 #### `Client::road_of(key)`
-Bir lane'in açık road'unu döndürür, yoksa null. Ölmüş bir road veya sunucunun sessizken unuttuğu bir link (`stale()`) burada (kilidin dışında) kaldırılıp kapatılır, böylece bir road kendi iş parçacığında kendini asla kapatmaz.
+Bir lane'in açık road'unu ya da null döndürür. Ölmüş ya da `stale()` olan (sunucunun unuttuğu veya bir çağrının altında sessiz kalan) road lane'den alınır ve emekliye ayrılır, `realtime` lane'i için ardından `realtime_->lost()` gelir. Asla road'un kendi iş parçacığında değil.
+
+#### `Client::drop(key, road)`, `Client::retire(road)`, `Client::road_lost(road)`
+`drop`, bir çağrının gitmiş bulduğu road'u bırakır; yerini başkası almışsa dokunmaz.
+
+`retire` bir road'un ayrılma şeklidir: yeni çağrı onu almaz, üzerindeki çağrılar cevaplarını yine alır ve son `shared_ptr`'ı tutan onu kapatır (kimse tutmuyorsa hemen). `retired_` onu zayıf olarak hatırlar, böylece yıkıcı onu bitirebilir. Başkalarının beklediği bir road'u kapatmak onların yazmalarını cevapsız bırakırdı.
+
+`road_lost`, realtime modülünün road'u kendiliğinden bittiğinde çağrılır. Yerini başkasının aldığı bir road, kullanılan hakkında bir şey söylemez.
 
 #### `Client::open_link(pool, url, path, body, udp, exchange, error)`
 Bir TCP veya UDP linki kurar. `path`e (modüller için `/api/link/session`, odalar için `/api/rooms/link`) TLS üzerinden POST yapar; anahtarı ve anahtar değişimi `ml_kem...` ise `publicKey` içinde yeni bir açık anahtarı (`kem::generate`) gönderir. Değişim `ml_kem...` iken `kem::generate` başarısız olursa hata `unsupported_key_exchange` olur. Sunucu `invalid_public_key` cevabı verip desteklenen bir `keyExchange` adlandırırsa, onu benimser ve bir kez daha dener (en fazla iki deneme). Cevapta `ciphertext` varsa, decapsulate eder (`kem::decapsulate`) ve TLS anahtarıyla karıştırılmış oturum anahtarını türetir (`kem::derive`); başarısızlık `key_exchange_failed` olur. `link::session_of` oturumu okur; sonra bir `link::Link` oluşturulur ve `open(host)` bağlanır. Herhangi bir hatada `error` doldurularak null döndürür. `exchange` parametresi giriş/çıkıştır: öğrenilen değişim adı lane içinde tutulur.
@@ -225,9 +246,11 @@ Bir modülün istediği road'u açar. Başka bir iş parçacığı zaten açıyo
 4. İzin veriliyorsa WebSocket `/api/socket?key=...&module=...`.
 5. Kilit altında: `opening` temizle, yeni road'u yerine koy, eskisini kilidin dışında kapat.
 Dikkat: fonksiyon nasıl biterse bitsin, istisnayla bitse bile `opening` temizlenir: ayarlandıktan hemen sonra yapılan bir koruma nesnesi bunu yapar.
+Eski road kapatılmaz, emekliye ayrılır. `realtime` modülününkü ise `realtime_->moved()` yenisinde her yolu sunucuya yeniden söyler.
 
 #### `Client::follow(key, protocol, browser, move)`
 Modül hangi bağlantıyı istediğini söyledi. `browser` saklanır, engelliyse `webtransport` `websocket`e eşlenir, `lane.wanted` ayarlanır. İstenen road yoksa, "dinlenmiyorsa" (resting) ve açılmıyorsa `move = key` ayarlanır (işçi onu cevaptan sonra açar). Lane'in canlı bir road'u varsa (yerine geçen) ve `link_failed` `kLinkRetry`den daha yakın bir zamandaysa, tcp/udp "dinleniyor" sayılır (böylece engelleyen bir ağ her çağrının zaman aşımını beklemesine yol açmaz). HTTP istiyorsa ve `held` olmayan bir road varsa o road'u kapatır.
+Bırakılan road emekliye ayrılır.
 
 #### `Client::lane_key(method, params)`
 Normalde `module_of(method)`. `plugin_lanes_` içinde bilinen bir `name` ile `plugins.call` için, o eklentinin kendi lane'i.
@@ -257,6 +280,7 @@ Bir çağrıdan sonra oturum muhasebesi, `state_` altında:
 - Hata `not_signed_in` veya `token_expired` ve işin token'ı mevcut olana eşit: oturum temizlenir, `Ended` olayı (bu arada gelen daha yeni bir oturum korunur).
 - `not_signed_in` ile `Me`: hata temizlenir ve gövde `{"player":null}` olur.
 Sonra, kilidin dışında, oturum başladıysa veya bittiyse `realtime_->signed_in_changed()` (bir `Upgrade` bunu çağırmaz) ve olay için `session_changed`. Sınır durumu: `Ended` ile biten bir `Me` çağrısı için hata önce temizlenir, bu yüzden dinleyici boş bir `error` alır.
+`turn`'ü oturumun geldiğinden eski olan bir `Start` hiçbir şeyi değiştirmez ve `aborted` ile biter: oyun o zamandan beri başkasını içeri almış ya da çıkış yapmıştır. Bir `Upgrade` yalnızca istendiği oturumun oyuncusunu değiştirir.
 
 #### `Client::on_session(listener)`
 Dinleyiciyi ayarlar (boş olan onu durdurur).
@@ -287,6 +311,7 @@ Token gerekir (yoksa `not_signed_in`). `name` ve verilmişse `access`, `folder`,
 
 #### `Client::over_road(pool, head, body, request, taken)` (dosya sürümü)
 Sunucunun dosyalar için adlandırdığı road üzerinde bir dosya taşır. `road` kararı `file_road_`dan veya dosya taşıyorsa storage lane'inden gelir, yoksa http. WebTransport storage lane'inde veya ayrı bir oturumda (`file_session`) denenir, sonra bir WebSocket (`ws::Socket::send_file`). `taken` çağırana söyler: true "bu nihai cevaptır", false "HTTP kullan" demektir. Bir road bozulursa kaynak başa sarılır ve sonraki road birinci bayttan başlar. `aborted`, `read_failed`, `write_failed` her şeyi durdurur (`taken` true). Hiçbir şey dosyayı almadıysa boş bir `Result` döndürür.
+`connection_lost` ya da `timeout` ile biten bir yükleme bütünüyle gitmiştir, sunucuda dosya olabilir: bir sonraki road'da ikincisini yapmak yerine orada durur (`taken` true).
 
 #### `Client::file_session(pool)`
 Storage başka bir bağlantıda yaşadığında, yalnızca dosyalar için bir WebTransport oturumu. Canlıyken yeniden kullanılır, bozulduysa değiştirilir. WebTransport portu yoksa veya açılamazsa null döndürür.
@@ -302,6 +327,7 @@ Bir yükleme veya indirmenin sayaçlarını okur. Çalışmıyorsa false.
 
 #### `Client::cancel(request)`
 Bir aktarımda `cancelled` ayarlar (progress callback'i bunu görür ve gerçekten durur). İş hâlâ kuyruktaysa kaldırılır ve `aborted` ile sonlandırılır. Zaten çalışıyorsa id `cancelled_` içine girer ve sonuç bittiğinde `aborted` olur (sunucu yine de yapmış olabilir). Çalışan bir match, beklemesi bitsin diye `match_round_` değerini artırır.
+Bir aktarımın `stop`'u, ağ hiçbir şey almadığında da beklemelerini hemen bitirir.
 
 #### `Client::on_assigned(listener)`
 Dinleyiciyi ayarlar ve zamanlayıcıyı sıfırlar, böylece bir sonraki `poll` hemen sorar.
@@ -317,6 +343,7 @@ Metinleri ve uzaktan yapılandırmayı (remote config) getirir. Dil harflere, ra
 
 #### `Client::match(template, region, done)`
 Sırada bekleme. `match_round_` değerinin bir anlık görüntüsünü alır. Görev: bölgeyi seç (verilen veya `nearest_region`), oyuncunun daha önce içinde olduğu odayı hatırlamak için `rooms.current` çağır, `rooms.match` çağır. Sonra döngü: 50 ms'lik adımlarla en fazla 1 sn uyur ve `stopped()` kontrol eder (istemci duruyor veya round değişti): durma halinde `rooms.cancel` çağırır ve `aborted` döndürür. Sonra `rooms.current`; öncekinden farklı id'li bir oda beklemeyi bitirir ve oda JSON'unu döndürür. Sıra oyuncuyu unuttuysa (`waiting` false), `rooms.match`i yeniden çağırır. Bir yoklamadaki hatalar yok sayılır. Bütün bu süre boyunca bir işçi iş parçacığını tutar. Kuyruğa konduktan sonra id `matches_` içine eklenir, böylece `cancel` onu durdurabilir.
+İlk `rooms.match`'in cevabı kaybolduysa (`connection_lost`, `timeout`) oyuncu sırada olabilir, bekleme sürer; ilk `rooms.current` de cevap almazsa sunucu yoktur ve çağrı o hatayla biter. Kimsenin giriş yapmadığını söyleyen bir yoklama da onu bitirir. Durdurulunca `rooms.cancel` yalnızca daha yeni bir bekleme başlamadıysa gider, bir oyuncunun sırada tek yeri vardır.
 
 #### `Client::cancel_matches()`
 `match_round_` değerini artırır: bekleyen her match `aborted` ile biter.
@@ -333,6 +360,7 @@ Bir tutamaç için Room veya null.
 
 #### `Client::leave(handle)`
 Odayı haritadan hemen kaldırır (artık olay yok) ve bir işçide leave der (odayı bekler). İstek id'sini veya 0 döndürür.
+Oda o zamana kadar `leaving_` içinde zayıf olarak tutulur, böylece yıkıcı beklemesini bitirebilir.
 
 #### `Client::sync_spawn`, `sync_despawn`, `sync_list`
 Sync = fizik senkronizasyonu (physics sync) özelliği: bir oyuncunun bir odada hareket ettirdiği nesneler diğerleriyle paylaşılır. Bunlar `Room::spawn`, `Room::despawn` ve `Room::list` metotlarını bir işçide çalıştırır (odanın cevabını beklerler). Tutamaç bilinmiyorsa 0 döndürürler. `sync_list` için callback ve id yoktur (anlık görüntü bir olay olarak gelir).
@@ -357,6 +385,10 @@ Bir işçide `Room::say("message", message)` çalıştırır. Tutamaç bilinmiyo
 | `kPingWaitMs` | 3000 | tek bir ping için en uzun bekleme |
 | `kKnownHomeWaitMs` | 3000 | home biliniyorken bir başlangıcın origin'i ne kadar beklediği |
 | `kHomeRest` | 10 s | origin'e bundan önce yeniden sorulmaz |
+| `kRested` | 40 s | bundan uzun sessiz kalan bir road'a yazmadan önce yaşam belirtisi sorulur |
+| `kAnswerMs` | 3000 | o belirtinin en uzun süresi |
+| `kLastCallMs` | 3000 | client biterken yoldaki bir çağrının süresi |
+| `kLook` | 50 ms | bir beklemenin durması gerekip gerekmediğine ne sıklıkla baktığı |
 | `kMaxDepth` (fields.cpp) | 300 | okunan en derin JSON |
 | `send` içindeki boyut payı | +64 | `fits` kontrol edilirken çağrı boyutuna eklenen bayt |
 | storage anahtarları | `home` (`{origin, url}`), `session`, `content`, `hybrid` | cihazda tutulanlar |
@@ -378,6 +410,8 @@ Bir işçide `Room::say("message", message)` çalıştırır. Tutamaç bilinmiyo
 - `Session::End`, sunucu logout'u duymadan önce oturumu temizler; işin token'ı yine de gönderilir.
 - Oda çağrıları her zaman oturum açmış bir oyuncu gerektirir ve asla başka bir road'a taşınmaz.
 - Sunucunun JSON'unu `read_json` ve `fields.hpp` yardımcılarıyla oku, asla `json::value` ya da sabit bir nesnede `operator[]` ile değil: başka türden bir alan orada istisna fırlatır, eksik olan ise tanımsız davranıştır.
+- Durum 0'dan sonra bir çağrıyı asla elle yeniden gönderme. Neyin yeniden gidebileceğini `kTwice` ve hata söyler, iki kez giden bir yazma iki kez ekler.
+- Üzerinde çağrıların bekleyebileceği bir road'u `close()` etme, `retire` et.
 
 ## Nasıl değiştirilir
 

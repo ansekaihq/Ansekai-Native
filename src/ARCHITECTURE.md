@@ -35,8 +35,9 @@ Normal call:
 ansekai_login(cb) -> start -> Client::call -> Job in jobs_ -> returns request id
 worker: run -> locate (GET /api/network/home, once per start) -> send
    road open for this module? yes -> over_road (ws / wt / tcp / udp)
-                              no  -> over_http -> request -> exchange -> Pool::send
+                              no  -> over_http -> exchange -> Pool::send
    exchange: 421 = move home, 503 busy = retry (kBusyTries), >=400 = error
+   no answer: again only when it never left whole or is in kTwice, else connection_lost or timeout
    follow: hint headers (x-ansekai-protocol, -lane, -browser, -files) -> open a lane later
    after: session change (login, logout, expired) -> Storage + Realtime
    finish -> finished_ queue
@@ -57,7 +58,7 @@ Realtime: `subscribe` starts a thread; `connect`, `watch` each path, ping every 
 
 ## State and where it lives
 
-- Memory: `Client` fields (jobs_, finished_, lanes, session, home, `webtransport_blocked_`), `Realtime` (`seen_`, `revision_`, listeners), `Room` (replies_, state, `Timeline` per object, clock offset), connection pools. Nothing is shared between clients.
+- Memory: `Client` fields (jobs_, finished_, lanes, session, home, `webtransport_blocked_`), `Realtime` (its listeners with what each one heard, `known_` per path), `Room` (replies_, state, `Timeline` per object, clock offset), connection pools. Nothing is shared between clients.
 - Files: `Storage` keeps one small JSON file with keys `home` (with the address it belongs to), `session`, `content` and `hybrid` (the servers that agreed on X25519MLKEM768). It is rewritten whole on every `set`: a new file with a random name and mode 0600 (non-Windows) takes the place of the old one. Downloads leave `path.part` and `path.part.etag` for resume.
 - Database: none. The server holds all data. TLS tickets are kept in memory in `tls::Config`.
 
@@ -67,16 +68,21 @@ Realtime: `subscribe` starts a thread; `connect`, `watch` each path, ping every 
 - Worker threads: `Options.threads` (default 3, clamped 1..16), each with its own `http::Pool` (a `Pool` is for one thread). A match wait holds one worker.
 - `Realtime` thread (`loop`), a reader thread per `ws::Socket`, `wt::Transport` and `link::Link`.
 - Locks: `lanes_mutex_` and `state_` in `Client`; the `Realtime` lock; `io_` in `ws::Socket` (TLS cannot read and write from two threads); `state.mutex` in `wt::Transport`; a mutex in `Storage`; Mbed TLS uses its own mutexes (`mbedtls/threading_alt.h`).
+- The game thread never waits for the network: sockets don't block, what they don't take now stays in a `net::Outbox` and the reader thread sends it on; inputs that pile up are left out, the oldest first.
+- Every wait ends with a `net::Stop`: files, roads that open and the realtime thread stop with the client at once, a call over HTTP has 3 seconds.
+- A road another one took over from is retired: the calls on it get their answers and the last one closes it.
 - Rules: close roads OUTSIDE `lanes_mutex_` and `state_`; copy callbacks and listeners under the lock and call them outside; never hold the Realtime lock or `io_` while waiting on the network; call `shutdown` not `close` from a reader callback.
 
 ## How it fails and recovers
 
 - Bad URL, key or TLS setup: `problem_` is set and every call returns 0 (no callback comes).
-- `Result.status == 0` means no answer; errors such as `network_error`, `timeout`, `aborted`, `certificate_error` come as codes.
+- `Result.status == 0` means no answer; errors such as `network_error`, `connection_lost`, `timeout`, `aborted`, `certificate_error` come as codes.
+- A call without an answer: `network_error` never left whole, no server ran it. `connection_lost` and `timeout` may have run. Only the first kind and calls that change nothing (`kTwice` in `client.cpp`) go again by themselves, an upload whose last byte left never does.
+- A road quiet for 40 s is asked for a sign of life before a write goes on it, a pooled HTTP connection that quiet isn't given a write at all.
 - Home: the given address is asked at every start (3 s at most when a home is known) and again when the home does not answer, not more than once in 10 s. While it gives no answer the known home stays. 421 of the current home moves it. 503 `busy` is retried 3 times with a random wait.
 - A failed TCP/UDP link is not retried for 60 s (`kLinkRetry`); the client falls back to the browser modes. WebTransport that fails stays blocked for the life of the client.
 - Realtime reconnects with backoff 1 s up to 30 s plus jitter and then catches up with `realtime.sync`.
-- A UDP request is resent every 250 ms; a timeout marks the link not alive and a new link is opened.
+- A UDP request is resent every 250 ms; a timeout during which nothing at all was heard ends the link and a new one is opened. The same silence on another road moves new calls off it.
 - TLS 1.3 refused: close, reconnect with TLS 1.2 (Mbed TLS), but not for a server that is known for the hybrid: that ends with `tls_error`.
 - An answer or a packet of the wrong shape: the call ends with `server_error`, a pushed message is left out, a round of `Realtime` starts again. No exception leaves a thread of the SDK or a C function.
 - A resumed download uses `.part` and `.part.etag`.
@@ -104,7 +110,7 @@ More in "Settings, constants and limits" of each part.
 
 ## How it is tested
 
-Tests live in the `native-tests` module ([../tests/ARCHITECTURE.md](../tests/ARCHITECTURE.md)): `tests/siv.cpp` (SIV), `tests/storage.cpp` (Storage), `tests/timeline.c` (Timeline through the C API), `tests/tls_group.cpp` (key exchange group), `tests/netfault.c` (DNS and UDP loss faults), and the programs in `examples/` run against a real server by `Ansekai/backend/tests/e2e/native.py`. `tests/wire.cpp`, `tests/http.cpp`, `tests/roads.cpp` (link and WebSocket) and `tests/client.cpp` (homes, joins, certificates, answers of the wrong shape) run against a small server of the tests themselves.
+Tests live in the `native-tests` module ([../tests/ARCHITECTURE.md](../tests/ARCHITECTURE.md)): `tests/siv.cpp` (SIV), `tests/storage.cpp` (Storage), `tests/timeline.c` (Timeline through the C API), `tests/tls_group.cpp` (key exchange group), `tests/netfault.c` (DNS and UDP loss faults), and the programs in `examples/` run against a real server by `Ansekai/backend/tests/e2e/native.py`. `tests/wire.cpp`, `tests/http.cpp`, `tests/roads.cpp` (link and WebSocket), `tests/client.cpp` (homes, joins, certificates, answers of the wrong shape) and `tests/calls.cpp` (what goes again when a connection breaks, a network that takes nothing, a client that ends in the middle) run against a small server of the tests themselves.
 
 ## How to add / change
 

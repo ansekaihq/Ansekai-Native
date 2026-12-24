@@ -254,7 +254,7 @@ if(ANSEKAI_EXAMPLES)
         target_link_libraries(ansekai_inside PUBLIC ansekai_quic mbedtls mbedx509 mbedcrypto ansekai_mlkem nlohmann_json::nlohmann_json Threads::Threads)
         target_compile_options(ansekai_inside PRIVATE -Wall -Wextra)
 
-        foreach(test wire http roads client)
+        foreach(test wire http roads client calls)
             add_executable(ansekai_test_${test} tests/${test}.cpp)
             target_link_libraries(ansekai_test_${test} PRIVATE ansekai_inside)
         endforeach()

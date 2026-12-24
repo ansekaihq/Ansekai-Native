@@ -11,7 +11,17 @@
 - Answers and packets of the wrong shape, with sizes that can't be, times that are no number or JSON without an end, end their call with an error or are left out, they don't end the game anymore. A text of the game that isn't UTF-8 gives `invalid_json`.
 - Sync: the shape, the speed, the step and the skin a room checks with come from its template in the panel on servers after Ansekai 1.18. The options of `ansekai_sync_spawn` only count on older ones.
 - Matching without a region pings at most 32 regions and waits 3 seconds for each at most.
-- Tests: `ansekai_test_wire`, `ansekai_test_http`, `ansekai_test_roads` and `ansekai_test_client` check the library from inside against a small server of their own, CI runs them.
+- Tests: `ansekai_test_wire`, `ansekai_test_http`, `ansekai_test_roads`, `ansekai_test_client` and `ansekai_test_calls` check the library from inside against a small server of their own, CI runs them.
+- Changed: a call that left before its connection broke ends with the new error `connection_lost`, the server may have run it. It is sent again by itself only when it never left whole or changes nothing, so a write like `data.increment`, a plugin call or an upload runs once. `network_error` now always means that no server ran the call. A game that repeats its writes looks at what is there first after `connection_lost` and `timeout`.
+- Changed: a call on a connection a module leaves, because the panel gave it another one, still gets its answer there.
+- Changed: `ansekai_destroy` stops uploads, downloads and waits in line at once and gives a call on the network 3 seconds, or `timeout_ms` when that is less. It may be called inside a callback.
+- Changed: no event of a room comes after `ansekai_room_leave`.
+- Changed: the newest sign in or sign out counts. The answer of an older sign in that comes after it signs nobody in and ends with `aborted`.
+- Fixed: `ansekai_room_input` and `ansekai_sync_move` never wait for the network. While it takes nothing the newest 32 inputs wait, the older ones are dropped, and a room whose network takes nothing for a whole `timeout_ms` is lost.
+- Fixed: a connection that heard nothing while a call waited its whole time isn't used for the next calls. One that was quiet for 40 seconds, like while a device slept, is asked for a sign of life before a write goes on it.
+- Fixed: a room over UDP whose server went away tells `ANSEKAI_ROOM_LOST`.
+- Realtime: a second listener on a path hears what is there now, a change that got lost comes also when another path was listened to after it, a deleted path is told once, and the changes go on when the module moves to another connection.
+- Matching: a wait in line goes on when the answer of its first call got lost, and ends when nobody is signed in anymore.
 - Build: nlohmann/json is checked by its hash and the actions of the workflow are named by their commit.
 
 ## 1.4.0

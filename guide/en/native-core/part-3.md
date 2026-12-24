@@ -55,8 +55,15 @@ Namespace `ansekai::net`.
 #### `kTimeout`, `kClosed`, `kFailed`
 Results of a read or write besides a byte count: `-1` timeout (nothing came in time), `-2` the other side closed or the socket is not open, `-3` a real error. Used everywhere that reads: `http.cpp`, `link.cpp`, `tls.cpp`, `websocket.cpp`.
 
+#### `class Stop`, `class Quiet`, `class Outbox`
+`Stop` says when the waits of connections end, however long they were asked to be. `within(ms)` sets the end (an earlier one stays), `passed()` tells. One belongs to a client and one to each transfer, and any thread may set it.
+
+`Quiet` says how long ago something was heard. It looks at two clocks: the one that never jumps stands still in some devices that sleep, the one on the wall goes on, the longer time counts.
+
+`Outbox` is what waits to go out on a connection, so a send never holds the thread it comes from. `add(message)` is for what has to go and returns where the message ends in everything this connection sends, `left(end)` says later whether everything up to there went out. `offer(message)` is for what the next one makes old, like the input of a frame: only the newest 32 wait. `flush(socket)` gives the network what it takes now, `stuck(ms)` is true when it took nothing for that long, `finish(socket)` gives a closing connection up to half a second for what has to go. `seal_with` puts TLS in between; a message is sealed when it is added, an offered one only when it can go. Its owner guards it with a lock.
+
 #### `class Socket`
-A TCP connection. The handle is a `std::intptr_t` (a `SOCKET` on Windows, a file descriptor elsewhere); `-1` means closed. Not copyable. Methods: `connect`, `send`, `receive`, `readable`, `close`, `open`. Each one is explained under `net.cpp`.
+A TCP connection. The handle is a `std::intptr_t` (a `SOCKET` on Windows, a file descriptor elsewhere); `-1` means closed. Not copyable. It never blocks: every wait has an end, and a `Stop` ends it early. Methods: `connect`, `stop_with`, `send`, `send_some`, `receive`, `ready`, `room`, `close`, `open`. Each one is explained under `net.cpp`.
 
 #### `class Datagram`
 A UDP socket tied (with `connect`) to one server: every send goes there and only that server's packets come back. Methods: `connect`, `send`, `receive`, `local_address`, `remote_address`, `close`, `open`. Not copyable.
@@ -68,8 +75,8 @@ Declared here, defined in `net.cpp`.
 
 Everything private is in an anonymous namespace, with `#if defined(_WIN32)` splitting Windows from POSIX.
 
-#### Platform helpers (`Native`, `kInvalid`, `last_error`, `would_block`, `close_native`, `set_blocking`, `wait`, `wait_connected`)
-`Native` is `SOCKET` or `int`. `last_error` returns `WSAGetLastError()` or `errno`. `would_block` says whether an error only means "not yet" (`WSAEWOULDBLOCK`/`EINPROGRESS`/`EAGAIN`). `set_blocking` switches blocking mode (`ioctlsocket` or `fcntl`). `wait(handle, events, timeout_ms)` is `WSAPoll` or `poll`, and on POSIX it repeats when interrupted by a signal (`EINTR`). `wait_connected` on Windows uses `select`, because old `WSAPoll` (before Windows 10 2004) never reports a refused connect; on POSIX it is `wait(..., POLLOUT, ...)`.
+#### Platform helpers (`Native`, `kInvalid`, `last_error`, `would_block`, `full`, `close_native`, `never_block`, `wait`, `wait_connected`)
+`Native` is `SOCKET` or `int`. `last_error` returns `WSAGetLastError()` or `errno`. `would_block` says whether an error only means "not yet" (`WSAEWOULDBLOCK`/`EINPROGRESS`/`EAGAIN`), `full` whether the network has no room for a packet right now. `never_block` turns blocking off for good (`ioctlsocket` or `fcntl`). `wait(handle, events, timeout_ms)` is `WSAPoll` or `poll`, and on POSIX it repeats when interrupted by a signal (`EINTR`). `wait_connected` on Windows uses `select`, because old `WSAPoll` (before Windows 10 2004) never reports a refused connect; on POSIX it is `wait(..., POLLOUT, ...)`. `milliseconds(moment)` is a moment of any clock as a number.
 
 #### `kSendFlags`, `native(handle)`, `remaining(deadline)`
 `kSendFlags` is `MSG_NOSIGNAL` when it exists (so a closed connection is an error, not a signal that kills the game), else 0. `native` casts the stored `intptr_t` back to the real handle type. `remaining` is the milliseconds left until a deadline, never below 0.
@@ -79,6 +86,7 @@ Shared state between a name-lookup thread and the one who waits: mutex, conditio
 
 #### `resolve(host, port, type, protocol, timeout_ms, error)` (private)
 Gives a `getaddrinfo` list, or `nullptr` with `error`. First tries the host as a number (`AI_NUMERICHOST`): no thread needed. Otherwise sets `error = "network_error"` and runs `getaddrinfo` on a detached thread, because `getaddrinfo` cannot take a time limit. The caller waits `timeout_ms` on the condition variable; if time runs out it marks the lookup `abandoned` (the thread frees the result when it finishes) and returns `nullptr` with `error = "timeout"`. If a thread cannot be made (`std::system_error`) it falls back to a plain blocking lookup. Caller must `freeaddrinfo` the result. Used by `Socket::connect` and `Datagram::connect`.
+The wait looks every 50 ms whether its `Stop` passed.
 
 #### `ansekai::net::start()`
 On Windows calls `WSAStartup(2.2)` once (`std::call_once`). On other systems it does nothing. Called at the start of both `connect` functions.
@@ -88,15 +96,31 @@ Calls `close()`.
 
 #### `Socket::connect(host, port, timeout_ms, error)`
 Closes any old connection, then looks up the host (counted against the same `timeout_ms`; a deadline is made first). It tries each address in turn: creates a socket, sets `SO_NOSIGPIPE` where it exists (Apple), sets `TCP_NODELAY` (small calls go out at once), switches to non-blocking, calls `connect`, and if it is "in progress" waits with `wait_connected` for the remaining time and reads `SO_ERROR`. Success: back to blocking mode, stores the handle, clears `error`, returns true. Failure: closes the handle, goes to the next address, and stops when the time is gone. `error` is `network_error` for a refused or failed connect, `timeout` when the wait ran out (or the name lookup did). Callers: `http.cpp` (`Pool::send`), `tls.cpp` (reconnect), `link.cpp` (`Link::open` for TCP), `websocket.cpp`.
+The socket stays in non-blocking mode after it.
 
-#### `Socket::send(data, size)`
-Writes everything or fails. A loop around `::send`, retried on `EINTR` on POSIX. Returns the byte count (equal to `size`), `kClosed` when the socket is not open, `kFailed` on any other error.
+#### `Socket::send(data, size, timeout_ms)`
+Writes everything or fails. When the network has no room it waits for some, at most `timeout_ms` at a time: a network that takes nothing for that long gives `kTimeout`, a slow one that goes on takes as long as it needs. `kClosed` when not open, `kFailed` on an error.
+
+#### `Socket::send_some(data, size)`
+Writes what the network takes now and returns the count, 0 when it takes nothing. Never waits. `Outbox::flush` uses it.
+
+#### `Socket::stop_with(stop, other)`, `Socket::wait_for(events, timeout_ms)`
+`stop_with` names one or two `Stop`s for every wait of this socket (the one of the client, and the one of a file while it moves). `wait_for` is the private wait all others use: with a `Stop` it looks every 50 ms, and once that passed it only looks and never waits.
 
 #### `Socket::receive(data, size, timeout_ms)`
 Waits for readability (`POLLIN`) up to `timeout_ms` (0 only looks), then does one `recv`. Returns the byte count, `kTimeout`, `kClosed` (not open, or `recv` returned 0 = the other side closed) or `kFailed`.
 
-#### `Socket::readable(timeout_ms)`
-Waits for something to read. 1 = ready, 0 = time ran out, -1 = broke or not open. It does not read. Used by the reader loops of `Link::read`, `websocket.cpp` and `websocket_file.cpp`.
+#### `Socket::ready(timeout_ms, or_room)`
+Waits until there is something to read, with `or_room` also until there is room to write: 1 when there is, 0 when the time ran out, -1 when the socket broke or is closed. The reader threads call it with a short time, and with `or_room` while their `Outbox` has something waiting.
+
+#### `Socket::room(timeout_ms)`
+The same for room to write alone.
+
+#### `Stop::within`, `Stop::passed`, `Quiet::heard`, `Quiet::since`
+The code of the two small classes above. Both only touch atomics.
+
+#### `Outbox::add`, `offer`, `flush`, `finish`, `left`, `stuck`
+See the class above. `flush` seals the oldest offered message only when nothing else is on its way, so a newer one may still take the place of an older one before that.
 
 #### `loopback(host)`
 Is a host this machine: `localhost`, an address in 127.0.0.0/8 or `::1` (also in brackets). It parses the address, so a name that only starts like one is not. `Config::insecure` asks it.
@@ -108,7 +132,7 @@ Calls `close()`.
 Closes the old socket, looks up the host (UDP socket type), and picks the first IPv4 address if there is one (a game server almost always listens there), else the first address. Creates the socket and `connect`s it (for UDP this only sets the remote address; it never says whether the server listens). On failure `error = "network_error"` (or what `resolve` set) and returns false.
 
 #### `Datagram::send(data, size)`
-One packet. `kClosed` when not open, `kFailed` on error, else the bytes sent.
+One packet to the server. Never waits: a network with no room for it right now loses it, like any packet of UDP may get lost, and the size comes back as if it left. Only a real error is `kFailed`.
 
 #### `Datagram::receive(data, size, timeout_ms)`
 Waits up to the time. `kTimeout` or `kFailed` as for TCP. A `recv` error (for example a refused packet of an earlier send, reported on some systems) is returned as `kTimeout`, not as failure, so the reader keeps going. Never returns `kClosed` except when the socket is not open.
@@ -136,12 +160,13 @@ A body too big to hold in memory. `size`, `read(buffer, max)` (bytes put in, bel
 
 #### `struct Request`
 `method` (GET or POST by the comment, the code sends any text), `path` (like `/api/data/set`), `headers` (list of name and value), `body`, `source` (sent instead of `body` when set), `sink` (gets the body of a 2xx answer piece by piece instead of memory; return false to stop), `reset` (drop what the sink took, for a call that goes again; (unclear: not called inside `http.cpp`, the callers use it)), `progress(done, total)` (return false to stop with `aborted`), `timeout_ms` (a shorter wait than the one of the pool, 0 takes that one).
+`twice` says that the server may get the request twice, like a read; every GET may. `stop` is a `net::Stop` of its own, for an upload or a download.
 
 #### `struct Response`
 `status` (0 until read), `headers` (names in lower case), `body`, and `header(name)`.
 
 #### `class Pool`
-Open connections to the servers that one thread talks to. A pool never moves between threads. Constructor `Pool(tls_config, timeout_ms)`, destructor, not copyable, `send(url, request, error)`. Private: a `Connection` struct (defined in `http.cpp`), a reference `tls_` to the TLS config, `timeout_ms_`, and `open_` (map from `url.text()` to a connection). The `Config` must outlive the pool.
+Open connections to the servers that one thread talks to. A pool never moves between threads. Constructor `Pool(tls_config, timeout_ms, stop)`, destructor, not copyable, `send(url, request, error)` and `left()`. Private: a `Connection` struct (defined in `http.cpp`), a reference `tls_` to the TLS config, `timeout_ms_`, `stop_`, `left_`, and `open_` (map from `url.text()` to a connection). The `Config` must outlive the pool.
 
 ### `src/http.cpp` — the HTTP/1.1 client
 
@@ -153,7 +178,8 @@ Constants: `kMaxHead` = 64 KiB (the longest allowed header line while looking fo
 #### `struct Pool::Connection`
 One connection to one server, plain or TLS. Fields: `socket`, `session` (a `tls::Session` when https), `buffer` (bytes that came after the last answer), `timeout_ms`.
 
-- `send(data)`: through the TLS session or the socket; returns the count or a negative result.
+- `send(data, error)`: through the TLS session or the socket, all of it or false; `error` is `timeout` when the network took nothing for the whole wait, else `network_error`.
+- `alive()`: between two requests, is the server still there: one that closed the connection or said something nobody asked for is not. Tickets of TLS count as nothing.
 - `more(error)`: reads up to 16 KiB into `buffer`. False on end; `error` is `timeout` for `kTimeout`, else `network_error`.
 - `fill(size, error)`: reads until `buffer` has at least `size` bytes.
 - `line(out, error)`: reads until CRLF and removes it. Gives `network_error` when the buffer grows past `kMaxHead` without a CRLF.
@@ -172,19 +198,24 @@ Writes the address back: scheme, host (IPv6 in brackets when it has a colon), th
 #### `Response::header(name)`
 Looks up a lower-case name; empty text when missing. The caller must pass the name already in lower case.
 
-#### `Pool::Pool(tls, timeout_ms)` / `Pool::~Pool()`
+#### `Pool::Pool(tls, timeout_ms, stop)` / `Pool::~Pool()`
 Store the references; the destructor is the default one (the open connections close with it).
 
 #### `Pool::send(url, request, error)`
-Builds the head: `METHOD base+path HTTP/1.1`, `Host` (with the port when it is not the default), `Connection: keep-alive`, `Accept: application/json`, then the request headers; non-GET requests also get `Content-Length` (the source size or the body size). A header with a control character in its name or value ends the call with `invalid_request` before anything goes out. The key is `url.text()`.
+`send` calls the private `exchange` and turns the error into `aborted` when the `stop` of the request passed.
+
+`exchange` builds the head: `METHOD base+path HTTP/1.1`, `Host` (with the port when it is not the default), `Connection: keep-alive`, `Accept: application/json`, then the request headers; non-GET requests also get `Content-Length` (the source size or the body size). A header with a control character in its name or value ends the call with `invalid_request` before anything goes out. The key is `url.text()`.
 
 It tries at most two times:
-1. Takes the pooled connection or makes one: `Socket::connect` with the timeout and, for https, a `tls::Session` and `handshake`. A failure erases it and returns `nullopt` with `error`.
-2. Sends the head and body, then (if there is a `source`) rewinds it on the second try (`read_failed` when it cannot) and streams it. A stream failure of `aborted` or `read_failed` ends the call. Other stream errors do not: the server may have answered already, so it still tries to read the answer.
+1. Takes the pooled connection or makes one: `Socket::connect` with the timeout and, for https, a `tls::Session` and `handshake`. A pooled one that isn't `alive()` is not used, and a request that can't go twice isn't given to one that was quiet for more than `kRested`. A failure to connect erases it and returns `nullopt` with `error`.
+2. Rewinds a `source` on the second try (`read_failed` when it cannot), sends the head and body and streams the source. `left_` is true once all of it went out. A stream failure of `aborted` or `read_failed` ends the call. After other stream errors the server may have answered already, so it still tries to read the answer.
 3. Reads the answer. On success it keeps the connection if `keep` and erases it otherwise, then returns the `Response`.
-4. On failure it erases the connection. It retries only if the connection was reused (it may have been closed by the server in the meantime) and the error is not `timeout`, `aborted` or `write_failed`, and no status was read. A fresh connection that fails is not retried, because the server may have run a call that broke halfway.
+4. On failure it erases the connection. It tries again only on a reused connection that gave nothing back, and only when the request never left whole or may go twice: a server may have run one that left. Never after `timeout`, `aborted` or `write_failed`.
 
-Side effects: network, the pool map, the body of a `sink`. It does not follow redirects and does not decode gzip (unclear: no code for either found in this file). Callers: the `Client` methods in `client.cpp` (`exchange`, `locate`, ...) and `Realtime::loop`, which makes its own pool.
+Side effects: network, the pool map, the body of a `sink`. It does not follow redirects and does not decode gzip. Callers: the `Client` methods in `client.cpp` (`exchange`, `locate`, ...) and `Realtime::loop`, which makes its own pool.
+
+#### `Pool::left()`
+Did the last request leave whole. Without an answer nobody knows then whether the server ran it; one that didn't leave whole was never run.
 
 ### `src/kem.hpp` — ML-KEM interface
 
@@ -238,7 +269,7 @@ The packets of the server that came already. `take(counter)` returns true once f
 One direction of sealing (the link has two: `sending_` and `receiving_`). Constructor `(cipher, key)`, destructor, not copyable. `seal(nonce, header, text, out)` and `open(nonce, header, sealed, tag, out)`. The header is checked but not hidden; the tag follows the text. Private: a `Mode` enum (`Chacha`, `Gcm`, `Siv`), the stored `key_` (kept only for SIV, which derives keys for every message), an Mbed ChaCha-Poly context, an Mbed GCM context, and a mutex.
 
 #### `class Link : public Road`
-A TCP or UDP road to a server. Types `Push` (called with the body of a server push: JSON text, or a room packet when the first byte is 0x80 or more) and `Lost` (called without arguments). Public methods: `open`, `listen`, `protocol`, `alive`, `call`, `fits`, `close`, `request`, `post`, `shutdown`, `stale`. Private: `seal`, `write`, `read`, `take`. Private data: `udp_`, `session_`, `timeout_ms_`, `tcp_`, `datagram_`, the two sealers, the `window_` of the reader, atomics `counter_`, `alive_`, `stopping_`, `last_used_`, `write_mutex_`, the reader thread, the two callbacks, and for waiting calls a mutex, a condition variable `answered_`, a map `replies_` (id to optional body) and `next_id_` (starts at 1). Not copyable.
+A TCP or UDP road to a server. Types `Push` (called with the body of a server push: JSON text, or a room packet when the first byte is 0x80 or more) and `Lost` (called without arguments). Public methods: `open`, `listen`, `protocol`, `alive`, `call`, `answers`, `fits`, `close`, `request`, `post`, `shutdown`, `stale`. Private: `seal`, `write`, `read`, `take`. Private data: `udp_`, `session_`, `timeout_ms_`, `stop_`, `tcp_`, `outbox_` (of TCP), `datagram_`, the two sealers, the `window_` of the reader, atomics `counter_`, `alive_`, `stopping_`, `used_` (when something was last heard or sent), `write_mutex_`, the reader thread, the two callbacks, and for waiting calls a mutex, a condition variable `answered_`, a map `replies_` (id to optional body) and `next_id_` (starts at 1). Not copyable.
 
 ### `src/link.cpp` — sealing, sending and reading Self packets
 
@@ -255,8 +286,8 @@ Constants:
 #### `Cipher`, `kCiphers`, `cipher_named(name)` (private)
 The six ciphers and their key sizes: `chacha20_poly1305` 32, `aes_256_gcm` 32, `aes_128_gcm` 16, `aria_256_gcm` 32, `aes_256_gcm_siv` 32, `aes_128_gcm_siv` 16. Mbed TLS does the first four; AES-GCM-SIV is `siv.cpp`. `cipher_named` returns the entry or `nullptr`.
 
-#### `from_hex(text)`, `put_u32(out, value)`, `get_u32(bytes, at)`, `now_ms()`, `bytes_of(text)` (private)
-`from_hex` decodes hex text to raw bytes (`nullopt` for odd length or a bad digit). `put_u32` / `get_u32` write and read 4 bytes big endian (`get_u32` does not check the length; callers check first). `now_ms` is milliseconds on the steady clock. `bytes_of` casts a string to `const unsigned char *`.
+#### `from_hex(text)`, `put_u32(out, value)`, `get_u32(bytes, at)`, `bytes_of(text)` (private)
+`from_hex` decodes hex text to raw bytes (`nullopt` for odd length or a bad digit). `put_u32` / `get_u32` write and read 4 bytes big endian (`get_u32` does not check the length; callers check first). `bytes_of` casts a string to `const unsigned char *`.
 
 #### `link::supported(cipher)`
 True if the cipher name is in `kCiphers`. Caller: the connection chooser in `client.cpp`.
@@ -276,8 +307,8 @@ SIV: `siv::seal`. Others: under a mutex it encrypts and makes a 16 byte tag; `ou
 #### `Sealer::open(nonce, header, sealed, tag, out)`
 SIV: `siv::open`. Others: under the mutex, decrypts and checks the tag. True only when the tag is right. (On failure `out` has been resized and may hold unspecified bytes; the caller ignores it.)
 
-#### `Link::Link(udp, session, timeout_ms)`
-Stores them, makes both sealers with the session's cipher and key (so each side keeps its own state), sets `last_used_` to now. No socket yet.
+#### `Link::Link(udp, session, timeout_ms, stop)`
+Stores them, makes both sealers with the session's cipher and key (so each side keeps its own state). `stop` ends the waits of its sockets. No socket yet.
 
 #### `Link::~Link()`
 Calls `close()`.
@@ -295,7 +326,10 @@ Stores the two callbacks and starts the reader thread (`read`). Call once after 
 True if `kHeaderSize + kMessageHead + size + kTagSize` is at most 1400 (UDP) or 16384 (TCP). So a UDP body can be at most 1400 - 46 = 1354 bytes. `Client::send` asks it (through `Road::fits`) before it sends a call over a road.
 
 #### `Link::stale()`
-True if nothing was sent or received for more than 4 minutes. `Client` checks it before reusing a link (see `client.cpp` near the `dynamic_pointer_cast<link::Link>`).
+True if nothing was sent or received for more than 4 minutes, or when nothing at all was heard while a call waited its whole time (`Road::stale`). `Client::road_of` doesn't give such a road to a new call.
+
+#### `Link::answers(wait_ms)`
+Asks the server for a sign of life: a call `ping` that no module has. Any answer will do, also a refusal.
 
 #### `Link::call(method, params, token, error)`
 Makes the JSON `{"method","params"}` (params replaced by `{}` if it is not an object) plus `"token"` when not empty, sends it with `request` and parses the answer. The answer is whatever HTTP would say (an object like `{"status","body",...}`). `server_error` when it is not a JSON object. Same shape as the other roads.
@@ -303,26 +337,26 @@ Makes the JSON `{"method","params"}` (params replaced by `{}` if it is not an ob
 #### `Link::seal(id, body, kind)` (private)
 Increments the atomic `counter_` (every packet counts up; the server refuses a counter it saw before, so a resend is sealed again with a new counter). Builds the header (version, session id, counter), the nonce (4 zero bytes + the 8 counter bytes), the message (kind, id, body), seals it, returns header + sealed (the tag included). Returns an empty string when sealing fails.
 
-#### `Link::write(packet)` (private)
-False when the packet is empty or the link is not alive. Under `write_mutex_` it records `last_used_` and sends: UDP as one datagram, TCP as a 4 byte length plus the packet. True when the send did not fail.
+#### `Link::write(packet, end, offered)` (private)
+Under `write_mutex_`: false when the packet is empty or the link is not alive. It notes the use and sends: UDP as one datagram, TCP as a 4 byte length plus the packet through the `Outbox`, which never waits. `end` gets the place where the packet stops in the stream of TCP, `offered` is for what may be left out while the network takes nothing. False when the link broke.
 
-#### `Link::request(body, error)`
-Sends a body and waits for the body of its answer. `too_large` if it does not fit. Takes a new id, makes an empty slot in `replies_`, sends. Then waits on `answered_` until the reply, the link dying or the deadline (`timeout_ms_`). On UDP it wakes every 250 ms and sends the same body again (freshly sealed); the server answers the same id once more without running it again. At the end it removes the slot. No reply: `error` is `timeout` if sent and still alive, else `network_error`; and a UDP road that was silent until the deadline is marked not alive ("a NAT that forgot it or a server that forgot the session"). Callers: `Link::call`, `Room::say` (rooms.cpp, part 4).
+#### `Link::request(body, error, wait_ms)`
+Sends a body and waits for the body of its answer, `wait_ms` or the usual time when it is 0. `too_large` if it does not fit. Takes a new id, makes an empty slot in `replies_`, sends. Then waits on `answered_` until the reply, the link dying or the deadline. On UDP it wakes every 250 ms and sends the same body again (freshly sealed); the server answers the same id once more without running it again. At the end it removes the slot. No reply: `timeout` when the link is still alive, and if nothing at all was heard meanwhile the link counts as gone (`silent_`: a NAT or a server that forgot it). When the link ended: `connection_lost` if the call had left, `network_error` if it never left whole. Callers: `Link::call`, `Link::answers`, `Room::say` (rooms.cpp, part 4).
 
 #### `Link::post(body)`
-Sends without waiting (UDP may lose it). False if it does not fit or the write fails. Used by `Room::post` for inputs and acks.
+Sends what the next one makes old, without waiting. UDP may lose it; on TCP only the newest wait while the network takes nothing. False if it does not fit or the link broke. Used by `Room::post` for inputs, moves, pongs and acks.
 
 #### `Link::shutdown()`
 Sets `stopping_` and clears `alive_`, wakes waiters. Does not wait for the reader, so it is safe from the reader's own thread. It does not close sockets.
 
 #### `Link::close()`
-Calls `shutdown`, then joins the reader thread (or detaches it when called from the reader itself), then closes both sockets. Safe to call twice.
+Calls `shutdown`, then joins the reader thread (or detaches it when called from the reader itself), then gives what TCP still has to send a moment and closes both sockets. Safe to call twice.
 
 #### `Link::read()` (private, the reader thread)
-UDP: `Datagram::receive` with a 200 ms time into a 64 KiB buffer, each packet goes to `take`; `kFailed` or `kClosed` ends the loop. TCP: `readable(200)`, one `receive`, append to a buffer, then cut frames: a 4 byte size (bigger than `kMaxIncoming` ends the link as lost), wait for the whole frame, `take`. An exception from `take` or from the callback drops that packet only. After the loop: `alive_` is cleared; waiters are woken; if the link was alive and was not told to stop, `lost_` is called. A link closed by the client is not reported lost.
+UDP: `Datagram::receive` with a 200 ms time into a 64 KiB buffer, each packet goes to `take`; `kFailed` or `kClosed` ends the loop, and so does a call that heard nothing in its whole time: nothing else says that a road of UDP is gone. TCP: `ready(200)`, also for room to write while the `Outbox` has something; it sends that on, and a network that takes nothing for a whole `timeout_ms_` ends the link. Then one `receive`, append to a buffer, cut frames: a 4 byte size (bigger than `kMaxIncoming` ends the link as lost), wait for the whole frame, `take`. An exception from `take` or from the callback drops that packet only. After the loop: `alive_` is cleared; waiters are woken; if the link was alive and was not told to stop, `lost_` is called. A link closed by the client is not reported lost.
 
 #### `Link::take(packet)` (private)
-Silently drops a packet that is too short or has the wrong version byte, or whose tag fails (anyone can send a UDP packet). The nonce is `kFromServer` + 3 zero bytes + the 8 counter bytes of the header. After that it updates `last_used_`. Kind `kPush`: calls `push_` with the body. Kind `kProbe`: answers at once with the same body as `kProbeBack` (id 0) so the server can verify a new address after the device changed network (Wi-Fi to mobile). Kind `kResponse`: finds the waiting slot by id, stores the body and wakes waiters; an unknown id is ignored. Other kinds are ignored. The counter of an opened packet goes through `Window::take` first, a packet that came before is dropped like one with a wrong tag.
+Silently drops a packet that is too short or has the wrong version byte, or whose tag fails (anyone can send a UDP packet). The nonce is `kFromServer` + 3 zero bytes + the 8 counter bytes of the header. After that it updates `used_`. Kind `kPush`: calls `push_` with the body. Kind `kProbe`: answers at once with the same body as `kProbeBack` (id 0) so the server can verify a new address after the device changed network (Wi-Fi to mobile). Kind `kResponse`: finds the waiting slot by id, stores the body and wakes waiters; an unknown id is ignored. Other kinds are ignored. The counter of an opened packet goes through `Window::take` first, a packet that came before is dropped like one with a wrong tag.
 
 ### `src/pico.hpp` — picotls glue interface
 
@@ -406,7 +440,7 @@ Sets the name prefix `ansekai_mlkem`, `MLK_CONFIG_MULTILEVEL_BUILD` (all levels 
 | `kMaxBody` (http) | 64 MiB | Biggest answer held in memory |
 | Read chunk (http) | 16 KiB | Bytes read per `more` |
 | Stream chunk (http) | 64 KiB | Bytes of a `Source` sent per step |
-| Pool retries | 2 attempts | Only for a reused connection that gave nothing |
+| Pool retries | 2 attempts | Only for a reused connection that gave nothing, and a request that may go twice or never left whole |
 | `net::kTimeout`, `kClosed`, `kFailed` | -1, -2, -3 | Special read/write results |
 | Default ports | 443 / 80 | https / http when the URL has none |
 | `kKeySize` (kem) | 32 bytes | Link key from HKDF |
@@ -422,6 +456,10 @@ Sets the name prefix `ansekai_mlkem`, `MLK_CONFIG_MULTILEVEL_BUILD` (all levels 
 | `kResendMs` | 250 ms | UDP request resend interval |
 | `kListenMs` | 200 ms | Reader wake-up |
 | `kStale` | 4 minutes | `Link::stale` threshold |
+| `kRested` (http) | 40 s | A connection quiet for longer isn't given a request that can't go twice |
+| `kLookMs` (net) | 50 ms | How often a wait looks whether it should stop |
+| `kMaxOffered` (net) | 32 | Inputs that wait while the network takes nothing |
+| `kFinishMs` (net) | 500 ms | What a closing connection waits for what it still has to send |
 | Link ciphers | 6 | chacha20_poly1305, aes_256_gcm, aes_128_gcm, aria_256_gcm, aes_256_gcm_siv, aes_128_gcm_siv |
 
 ## Things that bite
@@ -429,12 +467,12 @@ Sets the name prefix `ansekai_mlkem`, `MLK_CONFIG_MULTILEVEL_BUILD` (all levels 
 - A `Pool` is for one thread. `Realtime` and each worker thread make their own.
 - The pool key is `Url::text()`. Two URLs with the same host and port but a different `base` are two connections.
 - Error answers (not 2xx) never go to a `sink`; they stay in `Response::body`, so a failed download does not write garbage into the file.
-- A call is not retried on a fresh connection, and not after a timeout, because the server may have run it. Only an old, reused connection that returned nothing is retried.
+- A request that left whole is only sent again when it may go twice (`Request::twice` or GET), a server may have run it. One that never left whole may always go again, `left()` tells them apart.
 - `Content-Length` with no sink is limited to 64 MiB; the chunked limit is also 64 MiB; the "until close" case checks the limit only between reads.
-- `Socket::send` loops until everything is written; it blocks if the socket is blocked (the sockets are in blocking mode after `connect`).
+- Sockets never block. `Socket::send` waits with an end and belongs to the threads of the client; a call that may come from the thread of the game goes through an `Outbox`, which never waits.
 - `Datagram::receive` turns a receive error into `kTimeout`, so a dead UDP road is only found by the missing replies in `Link::request`.
 - UDP `Link::request` resends the same body with a new counter every 250 ms; the server must answer the same id again without running the call twice (that is the server's job).
-- A UDP request that times out marks the link not alive; the client must open a new link.
+- A UDP request that times out while nothing at all was heard ends the link; the client must open a new link.
 - `Link::close` must not be called from the reader thread's callbacks in a way that waits for itself: it detaches in that case. Use `shutdown` from there.
 - A packet that fails its tag is dropped silently, so a wrong key looks like a timeout.
 - Counters: `counter_` rises on every sealed packet, including resends; do not reuse a counter or a nonce.

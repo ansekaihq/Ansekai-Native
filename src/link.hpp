@@ -88,7 +88,7 @@ namespace ansekai::link
         using Push = std::function<void(const std::string &body)>; // JSON text, or a packet of a room when it starts with a byte from 0x80
         using Lost = std::function<void()>;
 
-        Link(bool udp, Session session, int timeout_ms);
+        Link(bool udp, Session session, int timeout_ms, const net::Stop *stop = nullptr);
 
         // Destructor
         ~Link();
@@ -105,30 +105,33 @@ namespace ansekai::link
         bool alive() const override;
         std::optional<nlohmann::json> call(const std::string &method, const nlohmann::json &params, const std::string &token, std::string &error) override;
         bool fits(std::size_t size) const override;
+        bool answers(int wait_ms) override;
         void close() override;
 
-        // Send any body and wait for the body of its answer, UDP sends it again until the answer comes
-        std::optional<std::string> request(const std::string &body, std::string &error);
+        // Send any body and wait for the body of its answer, UDP sends it again until the answer comes, 0 waits the usual time
+        std::optional<std::string> request(const std::string &body, std::string &error, int wait_ms = 0);
 
-        // Send a body without waiting for anything, UDP may lose it
+        // Send a body the next one makes old, without waiting for anything: UDP may lose it, on TCP only the newest wait while the network takes nothing
         bool post(const std::string &body);
 
         // Stop without waiting for the reader, safe from its own thread
-        void shutdown();
+        void shutdown() override;
 
         // The server forgets a session that stayed quiet for five minutes
-        bool stale() const;
+        bool stale() const override;
 
     private:
         std::string seal(uint32_t id, const std::string &body, unsigned char kind = 1); // A request unless it says otherwise
-        bool write(const std::string &packet);
+        bool write(const std::string &packet, uint64_t *end = nullptr, bool offered = false);
         void read();
         void take(const std::string &packet);
 
         bool udp_;
         Session session_;
         int timeout_ms_;
+        const net::Stop *stop_;
         net::Socket tcp_;
+        net::Outbox outbox_; // Of TCP, a thread that sends never waits for the network
         net::Datagram datagram_;
         Sealer sending_;
         Sealer receiving_;
@@ -136,7 +139,7 @@ namespace ansekai::link
         std::atomic<uint64_t> counter_{0};
         std::atomic<bool> alive_{false};
         std::atomic<bool> stopping_{false};
-        std::atomic<int64_t> last_used_;
+        net::Quiet used_; // Heard or sent
         std::mutex write_mutex_;
         std::thread reader_;
         Push push_;

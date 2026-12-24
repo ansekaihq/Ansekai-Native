@@ -8,7 +8,7 @@ This part holds the files around the library, not the library itself:
 
 - `CMakeLists.txt` and `cmake/no_check.cmake`: how the SDK and all its third-party libraries are built.
 - `examples/*.c`: seven small programs (smoke, rooms, live, links, files, sync, dns). They are examples of the C API, but their real job is to be driven by the end-to-end tests of the backend (`Ansekai/backend/tests/e2e/native.py`) against a real running server. Each prints `ok` and returns 0, or prints `FAILED <step>` and returns 1 (usage error returns 2).
-- `tests/*`: small test programs that need no server or that reach inside the library: `timeline.c`, `siv.cpp`, `storage.cpp`, `tls_group.cpp`, `wire.cpp`, `http.cpp`, `roads.cpp` and `client.cpp` (with their own small server in `server.cpp`), and `netfault.c` (a fault-injection library loaded with `LD_PRELOAD`).
+- `tests/*`: small test programs that need no server or that reach inside the library: `timeline.c`, `siv.cpp`, `storage.cpp`, `tls_group.cpp`, `wire.cpp`, `http.cpp`, `roads.cpp`, `client.cpp` and `calls.cpp` (with their own small server in `server.cpp`), and `netfault.c` (a fault-injection library loaded with `LD_PRELOAD`).
 
 ## How it works from start to finish
 
@@ -428,16 +428,18 @@ Not a program: a small server on 127.0.0.1 that a test tells what to say, right 
 - `Server(talk, certificate, old)`: listens on a free port, each connection runs `talk` on its own thread. Plain without a certificate, TLS with one, `old` stops at TLS 1.2. `port()`, `connections()`.
 - `Connection`: `write(bytes)`, `read()`, `read(size)` and `request()` (a head with its body).
 - `answers(reply)`: a `talk` that answers every request with the `{status, body}` the function gives for its path.
+- `upgrade(request)`, `server_frame(opcode, text)`, `client_frame(connection)`: the other side of a WebSocket.
 - `check(ok, what)`: prints `FAILED what` when not ok.
 
-### `tests/wire.cpp`, `tests/http.cpp`, `tests/roads.cpp`, `tests/client.cpp` — the library from inside
+### `tests/wire.cpp`, `tests/http.cpp`, `tests/roads.cpp`, `tests/client.cpp`, `tests/calls.cpp` — the library from inside
 
 They print `ok`, or the check that failed and return 1. No Ansekai server is needed.
 
 - `wire.cpp`: packets whose sizes go past their end or wrap around, lists without an end, JSON that nests too deep, fields of another type, texts that are not UTF-8, and which hosts count as this machine.
 - `http.cpp`: chunks of every size with and without a sink, headers without an end, what is an address and what is not, a header with a line end in it, and `timeout_ms` of one request.
-- `roads.cpp`: `Window`, a TCP link that hears a packet sent again only once, a WebSocket (plain and TLS) that answers a ping while nothing else happens and one that came with the answer to the upgrade, and messages of the wrong shape or callbacks that throw between good ones.
+- `roads.cpp`: `Window`, a TCP link that hears a packet sent again only once, a WebSocket (plain and TLS) that answers a ping while nothing else happens and one that came with the answer to the upgrade, and messages of the wrong shape or callbacks that throw between good ones. And both kinds of road over TCP that answer when they are asked for a sign of life, or don't.
 - `client.cpp`: which server a whole `Client` goes to: the home of a first start, a new home, a home kept while the given address is down, one of another address, a 421, a home that went away (it waits 10 seconds for that), plain HTTP named by an https server for a home, a room and a region; the certificate of a client; servers known for the hybrid; answers of every wrong shape.
+- `calls.cpp`: what a whole `Client` does when a connection breaks, falls silent or is taken over: a write goes once over HTTP and a WebSocket and a read goes on, a call on the road that was left gets its answer, a file that left whole goes once, a callback that destroys its client, an upload the game stopped, inputs to a server that reads nothing, a client that ends in the middle of an upload or a wait, a sign in that a sign out overtook, a wait in line whose first answer got lost, and a change over UDP that nobody told of. `ONLY=name` runs one of them.
 
 ### `tests/tls_group.cpp` — which key exchange did a connection agree on
 

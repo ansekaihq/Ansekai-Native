@@ -21,7 +21,7 @@ using json = nlohmann::json;
 
 struct ansekai_client
 {
-    std::unique_ptr<Client> client;
+    std::shared_ptr<Client> client;
 };
 
 namespace
@@ -169,7 +169,7 @@ ansekai_client *ansekai_create(const ansekai_options *options)
             settings.sdk = options->sdk;
         }
 
-        auto client = std::make_unique<Client>(std::move(settings));
+        auto client = std::make_shared<Client>(std::move(settings));
 
         if (!client->problem().empty())
         {
@@ -186,7 +186,11 @@ ansekai_client *ansekai_create(const ansekai_options *options)
 
 void ansekai_destroy(ansekai_client *client)
 {
-    delete client;
+    if (client)
+    {
+        client->client->close();
+        delete client;
+    }
 }
 
 int ansekai_poll(ansekai_client *client)
@@ -196,9 +200,12 @@ int ansekai_poll(ansekai_client *client)
         return 0;
     }
 
+    // A callback may destroy the client it came from, it ends when this lets go of it
+    std::shared_ptr<Client> running = client->client;
+
     try
     {
-        return client->client->poll();
+        return running->poll();
     }
     catch (...)
     {

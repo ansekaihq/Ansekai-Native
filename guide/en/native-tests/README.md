@@ -8,7 +8,7 @@ This module is **not the library**. It is everything around the library that bui
 
 - `CMakeLists.txt` and `cmake/no_check.cmake`: build the SDK and all third-party libraries.
 - `examples/*.c`: seven small C programs (smoke, rooms, live, links, files, sync, dns). They show the C API, but their real job is to be run by the backend end-to-end tests against a real server.
-- `tests/*`: small test programs that need no server or that reach inside the library (`timeline.c`, `siv.cpp`, `storage.cpp`, `tls_group.cpp`, and `wire.cpp`, `http.cpp`, `roads.cpp`, `client.cpp` with their server in `server.cpp`) and `netfault.c`, a fault-injection library loaded with `LD_PRELOAD`.
+- `tests/*`: small test programs that need no server or that reach inside the library (`timeline.c`, `siv.cpp`, `storage.cpp`, `tls_group.cpp`, and `wire.cpp`, `http.cpp`, `roads.cpp`, `client.cpp`, `calls.cpp` with their server in `server.cpp`) and `netfault.c`, a fault-injection library loaded with `LD_PRELOAD`.
 
 Words used here, in short:
 
@@ -56,8 +56,8 @@ All links go to [part-1.md](part-1.md).
 | `examples/sync.c` | synced objects and anti-cheat correction | [part-1](part-1.md#examplessyncc--synced-objects-anti-cheat-correction) |
 | `tests/netfault.c` | fault injection (`getaddrinfo`, `connect`, `recv`) | [part-1](part-1.md#testsnetfaultc--fault-injection-with-ld_preload) |
 | `tests/siv.cpp` | AES-GCM-SIV against known vectors | [part-1](part-1.md#testssivcpp--aes-gcm-siv-against-known-vectors) |
-| `tests/server.hpp`, `tests/server.cpp` | the small server of the four tests below | [part-1](part-1.md#testsserverhpp-and-testsservercpp--the-server-of-the-inside-tests) |
-| `tests/wire.cpp`, `tests/http.cpp`, `tests/roads.cpp`, `tests/client.cpp` | the library from inside: packets and JSON, HTTP, link and WebSocket, the whole client | [part-1](part-1.md#testswirecpp-testshttpcpp-testsroadscpp-testsclientcpp--the-library-from-inside) |
+| `tests/server.hpp`, `tests/server.cpp` | the small server of the five tests below | [part-1](part-1.md#testsserverhpp-and-testsservercpp--the-server-of-the-inside-tests) |
+| `tests/wire.cpp`, `tests/http.cpp`, `tests/roads.cpp`, `tests/client.cpp`, `tests/calls.cpp` | the library from inside: packets and JSON, HTTP, link and WebSocket, the whole client, lost connections | [part-1](part-1.md#testswirecpp-testshttpcpp-testsroadscpp-testsclientcpp-testscallscpp--the-library-from-inside) |
 | `tests/storage.cpp` | permissions of the session file | [part-1](part-1.md#testsstoragecpp--permissions-of-the-session-file) |
 | `tests/timeline.c` | interpolation timeline of the C API | [part-1](part-1.md#teststimelinec--the-timeline-of-the-c-api) |
 | `tests/tls_group.cpp` | which key exchange a TLS or QUIC connection agreed on | [part-1](part-1.md#teststls_groupcpp--which-key-exchange-did-a-connection-agree-on) |

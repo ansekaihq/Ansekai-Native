@@ -5,9 +5,6 @@
 #include "server.hpp"
 #include "websocket.hpp"
 
-#include <mbedtls/base64.h>
-#include <mbedtls/sha1.h>
-
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -22,6 +19,9 @@ using ansekai::link::Link;
 using ansekai::link::Sealer;
 using ansekai::link::Window;
 using test::check;
+using test::client_frame;
+using test::server_frame;
+using test::upgrade;
 
 namespace
 {
@@ -50,8 +50,8 @@ namespace
                check(seen.take(UINT64_MAX) && !seen.take(UINT64_MAX) && seen.take(UINT64_MAX - 63), "the last counters");
     }
 
-    // A frame of the server on a TCP link
-    std::string frame(Sealer &sealer, const std::string &id, uint64_t counter, unsigned char kind, const std::string &body)
+    // A frame of the server on a TCP link, call is the number of the one it answers
+    std::string frame(Sealer &sealer, const std::string &id, uint64_t counter, unsigned char kind, const std::string &body, char call = 0)
     {
         std::string header = '\1' + id;
 
@@ -62,7 +62,7 @@ namespace
 
         std::string sealed;
 
-        sealer.seal(std::string("\1\0\0\0", 4) + header.substr(17), header, std::string(1, static_cast<char>(kind)) + std::string(4, '\0') + body, sealed);
+        sealer.seal(std::string("\1\0\0\0", 4) + header.substr(17), header, std::string(1, static_cast<char>(kind)) + std::string(3, '\0') + call + body, sealed);
 
         std::string packet = header + sealed;
         std::string framed;
@@ -122,45 +122,6 @@ namespace
         return ok;
     }
 
-    // The whole frame a client sent, without its mask; the first byte is the opcode with the bit of the last part
-    std::string client_frame(test::Connection &connection)
-    {
-        std::string head = connection.read(std::size_t{2});
-
-        if (head.empty() || (head[1] & 0x80) == 0 || (head[1] & 0x7F) > 125)
-        {
-            return "";
-        }
-
-        std::string mask = connection.read(std::size_t{4});
-        std::string text = (head[1] & 0x7F) == 0 ? "" : connection.read(static_cast<std::size_t>(head[1] & 0x7F));
-
-        for (std::size_t index = 0; index < text.size(); index++)
-        {
-            text[index] = static_cast<char>(text[index] ^ mask[index % 4]);
-        }
-
-        return head[0] + text;
-    }
-
-    std::string server_frame(unsigned char opcode, const std::string &text)
-    {
-        return std::string(1, static_cast<char>(0x80 | opcode)) + static_cast<char>(text.size()) + text;
-    }
-
-    std::string upgrade(const std::string &request)
-    {
-        std::string key = request.substr(request.find("Sec-WebSocket-Key: ") + 19, 24) + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
-        unsigned char digest[20];
-        unsigned char proof[64];
-        std::size_t size = 0;
-
-        mbedtls_sha1(reinterpret_cast<const unsigned char *>(key.data()), key.size(), digest);
-        mbedtls_base64_encode(proof, sizeof(proof), &size, digest, sizeof(digest));
-
-        return "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " + std::string(reinterpret_cast<const char *>(proof), size) + "\r\n\r\n";
-    }
-
     // The same over TLS, where bytes can wait inside the session after the socket has nothing to show
     bool websocket(const test::Certificate *certificate)
     {
@@ -208,13 +169,67 @@ namespace
                check(idle == "\x8A" "are you there", "a ping while nothing else happens is answered with its own text" + where) &&
                check(call.substr(0, 1) == "\x81" && call.find("data.get") != std::string::npos, "the call" + where);
     }
+
+    // A road that nobody answers on says so in time, for both kinds of road over TCP
+    bool signs()
+    {
+        const std::string id(16, '\x21');
+        const std::string key(32, '\x42');
+        Sealer sealer("chacha20_poly1305", key);
+        std::atomic<bool> quit{false};
+        std::atomic<bool> speak{true};
+        std::atomic<int> asked{0};
+        test::Server sockets([&](test::Connection &connection) {
+            connection.write(upgrade(connection.request()));
+
+            for (std::string frame = client_frame(connection); !frame.empty(); frame = client_frame(connection))
+            {
+                asked += frame[0] == '\x89';
+
+                if (speak && frame[0] == '\x89')
+                {
+                    connection.write(server_frame(0xA, frame.substr(1)));
+                }
+            }
+        });
+        test::Server links([&](test::Connection &connection) {
+            // Only whether something came counts here, the answer names the first call of the link
+            std::string size = connection.read(std::size_t{4});
+
+            connection.read(static_cast<std::size_t>(static_cast<unsigned char>(size[2]) << 8 | static_cast<unsigned char>(size[3])));
+            connection.write(frame(sealer, id, 1, 2, "{\"status\":404}", 1));
+            until([&] { return quit.load(); });
+        });
+        ansekai::tls::Config tls("", false, 3000);
+        ansekai::ws::Socket socket(tls, 3000);
+        Link road(false, {id, key, "chacha20_poly1305", links.port(), 0}, 3000);
+        std::string error;
+
+        if (!check(socket.open(*ansekai::http::Url::parse("http://127.0.0.1:" + std::to_string(sockets.port())), "/api/socket", error) && road.open("127.0.0.1", error), "the roads open"))
+        {
+            return false;
+        }
+
+        socket.listen([](const std::string &) {}, [] {});
+        road.listen([](const std::string &) {}, [] {});
+
+        bool ok = check(socket.answers(2000) && asked == 1, "a WebSocket that is there answers a ping") && check(road.answers(2000), "a link that is there answers");
+        auto began = std::chrono::steady_clock::now();
+
+        speak = false;
+        ok = ok && check(!socket.answers(300) && !road.answers(300), "a road where nobody answers") && check(road.stale() && road.alive(), "new calls leave a road that kept silent") &&
+             check(std::chrono::steady_clock::now() - began < std::chrono::milliseconds(1500), "the wait for a sign of life has an end");
+        quit = true;
+        socket.close();
+        return ok;
+    }
 } // namespace
 
 int main()
 {
     test::Certificate certificate = test::make_certificate(true);
 
-    if (!window() || !link() || !websocket(nullptr) || !websocket(&certificate))
+    if (!window() || !link() || !websocket(nullptr) || !websocket(&certificate) || !signs())
     {
         return 1;
     }

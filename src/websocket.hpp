@@ -29,7 +29,7 @@ namespace ansekai::ws
         using Lost = std::function<void()>;                         // The connection ended without being closed
         using Bytes = std::function<void(const std::string &bytes)>; // A binary message, rooms speak their binary format in them
 
-        Socket(const tls::Config &tls, int timeout_ms);
+        Socket(const tls::Config &tls, int timeout_ms, const net::Stop *stop = nullptr);
 
         // Destructor
         ~Socket();
@@ -51,8 +51,16 @@ namespace ansekai::ws
         // Send any JSON message with an id of its own and wait for the reply that names it
         std::optional<nlohmann::json> request(nlohmann::json message, std::string &error);
 
-        // Send a message without waiting for anything, binary or text
-        bool send(const std::string &payload, bool binary);
+        // Send a message without waiting for anything, binary or text, end is where it stops in everything this socket sends
+        bool send(const std::string &payload, bool binary, uint64_t *end = nullptr);
+
+        // Send a message the next one makes old, like an input of a frame: while the network takes nothing only the newest of them wait
+        bool offer(const std::string &payload, bool binary);
+
+        // Did everything up to an end leave
+        bool left(uint64_t end);
+
+        bool answers(int wait_ms) override;
 
         bool alive() const override;
 
@@ -67,13 +75,12 @@ namespace ansekai::ws
         void close() override;
 
         // Say goodbye without waiting for the reader, safe from the thread of the socket itself, close() still frees it later
-        void shutdown();
+        void shutdown() override;
 
     private:
         std::optional<nlohmann::json> move_file(const FileMove &move, std::string &error);
         bool pump(int wait_ms);
-        bool write(int opcode, const std::string &payload);
-        bool send_bytes(const std::string &bytes);
+        bool write(int opcode, const std::string &payload, uint64_t *end = nullptr, bool offered = false);
         void read();
         bool hear();
         bool frames();
@@ -82,9 +89,11 @@ namespace ansekai::ws
 
         const tls::Config &tls_;
         int timeout_ms_;
+        const net::Stop *stop_;
         net::Socket socket_;
         std::unique_ptr<tls::Session> session_;
-        std::mutex io_; // TLS can't read and write from two threads at once
+        net::Outbox outbox_; // A thread that sends never waits for the network, what it takes later the reader sends on
+        std::mutex io_;      // TLS can't read and write from two threads at once, held only for what doesn't wait
         std::atomic<bool> alive_{false};
         std::atomic<bool> stopping_{false};
         std::thread reader_;
@@ -102,5 +111,6 @@ namespace ansekai::ws
         std::condition_variable answered_;
         std::map<uint64_t, std::optional<nlohmann::json>> replies_;
         uint64_t next_id_ = 1;
+        uint64_t pongs_ = 0;
     };
 } // namespace ansekai::ws

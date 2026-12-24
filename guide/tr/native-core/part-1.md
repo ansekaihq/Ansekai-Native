@@ -25,7 +25,7 @@ ansekai_destroy
 2. Her çağrı (`ansekai_call`, `ansekai_login`, `ansekai_upload`...) `capi.cpp` içindeki bir yardımcıdan geçer. Yardımcı argümanları kontrol eder, bir JSON nesnesi kurar, C callback'ini bir C++ callback'ine sarar (`adapt`) ve ilgili `Client` metodunu çağırır. Dönen `0` her zaman "başlatılamadı, callback hiç çalışmayacak" demektir.
 3. Oyun daha sonra her karede `ansekai_poll` çağırır. Bu, biten callback'leri çalıştırır.
 4. Gerçek zamanlı değişiklikler, oda olayları ve oturum değişiklikleri de `ansekai_poll` ile gelir.
-5. `ansekai_destroy` client'ı siler.
+5. `ansekai_destroy` client'ı bitirir, onu bir callback de çağırabilir.
 
 Tel protokolü (aşağıda, "Tel protokolü" bölümünde özetlenmiştir) SDK thread'lerinin gerçekte ne gönderdiğini anlatır.
 
@@ -197,13 +197,14 @@ Tek başlık, saf C, C++'tan include etmek güvenli (`extern "C"` içerir). Aşa
 Dışa aktarılan fonksiyonları işaretler. `ANSEKAI_SHARED` tanımlıyken: Windows'ta derlenirken (`ANSEKAI_BUILDING`) `__declspec(dllexport)`, kullanıcılar için `dllimport`; diğer yerlerde `visibility("default")`. `ANSEKAI_SHARED` olmadan boştur (statik kütüphane). Derleme ayrıca sembolleri sınırlamak için `exports.map` kullanır.
 
 #### `ansekai_client` (opak struct)
-Tek bir istemcinin tutamacı (handle). Oyun yalnızca bir işaretçi tutar. `capi.cpp` içinde `std::unique_ptr<Client>` etrafında bir sarmalayıcı olarak tanımlıdır.
+Tek bir client'ın tutamacı. Oyun yalnızca bir işaretçi tutar. `capi.cpp` içinde `std::shared_ptr<Client>` etrafında bir sarmalayıcı olarak tanımlıdır.
 
 #### `ansekai_options` (struct)
 Bir istemcinin başlangıçta aldığı şey. Alanlar: `size` (init tarafından ayarlanır, sürümleme için kullanılır), `url` (`https://ansekai.dev` gibi sunucu adresi), `game_key`, `storage_path` (oturum ve home için bir dosya; NULL bunları bellekte tutar), `timeout_ms` (tek bir çağrı, varsayılan 10000), `threads` (aynı anda ağda bekleyebilecek çağrılar, varsayılan 3), `ca_pem` (PEM biçiminde ek güvenilen kökler), `insecure_tls` (1, sertifika denetimini yalnızca localhost, 127.x adresleri ve ::1 için atlar; diğer ana makineler her zaman denetlenir), `sdk` (bu SDK'yı saran bir motor plugin'inin adı, örneğin "godot"; oyunda kapalıyken sunucu bunu reddeder; NULL "native" demektir). Sonradan eklenen alanlar varsayılanlarını korusun diye `ansekai_options_init`'ten sonra doldurulur.
 
 #### `ansekai_result` (struct)
 Bir çağrının nasıl bittiği. `request` (çağrının döndürdüğü kimlik), `status` (HTTP durumu, cevap yoksa 0), `error` (kod ya da başarıda NULL), `retry_after` (saniye, "rate_limited" ile), `body` (JSON, yoksa "null"), `protocol` (modülün istediği bağlantı; mevcut olan doğruysa boş), `body_size` (body içindeki bayt sayısı; belleğe okunan bir dosya sıfır içerebilir, bu yüzden strlen değil bunu kullan). Metinler callback dönene kadar yaşar; gerekeni kopyala.
+Cevap yoksa `status` 0'dır ve kod çağrının nereye kadar geldiğini söyler: `network_error` onu hiçbir sunucunun çalıştırmadığı, `connection_lost` çağrının gittiği ve cevaptan önce bağlantının koptuğu, `timeout` cevabın zamanında gelmediği anlamına gelir. Son ikisinden sonra sunucu çağrıyı çalıştırmış olabilir, bu yüzden oyun bir yazmayı tekrarlamadan önce orada ne olduğunu okur.
 
 #### `ansekai_callback` (typedef)
 `void (*)(void *user, const ansekai_result *result)`. `user`, oyunun çağrıyla birlikte verdiği işaretçidir.
@@ -218,7 +219,7 @@ Options'ı sıfırlar ve varsayılanları ayarlar.
 Bir oyun için istemci oluşturur; url ya da anahtar eksikse NULL. Kayıtlı bir oturum hemen okunur.
 
 #### `ansekai_destroy`
-İstemciyi durdurur. Bekleyen çağrılar callback'siz düşürülür; zaten ağda olan biri önce biter, en çok `timeout_ms` kadar.
+Client'ı durdurur. Bekleyen çağrılar callback'siz düşer, yüklemeler, indirmeler ve sırada beklemeler hemen durur, ağdaki bir çağrının bitmek için 3 saniyesi vardır (`timeout_ms` daha azsa o kadar). Bir callback içinden çağrılabilir: ondan sonra başka callback çalışmaz.
 
 #### `ansekai_poll`
 Biten çağrıların callback'lerini çağıran thread'de çalıştırır. Kaç tanesinin çalıştığını döndürür. Callback'lerin çalıştığı tek yer burasıdır.
@@ -333,7 +334,7 @@ Oturum açmış oyuncunun JSON'unu (sunucuya sormadan) bir tampona yazar. Kapan�
 Her fonksiyon ince bir sarmalayıcıdır: işaretçileri kontrol eder, metinleri ve JSON'u dönüştürür, `Client`'ı çağırır, her istisnayı (exception) yakalar (bir C++ istisnası asla C'ye geçmemelidir) ve 0 / NULL / hiçbir şey döndürür. Dosya `client.hpp` ve `timeline.hpp` dosyalarını include eder.
 
 #### `ansekai_client` (struct tanımı)
-`std::unique_ptr<Client> client` tutar. Struct'ı silmek client'ı yok eder.
+`std::shared_ptr<Client> client` tutar. `ansekai_poll` çalıştığı sürece bir kopya alır; böylece client'ı yok eden bir callback bu struct'ı hemen, `Client`'ı ise poll bitince serbest bırakır.
 
 #### `has` (iki şablon, anonim bir namespace içinde)
 Özel. Options struct'ının bir alanının oyunun doldurduğu `size` içinde kalıp kalmadığını söyler. Bu sürüm numarası hilesidir: daha eski, daha küçük bir struct ile derlenmiş eski bir oyun yalnızca bildiği alanları ayarlar; yeni alanlar okunmaz, bu yüzden varsayılanlarını korurlar. Biri `ansekai_sync_options` için, biri `ansekai_options` için iki aşırı yükleme (overload) vardır. Hesap: alanın sonu = offset + sizeof(Field), `options->size` ile karşılaştırılır.
@@ -360,10 +361,10 @@ NULL'ı yok sayar. `memset` ile sıfırlar, `size = sizeof(*options)`, `timeout_
 NULL'ı ve `storage_path` offset'inden küçük bir struct'ı reddeder (yani en azından `size`, `url` ve `game_key` bulunmalıdır). Her alanı yalnızca `has(...)` oyunun onu bildiğini söylüyorsa kopyalar; `timeout_ms` ve `threads` yalnızca 0'ın üzerindeyse kullanılır; `sdk` yalnızca boş değilse. `ansekai::Options` ve `Client` kurar. `client->problem()` boş değilse (`Client` kurucusu bunu `invalid_url`, `invalid_key` ya da TLS kurulum hatasına ayarlar) NULL döndürür ve client serbest bırakılır. Herhangi bir istisna NULL verir. Motor sarmalayıcıları ve `examples/` içindeki her örnek tarafından çağrılır.
 
 #### `ansekai_destroy`
-`delete client` (NULL sorun değil). `Client` yıkıcısı (destructor) uçuştaki çağrıları bekler (en çok `timeout_ms`) ve kuyruktakileri düşürür.
+Önce `Client::close()`, böylece artık callback çalışmaz, sonra `delete client` (NULL sorun değil). `Client` son tutanıyla birlikte gider: burada, ya da bunun içinden çağrıldığı `ansekai_poll` biterken.
 
 #### `ansekai_poll`
-try/catch içinde `Client::poll()` çağırır; çalışan callback sayısını döndürür. Not: oyun callback'lerinin fırlattığı istisnalar burada yutulur ve 0 verir.
+`Client`'ı paylaşılan işaretçinin bir kopyasıyla tutar ve `Client::poll()`'u try/catch içinde çağırır; çalışan callback sayısını döndürür. Oyunun bir callback'inin attığı istisna bu poll'u 0 ile bitirir, arkasındaki callback'ler bir sonrakinde çalışır.
 
 #### `ansekai_call`
 `params` değerini `json::parse(..., allow_exceptions = false)` ile ayrıştırır. NULL bir metodu, ayrıştırılamayan JSON'u ya da nesne olmayan bir JSON'u reddeder. `Session` rolünü metot adına göre seçer: `auth.register`, `auth.login`, `auth.guest`, `auth.google` `Start`; `auth.upgrade` `Upgrade`; `auth.logout` `End`; `auth.me` `Me`; geri kalan her şey `None`. Bu yüzden `auth.login` için genel bir çağrı da oturumu tıpkı `ansekai_login` gibi kaydeder. Sonra `start(...)`.
@@ -497,7 +498,8 @@ Create, count 0'ı reddeder ve istisnaları yakalar. Destroy siler. Push ve samp
 - `ansekai_call` oturum rolünü metot adına göre seçer. Oturumu değiştiren yeni bir auth benzeri metot oraya eklenmelidir, yoksa oturum kaydedilmez.
 - Hiçbir istisna C'ye geçemez. İşi istisna fırlatabilen her fonksiyon `guarded(otherwise, work)` ya da kendi try/catch'i içinde çalışır ve kalmamış bir client için ne veriyorsa onu verir.
 - NULL message ile `ansekai_room_send` JSON `null` gönderir (parsed, NULL'ı `null` sayar), reddedilmez.
-- Bir callback başka bir thread'de çalışırken `ansekai_destroy` çağırmak oyunun hatasıdır: poll ve destroy aynı thread'e aittir.
+- Bir callback başka bir thread'de çalışırken `ansekai_destroy` çağırmak oyunun hatasıdır: poll ve destroy aynı thread'e aittir. Callback'in içinden çağırmak sorun değildir, client poll ile birlikte biter.
+- `connection_lost` ve `timeout` hiçbir şey olmadığını söylemez. Onlardan sonra `data.increment`'i yeniden gönderen bir oyun iki kez ekleyebilir.
 - `ansekai_player` ve `ansekai_room_state` sıfır dahil gereken boyutu döndürür. `size`'dan büyük bir dönüş, metnin kesildiği anlamına gelir.
 - `ansekai_room_protocol` ve `ansekai_protocol` statik metin döndürür. `ansekai_protocol` bilinmeyeni "http"ye eşler, ama `ansekai_room_protocol` bilinmeyeni "websocket"e eşler.
 - `path`'e yapılan bir indirme ağ kopunca `path.part` ve `path.part.etag` dosyalarını bırakır. Devam (resume) istiyorsan onları silme.

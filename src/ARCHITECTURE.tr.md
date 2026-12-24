@@ -35,8 +35,9 @@ Normal çağrı:
 ansekai_login(cb) -> start -> Client::call -> jobs_ içinde Job -> istek numarası döner
 işçi: run -> locate (GET /api/network/home, bir kez) -> send
    bu modül için yol açık mı? evet -> over_road (ws / wt / tcp / udp)
-                              hayır -> over_http -> request -> exchange -> Pool::send
+                              hayır -> over_http -> exchange -> Pool::send
    exchange: 421 = home değişti, 503 busy = tekrar (kBusyTries), >=400 = hata
+   cevap yok: yalnızca hiç bütünüyle gitmediyse ya da kTwice içindeyse yeniden, yoksa connection_lost ya da timeout
    follow: ipucu başlıkları (x-ansekai-protocol, -lane, -browser, -files) -> şerit sonra açılır
    after: oturum değişimi (login, logout, expired) -> Storage + Realtime
    finish -> finished_ kuyruğu
@@ -57,7 +58,7 @@ Realtime: `subscribe` bir iş parçacığı başlatır; `connect`, her yol için
 
 ## Durum ve nerede durur
 
-- Bellek: `Client` alanları (jobs_, finished_, şeritler, oturum, home, `webtransport_blocked_`), `Realtime` (`seen_`, `revision_`, dinleyiciler), `Room` (replies_, durum, nesne başına `Timeline`, saat farkı), bağlantı havuzları. Client'lar arasında paylaşılan bir şey yok.
+- Bellek: `Client` alanları (jobs_, finished_, şeritler, oturum, home, `webtransport_blocked_`), `Realtime` (her birinin duyduklarıyla dinleyiciler, yol başına `known_`), `Room` (replies_, durum, nesne başına `Timeline`, saat farkı), bağlantı havuzları. Client'lar arasında paylaşılan bir şey yok.
 - Dosyalar: `Storage`, `home` (ait olduğu adresle), `session`, `content` ve `hybrid` (X25519MLKEM768 üzerinde anlaşmış sunucular) anahtarlı tek küçük JSON dosyası tutar. Her `set`te baştan yazılır: rastgele adlı ve 0600 modlu (Windows dışı) yeni bir dosya eskisinin yerini alır. İndirmeler devam için `path.part` ve `path.part.etag` bırakır.
 - Veritabanı: yok. Tüm veri sunucudadır. TLS biletleri `tls::Config` içinde bellekte durur.
 
@@ -67,16 +68,21 @@ Realtime: `subscribe` bir iş parçacığı başlatır; `connect`, her yol için
 - İşçi iş parçacıkları: `Options.threads` (varsayılan 3, 1..16 arası), her birinin kendi `http::Pool`u var (bir `Pool` tek iş parçacığı içindir). Bir maç bekleyişi bir işçiyi tutar.
 - `Realtime` iş parçacığı (`loop`), her `ws::Socket`, `wt::Transport` ve `link::Link` için bir okuyucu iş parçacığı.
 - Kilitler: `Client` içinde `lanes_mutex_` ve `state_`; `Realtime` kilidi; `ws::Socket` içinde `io_` (TLS iki iş parçacığından aynı anda okuyup yazamaz); `wt::Transport` içinde `state.mutex`; `Storage` içinde bir mutex; Mbed TLS kendi mutex'lerini kullanır (`mbedtls/threading_alt.h`).
+- Oyun iş parçacığı ağı asla beklemez: soketler bloklamaz, şimdi almadıkları bir `net::Outbox`'ta kalır ve okuyucu iş parçacığı göndermeyi sürdürür; biriken girdiler atılır, önce en eskisi.
+- Her bekleme bir `net::Stop` ile biter: dosyalar, açılan yollar ve realtime iş parçacığı client ile hemen durur, HTTP üzerindeki bir çağrının 3 saniyesi vardır.
+- Yerini başkasının aldığı bir yol emekliye ayrılır: üzerindeki çağrılar cevaplarını alır ve sonuncusu onu kapatır.
 - Kurallar: yolları `lanes_mutex_` ve `state_` DIŞINDA kapat; geri çağrıları ve dinleyicileri kilit altında kopyala, dışında çağır; ağı beklerken Realtime kilidini veya `io_`yu tutma; okuyucu geri çağrısından `close` değil `shutdown` çağır.
 
 ## Nasıl bozulur, nasıl toparlanır
 
 - Kötü URL, anahtar veya TLS kurulumu: `problem_` set edilir ve her çağrı 0 döner (geri çağrı gelmez).
-- `Result.status == 0` cevap gelmedi demektir; `network_error`, `timeout`, `aborted`, `certificate_error` gibi hatalar kod olarak gelir.
+- `Result.status == 0` cevap gelmedi demektir; `network_error`, `connection_lost`, `timeout`, `aborted`, `certificate_error` gibi hatalar kod olarak gelir.
+- Cevapsız bir çağrı: `network_error` hiç bütünüyle gitmedi, hiçbir sunucu çalıştırmadı. `connection_lost` ve `timeout` çalışmış olabilir. Kendiliğinden yalnızca ilk tür ve hiçbir şey değiştirmeyen çağrılar (`client.cpp` içindeki `kTwice`) yeniden gider, son baytı gitmiş bir yükleme asla.
+- 40 sn sessiz kalan bir yola, yazmadan önce yaşam belirtisi sorulur; o kadar sessiz kalan bir HTTP bağlantısına hiç yazma verilmez.
 - Home: verilen adrese her başlangıçta (home biliniyorsa en çok 3 sn beklenir) ve home cevap vermeyince yeniden sorulur, 10 sn'de en çok bir kez. Cevap gelmedikçe bilinen home kalır. Şu anki home'un 421'i onu değiştirir. 503 `busy` rastgele beklemeyle 3 kez denenir.
 - Başarısız TCP/UDP linki 60 sn denenmez (`kLinkRetry`); client tarayıcı kiplerine düşer. Başarısız WebTransport client'ın ömrü boyunca kapalı kalır.
 - Realtime 1 sn'den 30 sn'ye kadar geri çekilme ve rastgelelikle yeniden bağlanır, sonra `realtime.sync` ile kaçırdıklarını yakalar.
-- UDP isteği 250 ms'de bir yeniden gönderilir; zaman aşımı linki "canlı değil" yapar ve yeni link açılır.
+- UDP isteği 250 ms'de bir yeniden gönderilir; hiçbir şeyin duyulmadığı bir zaman aşımı linki bitirir ve yeni link açılır. Başka bir yoldaki aynı sessizlik yeni çağrıları ondan uzaklaştırır.
 - TLS 1.3 reddedilirse: kapat, TLS 1.2 (Mbed TLS) ile yeniden bağlan; hibrit ile bilinen bir sunucuda ise bağlantı `tls_error` ile biter.
 - Yanlış biçimli bir cevap ya da paket: çağrı `server_error` ile biter, itilen bir mesaj atlanır, `Realtime`'ın turu yeniden başlar. Hiçbir istisna SDK'nın bir iş parçacığından ya da bir C fonksiyonundan dışarı çıkmaz.
 - Devam eden indirme `.part` ve `.part.etag` kullanır.
@@ -104,7 +110,7 @@ Ayrıntı her bölümün "Settings, constants and limits" kısmındadır.
 
 ## Nasıl test edilir
 
-Testler `native-tests` modülündedir ([../tests/ARCHITECTURE.tr.md](../tests/ARCHITECTURE.tr.md)): `tests/siv.cpp` (SIV), `tests/storage.cpp` (Storage), `tests/timeline.c` (C API üstünden Timeline), `tests/tls_group.cpp` (anahtar değişim grubu), `tests/netfault.c` (DNS ve UDP kaybı hataları) ve `examples/` içindeki programlar; bunları `Ansekai/backend/tests/e2e/native.py` gerçek bir sunucuya karşı çalıştırır. `tests/wire.cpp`, `tests/http.cpp`, `tests/roads.cpp` (link ve WebSocket) ve `tests/client.cpp` (home'lar, katılma, sertifikalar, yanlış biçimli cevaplar) testlerin kendi küçük sunucusuna karşı çalışır.
+Testler `native-tests` modülündedir ([../tests/ARCHITECTURE.tr.md](../tests/ARCHITECTURE.tr.md)): `tests/siv.cpp` (SIV), `tests/storage.cpp` (Storage), `tests/timeline.c` (C API üstünden Timeline), `tests/tls_group.cpp` (anahtar değişim grubu), `tests/netfault.c` (DNS ve UDP kaybı hataları) ve `examples/` içindeki programlar; bunları `Ansekai/backend/tests/e2e/native.py` gerçek bir sunucuya karşı çalıştırır. `tests/wire.cpp`, `tests/http.cpp`, `tests/roads.cpp` (link ve WebSocket), `tests/client.cpp` (home'lar, katılma, sertifikalar, yanlış biçimli cevaplar) ve `tests/calls.cpp` (bağlantı kopunca neyin yeniden gittiği, hiçbir şey almayan bir ağ, ortasında biten bir client) testlerin kendi küçük sunucusuna karşı çalışır.
 
 ## Nasıl eklenir / değiştirilir
 

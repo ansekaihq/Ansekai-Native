@@ -113,11 +113,6 @@ namespace
         return value;
     }
 
-    int64_t now_ms()
-    {
-        return std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now().time_since_epoch()).count();
-    }
-
     auto bytes_of(const std::string &text)
     {
         return reinterpret_cast<const unsigned char *>(text.data());
@@ -254,9 +249,10 @@ bool Sealer::open(const std::string &nonce, const std::string &header, const std
 /**
  * Constructor
  */
-Link::Link(bool udp, Session session, int timeout_ms)
-    : udp_(udp), session_(std::move(session)), timeout_ms_(timeout_ms), sending_(session_.cipher, session_.key), receiving_(session_.cipher, session_.key), last_used_(now_ms())
+Link::Link(bool udp, Session session, int timeout_ms, const net::Stop *stop)
+    : udp_(udp), session_(std::move(session)), timeout_ms_(timeout_ms), stop_(stop), sending_(session_.cipher, session_.key), receiving_(session_.cipher, session_.key)
 {
+    tcp_.stop_with(stop_);
 }
 
 /**
@@ -269,7 +265,7 @@ Link::~Link()
 
 bool Link::open(const std::string &host, std::string &error)
 {
-    bool opened = udp_ ? datagram_.connect(host, session_.udp_port, timeout_ms_, error) : tcp_.connect(host, session_.tcp_port, timeout_ms_, error);
+    bool opened = udp_ ? datagram_.connect(host, session_.udp_port, timeout_ms_, error, stop_) : tcp_.connect(host, session_.tcp_port, timeout_ms_, error);
 
     alive_ = opened;
     return opened;
@@ -299,7 +295,15 @@ bool Link::fits(std::size_t size) const
 
 bool Link::stale() const
 {
-    return now_ms() - last_used_ > std::chrono::duration_cast<std::chrono::milliseconds>(kStale).count();
+    return Road::stale() || used_.since() > kStale;
+}
+
+// Any answer will do, the server has one for a call it doesn't know
+bool Link::answers(int wait_ms)
+{
+    std::string error;
+
+    return request(json{{"method", "ping"}, {"params", json::object()}}.dump(), error, wait_ms).has_value();
 }
 
 // A call is the same JSON as on a WebSocket, its answer is what HTTP would say
@@ -360,16 +364,16 @@ std::string Link::seal(uint32_t id, const std::string &body, unsigned char kind)
     return header + sealed;
 }
 
-bool Link::write(const std::string &packet)
+bool Link::write(const std::string &packet, uint64_t *end, bool offered)
 {
+    std::lock_guard lock(write_mutex_);
+
     if (packet.empty() || !alive_)
     {
         return false;
     }
 
-    std::lock_guard lock(write_mutex_);
-
-    last_used_ = now_ms();
+    used_.heard();
 
     if (udp_)
     {
@@ -381,10 +385,20 @@ bool Link::write(const std::string &packet)
 
     put_u32(frame, static_cast<uint32_t>(packet.size()));
     frame += packet;
-    return tcp_.send(bytes_of(frame), frame.size()) >= 0;
+
+    if (offered)
+    {
+        outbox_.offer(std::move(frame));
+    }
+    else if (auto added = outbox_.add(frame); added && end)
+    {
+        *end = *added;
+    }
+
+    return outbox_.flush(tcp_);
 }
 
-std::optional<std::string> Link::request(const std::string &body, std::string &error)
+std::optional<std::string> Link::request(const std::string &body, std::string &error, int wait_ms)
 {
     if (!fits(body.size()))
     {
@@ -401,8 +415,9 @@ std::optional<std::string> Link::request(const std::string &body, std::string &e
         replies_[id] = std::nullopt;
     }
 
-    auto deadline = Clock::now() + std::chrono::milliseconds(timeout_ms_);
-    bool sent = write(seal(id, body));
+    auto deadline = Clock::now() + std::chrono::milliseconds(wait_ms > 0 ? wait_ms : timeout_ms_);
+    uint64_t end = 0;
+    bool sent = write(seal(id, body), &end);
     std::unique_lock lock(waiting_mutex_);
 
     while (sent && alive_ && !replies_[id] && Clock::now() < deadline)
@@ -423,16 +438,27 @@ std::optional<std::string> Link::request(const std::string &body, std::string &e
     auto reply = std::move(replies_[id]);
 
     replies_.erase(id);
+    lock.unlock();
 
-    if (!reply)
+    if (!reply && sent && alive_)
     {
-        error = sent && alive_ ? "timeout" : "network_error";
+        // A road that heard nothing at all meanwhile is gone: a NAT that forgot it, a server that forgot the session
+        error = "timeout";
+        silent_ = silent_ || quiet() >= std::chrono::milliseconds(wait_ms > 0 ? wait_ms : timeout_ms_);
+    }
+    else if (!reply)
+    {
+        // Every packet of UDP left when it was sent, what TCP still had to send never reached the server whole
+        bool left = sent;
 
-        // A UDP road that stays silent is gone, a NAT that forgot it or a server that forgot the session
-        if (udp_ && sent && alive_)
+        if (!udp_)
         {
-            alive_ = false;
+            std::lock_guard writing(write_mutex_);
+
+            left = end != 0 && outbox_.left(end);
         }
+
+        error = left ? "connection_lost" : "network_error";
     }
 
     return reply;
@@ -453,7 +479,7 @@ bool Link::post(const std::string &body)
         id = next_id_++;
     }
 
-    return write(seal(id, body));
+    return write(seal(id, body), nullptr, true);
 }
 
 void Link::shutdown()
@@ -482,6 +508,9 @@ void Link::close()
         }
     }
 
+    std::lock_guard lock(write_mutex_);
+
+    outbox_.finish(tcp_);
     tcp_.close();
     datagram_.close();
 }
@@ -504,7 +533,8 @@ void Link::read()
     std::string chunk(udp_ ? 65536 : 16384, '\0');
     auto into = reinterpret_cast<unsigned char *>(chunk.data());
 
-    while (!stopping_ && !broke)
+    // Nothing else says that a road of UDP is gone, one that kept silent under a call ends here
+    while (!stopping_ && !broke && !(udp_ && silent_))
     {
         if (udp_)
         {
@@ -522,11 +552,26 @@ void Link::read()
             continue;
         }
 
-        int ready = tcp_.readable(kListenMs);
+        bool waiting;
+
+        {
+            std::lock_guard lock(write_mutex_);
+
+            waiting = outbox_.waiting();
+        }
+
+        int ready = tcp_.ready(kListenMs, waiting);
 
         if (ready < 0)
         {
             break;
+        }
+
+        {
+            std::lock_guard lock(write_mutex_);
+
+            // A network that takes nothing for as long as a call may wait is gone, what came before is still read
+            broke = !outbox_.flush(tcp_) || outbox_.stuck(timeout_ms_);
         }
 
         if (ready == 0)
@@ -608,7 +653,8 @@ void Link::take(const std::string &packet)
         return;
     }
 
-    last_used_ = now_ms();
+    heard_.heard();
+    used_.heard();
 
     unsigned char kind = static_cast<unsigned char>(message[0]);
     uint32_t id = get_u32(message, 1);
@@ -627,7 +673,7 @@ void Link::take(const std::string &packet)
     // The network of the device changed, a Wi-Fi to a mobile network: until the server hears its probe back it sends little to the new address
     if (kind == kProbe)
     {
-        write(seal(0, body, kProbeBack));
+        write(seal(0, body, kProbeBack), nullptr, true);
         return;
     }
 

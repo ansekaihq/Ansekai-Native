@@ -55,8 +55,15 @@ Ad alanı (namespace) `ansekai::net`.
 #### `kTimeout`, `kClosed`, `kFailed`
 Bir okuma veya yazmanın bayt sayısı dışındaki sonuçları: `-1` zaman aşımı (süresinde hiçbir şey gelmedi), `-2` karşı taraf kapattı ya da soket açık değil, `-3` gerçek bir hata. Okuyan her yerde kullanılır: `http.cpp`, `link.cpp`, `tls.cpp`, `websocket.cpp`.
 
+#### `class Stop`, `class Quiet`, `class Outbox`
+`Stop`, ne kadar uzun istenmiş olursa olsun bağlantıların beklemelerinin ne zaman bittiğini söyler. `within(ms)` sonu koyar (daha yakın olan kalır), `passed()` söyler. Biri client'ın, biri her aktarımındır ve onu her iş parçacığı kurabilir.
+
+`Quiet` bir şeyin en son ne zaman duyulduğunu söyler. İki saate bakar: hiç sıçramayan saat, uyuyan bazı cihazlarda durur, duvar saati ise işler; uzun olan sayılır.
+
+`Outbox` bir bağlantıda gitmeyi bekleyendir, böylece bir gönderme geldiği iş parçacığını tutmaz. `add(message)` gitmesi gereken içindir ve mesajın bu bağlantının gönderdiği her şeyin içinde nerede bittiğini döndürür, `left(end)` sonradan oraya kadar olanın çıkıp çıkmadığını söyler. `offer(message)` bir sonrakinin eskittiği şeyler içindir, bir karenin girdisi gibi: yalnızca en yeni 32'si bekler. `flush(socket)` ağın şimdi aldığını verir, `stuck(ms)` ağ o kadar süredir hiçbir şey almadıysa true'dur, `finish(socket)` kapanan bir bağlantıya gitmesi gerekenler için en çok yarım saniye verir. `seal_with` araya TLS koyar; eklenen mesaj hemen, sunulan ise ancak gidebileceği zaman mühürlenir. Sahibi onu bir kilitle korur.
+
 #### `class Socket`
-Bir TCP bağlantısı. Tanıtıcı (handle) bir `std::intptr_t`'dir (Windows'ta `SOCKET`, başka yerde dosya tanımlayıcısı); `-1` kapalı demektir. Kopyalanamaz. Metotlar: `connect`, `send`, `receive`, `readable`, `close`, `open`. Her biri `net.cpp` başlığı altında açıklanır.
+Bir TCP bağlantısı. Tutamaç bir `std::intptr_t`'dir (Windows'ta `SOCKET`, başka yerde dosya tanıtıcısı); `-1` kapalı demektir. Kopyalanamaz. Asla bloklamaz: her beklemenin bir sonu vardır ve bir `Stop` onu erken bitirir. Metotlar: `connect`, `stop_with`, `send`, `send_some`, `receive`, `ready`, `room`, `close`, `open`. Her biri `net.cpp` altında anlatılır.
 
 #### `class Datagram`
 (`connect` ile) tek bir sunucuya bağlanmış bir UDP soketi: her gönderim oraya gider ve yalnızca o sunucunun paketleri geri gelir. Metotlar: `connect`, `send`, `receive`, `local_address`, `remote_address`, `close`, `open`. Kopyalanamaz.
@@ -68,8 +75,8 @@ Burada bildirilir, `net.cpp` içinde tanımlanır.
 
 Özel (private) olan her şey anonim bir ad alanındadır; `#if defined(_WIN32)` Windows'u POSIX'ten ayırır.
 
-#### Platform yardımcıları (`Native`, `kInvalid`, `last_error`, `would_block`, `close_native`, `set_blocking`, `wait`, `wait_connected`)
-`Native`, `SOCKET` veya `int`'tir. `last_error`, `WSAGetLastError()` veya `errno` döndürür. `would_block`, bir hatanın yalnızca "henüz değil" anlamına gelip gelmediğini söyler (`WSAEWOULDBLOCK`/`EINPROGRESS`/`EAGAIN`). `set_blocking` bloklama kipini değiştirir (`ioctlsocket` veya `fcntl`). `wait(handle, events, timeout_ms)` `WSAPoll` veya `poll`'dur ve POSIX'te bir sinyalle (`EINTR`) kesilirse tekrarlar. Windows'ta `wait_connected` `select` kullanır, çünkü eski `WSAPoll` (Windows 10 2004 öncesi) reddedilen bir bağlantıyı hiç bildirmez; POSIX'te `wait(..., POLLOUT, ...)`'dur.
+#### Platform helpers (`Native`, `kInvalid`, `last_error`, `would_block`, `full`, `close_native`, `never_block`, `wait`, `wait_connected`)
+`Native`, `SOCKET` ya da `int`'tir. `last_error`, `WSAGetLastError()` ya da `errno` döndürür. `would_block` bir hatanın yalnızca "henüz değil" demek olup olmadığını (`WSAEWOULDBLOCK`/`EINPROGRESS`/`EAGAIN`), `full` ise ağın şu an bir pakete yeri olup olmadığını söyler. `never_block` bloklamayı kalıcı olarak kapatır (`ioctlsocket` ya da `fcntl`). `wait(handle, events, timeout_ms)`, `WSAPoll` ya da `poll`'dur ve POSIX'te bir sinyalle kesilirse (`EINTR`) tekrarlar. `wait_connected` Windows'ta `select` kullanır, çünkü eski `WSAPoll` (Windows 10 2004 öncesi) reddedilen bir bağlantıyı hiç bildirmez; POSIX'te `wait(..., POLLOUT, ...)`'tur. `milliseconds(moment)` herhangi bir saatin bir anını sayı olarak verir.
 
 #### `kSendFlags`, `native(handle)`, `remaining(deadline)`
 `kSendFlags`, varsa `MSG_NOSIGNAL`'dır (böylece kapalı bir bağlantı, oyunu öldüren bir sinyal değil bir hata olur), yoksa 0. `native`, saklanan `intptr_t`'yi gerçek tanıtıcı türüne geri çevirir. `remaining`, bir son tarihe (deadline) kalan milisaniyedir, hiçbir zaman 0'ın altına inmez.
@@ -79,6 +86,7 @@ Bir ad çözümleme iş parçacığı ile onu bekleyen arasındaki ortak durum: 
 
 #### `resolve(host, port, type, protocol, timeout_ms, error)` (özel)
 Bir `getaddrinfo` listesi verir, ya da `error` ile birlikte `nullptr`. Önce host'u sayı olarak dener (`AI_NUMERICHOST`): iş parçacığı gerekmez. Olmazsa `error = "network_error"` yapar ve `getaddrinfo`'yu ayrık (detached) bir iş parçacığında çalıştırır, çünkü `getaddrinfo` süre sınırı alamaz. Çağıran, koşul değişkeninde `timeout_ms` kadar bekler; süre biterse çözümlemeyi `abandoned` olarak işaretler (iş parçacığı bitince sonucu serbest bırakır) ve `error = "timeout"` ile `nullptr` döndürür. İş parçacığı oluşturulamazsa (`std::system_error`) düz bloklayan bir çözümlemeye geri döner. Çağıran sonucu `freeaddrinfo` ile serbest bırakmalıdır. `Socket::connect` ve `Datagram::connect` kullanır.
+Bekleme, `Stop`'unun geçip geçmediğine 50 ms'de bir bakar.
 
 #### `ansekai::net::start()`
 Windows'ta `WSAStartup(2.2)`'yi bir kez çağırır (`std::call_once`). Diğer sistemlerde bir şey yapmaz. İki `connect` fonksiyonunun başında çağrılır.
@@ -88,15 +96,31 @@ Windows'ta `WSAStartup(2.2)`'yi bir kez çağırır (`std::call_once`). Diğer s
 
 #### `Socket::connect(host, port, timeout_ms, error)`
 Eski bağlantıyı kapatır, sonra host'u çözümler (aynı `timeout_ms`'den düşülür; önce bir son tarih oluşturulur). Her adresi sırayla dener: bir soket oluşturur, varsa (Apple) `SO_NOSIGPIPE` ayarlar, `TCP_NODELAY` ayarlar (küçük çağrılar hemen gider), bloklamayan (non-blocking) kipe geçer, `connect` çağırır, "sürüyor" (in progress) derse kalan süre için `wait_connected` ile bekler ve `SO_ERROR`'ı okur. Başarıda: bloklama kipine geri döner, tanıtıcıyı saklar, `error`'u temizler, true döndürür. Başarısızlıkta: tanıtıcıyı kapatır, sonraki adrese geçer ve süre bitince durur. `error`, reddedilen veya başarısız bağlantı için `network_error`, bekleme (veya ad çözümleme) süresi bittiğinde `timeout`'tur. Çağıranlar: `http.cpp` (`Pool::send`), `tls.cpp` (yeniden bağlanma), `link.cpp` (TCP için `Link::open`), `websocket.cpp`.
+Soket bundan sonra bloklamayan kipte kalır.
 
-#### `Socket::send(data, size)`
-Her şeyi yazar ya da başarısız olur. `::send` etrafında bir döngü, POSIX'te `EINTR` olunca tekrarlanır. Bayt sayısını (`size`'a eşit) döndürür, soket açık değilse `kClosed`, başka her hatada `kFailed`.
+#### `Socket::send(data, size, timeout_ms)`
+Her şeyi yazar ya da başarısız olur. Ağda yer yoksa yer açılmasını bekler, her seferinde en çok `timeout_ms`: o kadar süre hiçbir şey almayan ağ `kTimeout` verir, yavaş ama ilerleyen bir ağ gerektiği kadar sürer. Açık değilse `kClosed`, hatada `kFailed`.
+
+#### `Socket::send_some(data, size)`
+Ağın şimdi aldığını yazar ve sayısını döndürür, hiçbir şey almıyorsa 0. Asla beklemez. `Outbox::flush` kullanır.
+
+#### `Socket::stop_with(stop, other)`, `Socket::wait_for(events, timeout_ms)`
+`stop_with` bu soketin her beklemesi için bir ya da iki `Stop` söyler (client'ınki ve hareket ederken bir dosyanınki). `wait_for` diğerlerinin kullandığı özel beklemedir: bir `Stop` varsa 50 ms'de bir bakar, o geçtikten sonra yalnızca bakar ve hiç beklemez.
 
 #### `Socket::receive(data, size, timeout_ms)`
 `timeout_ms` kadar okunabilirliği (`POLLIN`) bekler (0 yalnızca bakar), sonra bir `recv` yapar. Bayt sayısını, `kTimeout`'u, `kClosed`'ı (açık değil ya da `recv` 0 döndürdü = karşı taraf kapattı) veya `kFailed`'ı döndürür.
 
-#### `Socket::readable(timeout_ms)`
-Okunacak bir şey için bekler. 1 = hazır, 0 = süre bitti, -1 = bozuldu ya da açık değil. Okumaz. `Link::read`, `websocket.cpp` ve `websocket_file.cpp` okuyucu döngüleri kullanır.
+#### `Socket::ready(timeout_ms, or_room)`
+Okunacak bir şey olana, `or_room` ile ayrıca yazacak yer olana kadar bekler: varsa 1, süre dolduysa 0, soket koptuysa ya da kapalıysa -1. Okuyucu iş parçacıkları onu kısa bir süreyle, `Outbox`'larında bekleyen bir şey varken `or_room` ile çağırır.
+
+#### `Socket::room(timeout_ms)`
+Aynısı, yalnızca yazacak yer için.
+
+#### `Stop::within`, `Stop::passed`, `Quiet::heard`, `Quiet::since`
+Yukarıdaki iki küçük sınıfın kodu. İkisi de yalnızca atomiklere dokunur.
+
+#### `Outbox::add`, `offer`, `flush`, `finish`, `left`, `stuck`
+Yukarıdaki sınıfa bakın. `flush`, sunulan en eski mesajı ancak yolda başka bir şey yokken mühürler; ondan önce daha yeni biri eskinin yerini hâlâ alabilir.
 
 #### `loopback(host)`
 Bir host bu makine mi: `localhost`, 127.0.0.0/8 içindeki bir adres ya da `::1` (köşeli parantezli de olur). Adresi ayrıştırır, bu yüzden yalnızca öyle başlayan bir ad sayılmaz. `Config::insecure` bunu sorar.
@@ -108,7 +132,7 @@ Bir host bu makine mi: `localhost`, 127.0.0.0/8 içindeki bir adres ya da `::1` 
 Eski soketi kapatır, host'u çözümler (UDP soket türü) ve varsa ilk IPv4 adresini seçer (bir oyun sunucusu neredeyse her zaman orada dinler), yoksa ilk adresi. Soketi oluşturur ve `connect` eder (UDP için bu yalnızca uzak adresi ayarlar; sunucunun dinleyip dinlemediğini asla söylemez). Başarısızlıkta `error = "network_error"` (ya da `resolve`'un ayarladığı) olur ve false döner.
 
 #### `Datagram::send(data, size)`
-Tek paket. Açık değilse `kClosed`, hatada `kFailed`, yoksa gönderilen bayt sayısı.
+Sunucuya tek paket. Asla beklemez: şu an yeri olmayan bir ağ onu kaybeder, her UDP paketi kaybolabilir, ve gitmiş gibi boyutu döner. Yalnızca gerçek bir hata `kFailed`'dir.
 
 #### `Datagram::receive(data, size, timeout_ms)`
 Süreye kadar bekler. TCP'deki gibi `kTimeout` veya `kFailed`. Bir `recv` hatası (örneğin bazı sistemlerde bildirilen, önceki bir gönderimin reddedilmiş paketi) başarısızlık olarak değil `kTimeout` olarak döndürülür, böylece okuyucu devam eder. Soket açık değilse dışında asla `kClosed` döndürmez.
@@ -136,12 +160,13 @@ Belleğe sığdırılamayacak kadar büyük bir gövde. `size`, `read(buffer, ma
 
 #### `struct Request`
 `method` (yorumda GET veya POST, kod her metni gönderir), `path` (`/api/data/set` gibi), `headers` (ad ve değer listesi), `body`, `source` (ayarlıysa `body` yerine gönderilir), `sink` (2xx cevabının gövdesini bellek yerine parça parça alır; durdurmak için false döndür), `reset` (sink'in aldığını bırak, yeniden giden bir çağrı için; (belirsiz: `http.cpp` içinde çağrılmıyor, çağıranlar kullanır)), `progress(done, total)` (`aborted` ile durmak için false döndür), `timeout_ms` (havuzunkinden daha kısa bir bekleme, 0 havuzunkini kullanır).
+`twice`, sunucunun isteği iki kez alabileceğini söyler, bir okuma gibi; her GET alabilir. `stop` kendisine ait bir `net::Stop`'tur, bir yükleme ya da indirme için.
 
 #### `struct Response`
 `status` (okunana kadar 0), `headers` (adlar küçük harfle), `body` ve `header(name)`.
 
 #### `class Pool`
-Bir iş parçacığının konuştuğu sunuculara açık bağlantılar. Bir havuz asla iş parçacıkları arasında taşınmaz. Kurucu `Pool(tls_config, timeout_ms)`, yıkıcı, kopyalanamaz, `send(url, request, error)`. Özel: bir `Connection` struct'ı (`http.cpp` içinde tanımlı), TLS yapılandırmasına bir `tls_` referansı, `timeout_ms_` ve `open_` (`url.text()`'ten bağlantıya harita). `Config`, havuzdan uzun yaşamalıdır.
+Tek bir iş parçacığının konuştuğu sunuculara açık bağlantılar. Bir havuz iş parçacıkları arasında taşınmaz. Yapıcı `Pool(tls_config, timeout_ms, stop)`, yıkıcı, kopyalanamaz, `send(url, request, error)` ve `left()`. Özel: `Connection` struct'ı (`http.cpp` içinde), TLS ayarına `tls_` referansı, `timeout_ms_`, `stop_`, `left_` ve `open_` (`url.text()`'ten bağlantıya eşleme). `Config` havuzdan uzun yaşamalıdır.
 
 ### `src/http.cpp` — HTTP/1.1 istemcisi
 
@@ -153,7 +178,8 @@ Sabitler: `kMaxHead` = 64 KiB (CRLF ararken izin verilen en uzun başlık satır
 #### `struct Pool::Connection`
 Bir sunucuya tek bağlantı, düz veya TLS. Alanlar: `socket`, `session` (https ise bir `tls::Session`), `buffer` (son cevaptan sonra gelen baytlar), `timeout_ms`.
 
-- `send(data)`: TLS oturumu veya soket üzerinden; sayıyı ya da negatif bir sonuç döndürür.
+- `send(data, error)`: TLS oturumu ya da soket üzerinden hepsini gönderir ya da false; ağ bütün bekleme boyunca hiçbir şey almadıysa `error` `timeout`, yoksa `network_error`.
+- `alive()`: iki istek arasında, sunucu hâlâ orada mı: bağlantıyı kapatan ya da kimsenin sormadığı bir şey söyleyen orada değildir. TLS biletleri sayılmaz.
 - `more(error)`: `buffer`'a 16 KiB'a kadar okur. Bitişte false; `error`, `kTimeout` için `timeout`, yoksa `network_error`.
 - `fill(size, error)`: `buffer`'da en az `size` bayt olana kadar okur.
 - `line(out, error)`: CRLF'ye kadar okur ve onu siler. Tampon CRLF olmadan `kMaxHead`'i geçerse `network_error` verir.
@@ -172,19 +198,24 @@ Adresi geri yazar: şema, host (iki nokta içeriyorsa köşeli parantezli IPv6),
 #### `Response::header(name)`
 Küçük harfli bir adı arar; yoksa boş metin. Çağıran adı zaten küçük harfle vermelidir.
 
-#### `Pool::Pool(tls, timeout_ms)` / `Pool::~Pool()`
+#### `Pool::Pool(tls, timeout_ms, stop)` / `Pool::~Pool()`
 Referansları saklar; yıkıcı varsayılandır (açık bağlantılar onunla kapanır).
 
 #### `Pool::send(url, request, error)`
-Başlığı (head) oluşturur: `METHOD base+path HTTP/1.1`, `Host` (varsayılan değilse portla), `Connection: keep-alive`, `Accept: application/json`, sonra istek başlıkları; GET olmayan isteklere ayrıca `Content-Length` eklenir (kaynak boyutu veya gövde boyutu). Adında ya da değerinde kontrol karakteri olan bir başlık, hiçbir şey gönderilmeden çağrıyı `invalid_request` ile bitirir. Anahtar `url.text()`'tir.
+`send`, özel `exchange`'i çağırır ve isteğin `stop`'u geçtiyse hatayı `aborted` yapar.
 
-En fazla iki kez dener:
-1. Havuzdaki bağlantıyı alır ya da bir tane yapar: zaman aşımıyla `Socket::connect` ve https için bir `tls::Session` ve `handshake`. Başarısızlık onu siler ve `error` ile `nullopt` döndürür.
-2. Başlığı ve gövdeyi gönderir, sonra (bir `source` varsa) ikinci denemede onu başa sarar (yapamazsa `read_failed`) ve akıtır. `aborted` veya `read_failed` akış hatası çağrıyı bitirir. Diğer akış hataları bitirmez: sunucu zaten cevap vermiş olabilir, bu yüzden cevabı okumayı yine dener.
-3. Cevabı okur. Başarıda `keep` ise bağlantıyı tutar, değilse siler, sonra `Response`'u döndürür.
-4. Başarısızlıkta bağlantıyı siler. Yalnızca bağlantı yeniden kullanıldıysa (bu arada sunucu tarafından kapatılmış olabilir) ve hata `timeout`, `aborted` veya `write_failed` değilse ve hiçbir durum okunmadıysa yeniden dener. Başarısız olan yeni bir bağlantı yeniden denenmez, çünkü sunucu yarıda kopan bir çağrıyı çalıştırmış olabilir.
+`exchange` başı kurar: `METHOD base+path HTTP/1.1`, `Host` (varsayılan değilse portla), `Connection: keep-alive`, `Accept: application/json`, sonra isteğin başlıkları; GET olmayanlar ayrıca `Content-Length` alır (kaynağın ya da gövdenin boyutu). Adında ya da değerinde kontrol karakteri olan bir başlık, hiçbir şey çıkmadan çağrıyı `invalid_request` ile bitirir. Anahtar `url.text()`'tir.
 
-Yan etkiler: ağ, havuz haritası, bir `sink`'in gövdesi. Yönlendirmeleri (redirect) izlemez ve gzip çözmez (belirsiz: bu dosyada ikisi için de kod bulunamadı). Çağıranlar: `client.cpp` içindeki `Client` metotları (`exchange`, `locate`, ...) ve kendi havuzunu yapan `Realtime::loop`.
+En çok iki kez dener:
+1. Havuzdaki bağlantıyı alır ya da bir tane yapar: zaman aşımıyla `Socket::connect` ve https için bir `tls::Session` ile `handshake`. `alive()` olmayan bir havuz bağlantısı kullanılmaz, iki kez gidemeyen bir istek de `kRested`'den uzun sessiz kalmış birine verilmez. Bağlanamamak onu siler ve `error` ile `nullopt` döndürür.
+2. İkinci denemede `source`'u başa sarar (saramazsa `read_failed`), başı ve gövdeyi gönderir ve kaynağı akıtır. Hepsi çıkınca `left_` true olur. `aborted` ya da `read_failed` akış hatası çağrıyı bitirir. Diğer akış hatalarından sonra sunucu çoktan cevap vermiş olabilir, bu yüzden cevabı yine de okumayı dener.
+3. Cevabı okur. Başarıda `keep` ise bağlantıyı tutar, değilse siler, sonra `Response` döndürür.
+4. Başarısızlıkta bağlantıyı siler. Yalnızca hiçbir şey geri vermemiş, yeniden kullanılan bir bağlantıda ve yalnızca istek hiç bütünüyle gitmediyse ya da iki kez gidebiliyorsa yeniden dener: gideni sunucu çalıştırmış olabilir. `timeout`, `aborted` ya da `write_failed`'dan sonra asla.
+
+Yan etkiler: ağ, havuz eşlemesi, bir `sink`'in gövdesi. Yönlendirme izlemez ve gzip çözmez. Çağıranlar: `client.cpp` içindeki `Client` metotları (`exchange`, `locate`, ...) ve kendi havuzunu yapan `Realtime::loop`.
+
+#### `Pool::left()`
+Son istek bütünüyle gitti mi. Cevap yoksa sunucunun onu çalıştırıp çalıştırmadığını o zaman kimse bilmez; bütünüyle gitmeyen ise hiç çalışmadı.
 
 ### `src/kem.hpp` — ML-KEM arayüzü
 
@@ -238,7 +269,7 @@ Sunucunun daha önce gelmiş paketleri. `take(counter)` her sayaç için bir kez
 Mühürlemenin bir yönü (bağlantının iki tanesi vardır: `sending_` ve `receiving_`). Kurucu `(cipher, key)`, yıkıcı, kopyalanamaz. `seal(nonce, header, text, out)` ve `open(nonce, header, sealed, tag, out)`. Başlık (header) denetlenir ama gizlenmez; etiket (tag) metnin ardından gelir. Özel: bir `Mode` enum'u (`Chacha`, `Gcm`, `Siv`), saklanan `key_` (yalnızca SIV için tutulur, çünkü SIV her mesaj için anahtar türetir), bir Mbed ChaCha-Poly bağlamı, bir Mbed GCM bağlamı ve bir mutex.
 
 #### `class Link : public Road`
-Bir sunucuya TCP veya UDP yolu. Türler: `Push` (bir sunucu push'unun gövdesiyle çağrılır: JSON metni, ya da ilk bayt 0x80 veya daha büyükse bir oda paketi) ve `Lost` (argümansız çağrılır). Genel metotlar: `open`, `listen`, `protocol`, `alive`, `call`, `fits`, `close`, `request`, `post`, `shutdown`, `stale`. Özel: `seal`, `write`, `read`, `take`. Özel veri: `udp_`, `session_`, `timeout_ms_`, `tcp_`, `datagram_`, iki sealer, okuyucunun `window_`'u, atomik `counter_`, `alive_`, `stopping_`, `last_used_`, `write_mutex_`, okuyucu iş parçacığı, iki geri çağrı (callback) ve bekleyen çağrılar için bir mutex, bir koşul değişkeni `answered_`, bir `replies_` haritası (id'den isteğe bağlı gövdeye) ve `next_id_` (1'den başlar). Kopyalanamaz.
+Bir sunucuya TCP ya da UDP road'u. Türler `Push` (bir sunucu push'unun gövdesiyle çağrılır: JSON metni, ya da ilk bayt 0x80 veya üstüyse oda paketi) ve `Lost` (argümansız). Açık metotlar: `open`, `listen`, `protocol`, `alive`, `call`, `answers`, `fits`, `close`, `request`, `post`, `shutdown`, `stale`. Özel: `seal`, `write`, `read`, `take`. Özel veri: `udp_`, `session_`, `timeout_ms_`, `stop_`, `tcp_`, `outbox_` (TCP'nin), `datagram_`, iki mühürleyici, okuyucunun `window_`'u, atomikler `counter_`, `alive_`, `stopping_`, `used_` (en son ne zaman bir şey duyuldu ya da gönderildi), `write_mutex_`, okuyucu iş parçacığı, iki callback ve bekleyen çağrılar için bir mutex, `answered_` koşul değişkeni, `replies_` (id'den isteğe bağlı gövdeye) ve `next_id_` (1'den başlar). Kopyalanamaz.
 
 ### `src/link.cpp` — Self paketlerini mühürleme, gönderme ve okuma
 
@@ -255,8 +286,8 @@ Sabitler:
 #### `Cipher`, `kCiphers`, `cipher_named(name)` (özel)
 Altı şifre ve anahtar boyutları: `chacha20_poly1305` 32, `aes_256_gcm` 32, `aes_128_gcm` 16, `aria_256_gcm` 32, `aes_256_gcm_siv` 32, `aes_128_gcm_siv` 16. İlk dördünü Mbed TLS yapar; AES-GCM-SIV `siv.cpp`'dir. `cipher_named` girdiyi ya da `nullptr` döndürür.
 
-#### `from_hex(text)`, `put_u32(out, value)`, `get_u32(bytes, at)`, `now_ms()`, `bytes_of(text)` (özel)
-`from_hex`, onaltılık metni ham baytlara çözer (tek uzunluk ya da kötü basamak için `nullopt`). `put_u32` / `get_u32` 4 baytı big endian yazar ve okur (`get_u32` uzunluğu denetlemez; çağıranlar önce denetler). `now_ms`, sabit saatte (steady clock) milisaniyedir. `bytes_of`, bir string'i `const unsigned char *`'a çevirir.
+#### `from_hex(text)`, `put_u32(out, value)`, `get_u32(bytes, at)`, `bytes_of(text)` (özel)
+`from_hex`, onaltılık metni ham baytlara çözer (tek uzunluk ya da kötü basamak için `nullopt`). `put_u32` / `get_u32` 4 baytı big endian yazar ve okur (`get_u32` uzunluğu denetlemez; çağıranlar önce denetler). `bytes_of`, bir string'i `const unsigned char *`'a çevirir.
 
 #### `link::supported(cipher)`
 Şifre adı `kCiphers` içindeyse true. Çağıran: `client.cpp` içindeki bağlantı seçici.
@@ -276,8 +307,8 @@ SIV: `siv::seal`. Diğerleri: bir mutex altında şifreler ve 16 baytlık bir et
 #### `Sealer::open(nonce, header, sealed, tag, out)`
 SIV: `siv::open`. Diğerleri: mutex altında çözer ve etiketi denetler. Yalnızca etiket doğruysa true. (Başarısızlıkta `out` yeniden boyutlandırılmıştır ve belirsiz baytlar içerebilir; çağıran onu yok sayar.)
 
-#### `Link::Link(udp, session, timeout_ms)`
-Onları saklar, oturumun şifresi ve anahtarıyla iki sealer'ı da yapar (böylece her taraf kendi durumunu tutar), `last_used_`'ı şimdiye ayarlar. Henüz soket yok.
+#### `Link::Link(udp, session, timeout_ms, stop)`
+Onları saklar, oturumun şifresi ve anahtarıyla iki mühürleyiciyi yapar (böylece her taraf kendi durumunu tutar). `stop` soketlerinin beklemelerini bitirir. Henüz soket yok.
 
 #### `Link::~Link()`
 `close()` çağırır.
@@ -295,7 +326,10 @@ UDP `Datagram`'ı `udp_port`'a ya da TCP `Socket`'i `tcp_port`'a bağlar (`timeo
 `kHeaderSize + kMessageHead + size + kTagSize` en fazla 1400 (UDP) veya 16384 (TCP) ise true. Yani bir UDP gövdesi en fazla 1400 - 46 = 1354 bayt olabilir. `Client::send`, bir çağrıyı bir yol üzerinden göndermeden önce bunu (`Road::fits` aracılığıyla) sorar.
 
 #### `Link::stale()`
-4 dakikadan uzun süredir hiçbir şey gönderilmediyse veya alınmadıysa true. `Client`, bir bağlantıyı yeniden kullanmadan önce bunu denetler (bkz. `client.cpp`, `dynamic_pointer_cast<link::Link>` yakını).
+4 dakikadan uzun süredir hiçbir şey gönderilip alınmadıysa ya da bir çağrı bütün süresini beklerken hiçbir şey duyulmadıysa (`Road::stale`) true. `Client::road_of` böyle bir road'u yeni bir çağrıya vermez.
+
+#### `Link::answers(wait_ms)`
+Sunucudan bir yaşam belirtisi ister: hiçbir modülde olmayan bir `ping` çağrısı. Her cevap yeter, bir ret de.
 
 #### `Link::call(method, params, token, error)`
 JSON `{"method","params"}`'ı yapar (params bir nesne değilse `{}` ile değiştirilir) ve boş değilse `"token"` ekler, `request` ile gönderir ve cevabı ayrıştırır. Cevap, HTTP'nin söyleyeceği şeydir (`{"status","body",...}` gibi bir nesne). JSON nesnesi değilse `server_error`. Diğer yollarla aynı şekil.
@@ -303,26 +337,26 @@ JSON `{"method","params"}`'ı yapar (params bir nesne değilse `{}` ile değişt
 #### `Link::seal(id, body, kind)` (özel)
 Atomik `counter_`'ı artırır (her paket yukarı sayar; sunucu daha önce gördüğü bir sayacı reddeder, bu yüzden yeniden gönderim yeni bir sayaçla yeniden mühürlenir). Başlığı (sürüm, oturum kimliği, sayaç), nonce'u (4 sıfır bayt + 8 sayaç baytı), mesajı (tür, id, gövde) oluşturur, mühürler, header + sealed (etiket dahil) döndürür. Mühürleme başarısız olursa boş string döndürür.
 
-#### `Link::write(packet)` (özel)
-Paket boşsa ya da bağlantı canlı değilse false. `write_mutex_` altında `last_used_`'ı kaydeder ve gönderir: UDP tek datagram olarak, TCP 4 baytlık uzunluk artı paket olarak. Gönderim başarısız olmadıysa true.
+#### `Link::write(packet, end, offered)` (özel)
+`write_mutex_` altında: paket boşsa ya da bağlantı canlı değilse false. Kullanımı not eder ve gönderir: UDP tek datagram olarak, TCP 4 baytlık uzunluk artı paket olarak hiç beklemeyen `Outbox` üzerinden. `end`, paketin TCP akışında bittiği yeri alır; `offered`, ağ hiçbir şey almazken atılabilecekler içindir. Bağlantı koptuysa false.
 
-#### `Link::request(body, error)`
-Bir gövde gönderir ve cevabının gövdesini bekler. Sığmazsa `too_large`. Yeni bir id alır, `replies_` içinde boş bir yuva yapar, gönderir. Sonra cevaba, bağlantının ölmesine ya da son tarihe (`timeout_ms_`) kadar `answered_` üzerinde bekler. UDP'de her 250 ms'de uyanır ve aynı gövdeyi yeniden gönderir (yeniden mühürlenmiş); sunucu aynı id'ye tekrar cevap verir, ama onu yeniden çalıştırmaz. Sonunda yuvayı siler. Cevap yoksa: gönderildiyse ve hâlâ canlıysa `error` `timeout`, yoksa `network_error`; ve son tarihe kadar sessiz kalan bir UDP yolu canlı değil olarak işaretlenir ("onu unutmuş bir NAT ya da oturumu unutmuş bir sunucu"). Çağıranlar: `Link::call`, `Room::say` (rooms.cpp, bölüm 4).
+#### `Link::request(body, error, wait_ms)`
+Bir gövde gönderir ve cevabının gövdesini bekler, `wait_ms` ya da 0 ise olağan süre. Sığmazsa `too_large`. Yeni bir id alır, `replies_` içinde boş bir yuva yapar, gönderir. Sonra cevaba, bağlantının ölmesine ya da son tarihe kadar `answered_` üzerinde bekler. UDP'de 250 ms'de bir uyanır ve aynı gövdeyi (yeniden mühürleyip) tekrar gönderir; sunucu aynı id'ye çağrıyı yeniden çalıştırmadan bir kez daha cevap verir. Sonunda yuvayı kaldırır. Cevap yoksa: bağlantı hâlâ canlıysa `timeout`, ve bu arada hiçbir şey duyulmadıysa bağlantı gitmiş sayılır (`silent_`: onu unutan bir NAT ya da sunucu). Bağlantı bittiyse: çağrı gitmişse `connection_lost`, hiç bütünüyle gitmediyse `network_error`. Çağıranlar: `Link::call`, `Link::answers`, `Room::say` (rooms.cpp, bölüm 4).
 
 #### `Link::post(body)`
-Beklemeden gönderir (UDP kaybedebilir). Sığmazsa ya da yazma başarısız olursa false. `Room::post`, girdiler (inputs) ve onaylar (acks) için kullanır.
+Bir sonrakinin eskittiğini beklemeden gönderir. UDP onu kaybedebilir; TCP'de ağ hiçbir şey almazken yalnızca en yeniler bekler. Sığmazsa ya da bağlantı koptuysa false. `Room::post` girdiler, hareketler, pong'lar ve ack'ler için kullanır.
 
 #### `Link::shutdown()`
 `stopping_`'i ayarlar ve `alive_`'ı temizler, bekleyenleri uyandırır. Okuyucuyu beklemez, bu yüzden okuyucunun kendi iş parçacığından çağırmak güvenlidir. Soketleri kapatmaz.
 
 #### `Link::close()`
-`shutdown` çağırır, sonra okuyucu iş parçacığını join eder (okuyucunun kendisinden çağrılırsa detach eder), sonra iki soketi de kapatır. İki kez çağırmak güvenlidir.
+`shutdown` çağırır, sonra okuyucu iş parçacığını bekler (okuyucunun kendisinden çağrılırsa ayırır), sonra TCP'nin hâlâ göndermesi gerekenlere bir an verir ve iki soketi kapatır. İki kez çağırmak güvenlidir.
 
 #### `Link::read()` (özel, okuyucu iş parçacığı)
-UDP: 64 KiB'lık bir tampona 200 ms süreli `Datagram::receive`, her paket `take`'e gider; `kFailed` veya `kClosed` döngüyü bitirir. TCP: `readable(200)`, bir `receive`, bir tampona ekleme, sonra çerçeveleri kesme: 4 baytlık bir boyut (`kMaxIncoming`'den büyükse bağlantı kayıp olarak biter), tüm çerçeveyi bekle, `take`. `take`'ten ya da geri çağrıdan gelen bir istisna yalnızca o paketi düşürür. Döngüden sonra: `alive_` temizlenir; bekleyenler uyandırılır; bağlantı canlıydıysa ve durması söylenmediyse `lost_` çağrılır. İstemcinin kapattığı bir bağlantı kayıp olarak bildirilmez.
+UDP: 64 KiB'lık bir tampona 200 ms süreyle `Datagram::receive`, her paket `take`'e gider; `kFailed` ya da `kClosed` döngüyü bitirir, bütün süresi boyunca hiçbir şey duymayan bir çağrı da: bir UDP road'unun gittiğini başka hiçbir şey söylemez. TCP: `ready(200)`, `Outbox`'ta bir şey varken yazacak yer için de; onu göndermeyi sürdürür ve bütün bir `timeout_ms_` boyunca hiçbir şey almayan ağ bağlantıyı bitirir. Sonra tek `receive`, tampona ekleme, çerçeve kesme: 4 baytlık boyut (`kMaxIncoming`'den büyüğü bağlantıyı kayıp olarak bitirir), bütün çerçeveyi bekleme, `take`. `take`'ten ya da callback'ten gelen istisna yalnızca o paketi düşürür. Döngüden sonra: `alive_` temizlenir; bekleyenler uyandırılır; bağlantı canlıysa ve durması söylenmediyse `lost_` çağrılır. Client'ın kapattığı bir bağlantı kayıp bildirilmez.
 
 #### `Link::take(packet)` (özel)
-Çok kısa olan ya da yanlış sürüm baytlı olan ya da etiketi tutmayan bir paketi sessizce atar (UDP paketini herkes gönderebilir). Nonce, `kFromServer` + 3 sıfır bayt + başlıktaki 8 sayaç baytıdır. Bundan sonra `last_used_`'ı günceller. Tür `kPush`: gövdeyle `push_`'u çağırır. Tür `kProbe`: sunucu, cihaz ağ değiştirdikten sonra (Wi-Fi'dan mobile) yeni bir adresi doğrulayabilsin diye aynı gövdeyle `kProbeBack` (id 0) olarak hemen cevap verir. Tür `kResponse`: bekleyen yuvayı id ile bulur, gövdeyi saklar ve bekleyenleri uyandırır; bilinmeyen bir id yok sayılır. Diğer türler yok sayılır. Açılan bir paketin sayacı önce `Window::take`'ten geçer, daha önce gelmiş bir paket etiketi yanlış olan gibi atılır.
+Çok kısa olan ya da yanlış sürüm baytlı olan ya da etiketi tutmayan bir paketi sessizce atar (UDP paketini herkes gönderebilir). Nonce, `kFromServer` + 3 sıfır bayt + başlıktaki 8 sayaç baytıdır. Bundan sonra `used_`'ı günceller. Tür `kPush`: gövdeyle `push_`'u çağırır. Tür `kProbe`: sunucu, cihaz ağ değiştirdikten sonra (Wi-Fi'dan mobile) yeni bir adresi doğrulayabilsin diye aynı gövdeyle `kProbeBack` (id 0) olarak hemen cevap verir. Tür `kResponse`: bekleyen yuvayı id ile bulur, gövdeyi saklar ve bekleyenleri uyandırır; bilinmeyen bir id yok sayılır. Diğer türler yok sayılır. Açılan bir paketin sayacı önce `Window::take`'ten geçer, daha önce gelmiş bir paket etiketi yanlış olan gibi atılır.
 
 ### `src/pico.hpp` — picotls yapıştırıcı arayüzü
 
@@ -406,7 +440,7 @@ Mbed TLS'in varsayılan yapılandırmasından sonra okunur. `MBEDTLS_THREADING_C
 | `kMaxBody` (http) | 64 MiB | Bellekte tutulan en büyük cevap |
 | Okuma parçası (http) | 16 KiB | Her `more` başına okunan bayt |
 | Akış parçası (http) | 64 KiB | Bir adımda gönderilen `Source` baytı |
-| Havuz yeniden denemeleri | 2 deneme | Yalnızca hiçbir şey vermeyen, yeniden kullanılmış bağlantı için |
+| Havuz tekrarları | 2 deneme | Yalnızca hiçbir şey vermemiş, yeniden kullanılan bir bağlantı ve iki kez gidebilen ya da hiç bütünüyle gitmemiş bir istek için |
 | `net::kTimeout`, `kClosed`, `kFailed` | -1, -2, -3 | Özel okuma/yazma sonuçları |
 | Varsayılan portlar | 443 / 80 | URL'de yoksa https / http |
 | `kKeySize` (kem) | 32 bayt | HKDF'den bağlantı anahtarı |
@@ -422,6 +456,10 @@ Mbed TLS'in varsayılan yapılandırmasından sonra okunur. `MBEDTLS_THREADING_C
 | `kResendMs` | 250 ms | UDP istek yeniden gönderim aralığı |
 | `kListenMs` | 200 ms | Okuyucu uyanma aralığı |
 | `kStale` | 4 dakika | `Link::stale` eşiği |
+| `kRested` (http) | 40 s | Bundan uzun sessiz kalan bir bağlantıya iki kez gidemeyen istek verilmez |
+| `kLookMs` (net) | 50 ms | Bir beklemenin durması gerekip gerekmediğine ne sıklıkla baktığı |
+| `kMaxOffered` (net) | 32 | Ağ hiçbir şey almazken bekleyen girdiler |
+| `kFinishMs` (net) | 500 ms | Kapanan bir bağlantının hâlâ göndermesi gerekenler için beklediği süre |
 | Link şifreleri | 6 | chacha20_poly1305, aes_256_gcm, aes_128_gcm, aria_256_gcm, aes_256_gcm_siv, aes_128_gcm_siv |
 
 ## Isıran şeyler
@@ -429,12 +467,12 @@ Mbed TLS'in varsayılan yapılandırmasından sonra okunur. `MBEDTLS_THREADING_C
 - Bir `Pool` tek iş parçacığı içindir. `Realtime` ve her işçi iş parçacığı kendi havuzunu yapar.
 - Havuz anahtarı `Url::text()`'tir. Aynı host ve porta ama farklı `base`'e sahip iki URL iki ayrı bağlantıdır.
 - Hata cevapları (2xx olmayan) asla bir `sink`'e gitmez; `Response::body` içinde kalır, böylece başarısız bir indirme dosyaya çöp yazmaz.
-- Bir çağrı yeni bir bağlantıda yeniden denenmez ve zaman aşımından sonra da denenmez, çünkü sunucu onu çalıştırmış olabilir. Yalnızca hiçbir şey döndürmeyen eski, yeniden kullanılmış bir bağlantı yeniden denenir.
+- Bütünüyle giden bir istek yalnızca iki kez gidebiliyorsa (`Request::twice` ya da GET) yeniden gönderilir, sunucu onu çalıştırmış olabilir. Hiç bütünüyle gitmeyen her zaman yeniden gidebilir, ikisini `left()` ayırır.
 - Sink'siz `Content-Length` 64 MiB ile sınırlıdır; chunked sınırı da 64 MiB'dir; "kapanana kadar" durumu sınırı yalnızca okumalar arasında denetler.
-- `Socket::send`, her şey yazılana kadar döner; soket bloklanmışsa bloklar (soketler `connect`'ten sonra bloklama kipindedir).
+- Soketler asla bloklamaz. `Socket::send` sonu olan bir bekleme yapar ve client'ın iş parçacıklarına aittir; oyunun iş parçacığından gelebilecek bir çağrı, hiç beklemeyen bir `Outbox`'tan geçer.
 - `Datagram::receive` bir alma hatasını `kTimeout`'a çevirir, bu yüzden ölü bir UDP yolu yalnızca `Link::request` içindeki eksik cevaplardan anlaşılır.
 - UDP `Link::request`, aynı gövdeyi her 250 ms'de yeni bir sayaçla yeniden gönderir; sunucu aynı id'ye çağrıyı iki kez çalıştırmadan tekrar cevap vermelidir (bu sunucunun işidir).
-- Zaman aşımına uğrayan bir UDP isteği bağlantıyı canlı değil olarak işaretler; istemci yeni bir bağlantı açmalıdır.
+- Hiçbir şey duyulmadan zaman aşımına uğrayan bir UDP isteği bağlantıyı bitirir; istemci yeni bir bağlantı açmalıdır.
 - `Link::close`, okuyucu iş parçacığının geri çağrılarından kendini bekleyecek biçimde çağrılmamalıdır: bu durumda detach eder. Oradan `shutdown` kullanın.
 - Etiketi tutmayan bir paket sessizce atılır, bu yüzden yanlış bir anahtar zaman aşımı gibi görünür.
 - Sayaçlar: `counter_` yeniden gönderimler dahil her mühürlenen pakette yükselir; bir sayacı ya da nonce'u yeniden kullanmayın.

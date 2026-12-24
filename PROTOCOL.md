@@ -43,7 +43,9 @@ A status below 400 is a success and its body is the answer, JSON. A status of 40
 
 `error` is a code the game can act on, like `not_signed_in`, `token_expired`, `key_not_found`, `email_taken`, `sdk_disabled` or `rate_limited`. `retryAfter` comes with `rate_limited`, in seconds. A body without `error` is `server_error`.
 
-Errors that never reached the server are made by the SDK, with status 0: `network_error`, `timeout`, `certificate_error`, `tls_error` and `unknown_method`.
+Errors without an answer are made by the SDK, with status 0: `network_error`, `connection_lost`, `timeout`, `certificate_error`, `tls_error` and `unknown_method`.
+
+A call that got no answer may have run. An SDK tells the game what it knows: `network_error` is a call that never left whole, so no server ran it, `connection_lost` is one that left before its connection broke, and after a `timeout` nobody knows. An SDK sends a call again by itself only in the first case, after a `421`, a `503` with `busy` or `wrong_connection`, which say that the server didn't run it, or when the call changes nothing, like `data.get`. The same holds for the bytes of a file: an upload whose last byte left isn't sent another way. A connection that was quiet for long, or over which a device slept, may be gone without a word: before a write goes on it the SDK asks for a sign of life, with a ping on a WebSocket and a call of any name on the others, whose answer is `unknown_method`.
 
 Three headers can come with any answer:
 
@@ -76,7 +78,7 @@ Every call goes to the home. It is empty when the server that was asked holds th
 
 The SDK keeps the home on the device together with the given address it belongs to, and drops it when the game comes with another one. At a start the given address has the last word: what it answers replaces the kept home, and only while it doesn't answer, for 3 seconds at most, the calls go to the kept one.
 
-A server that doesn't hold the game answers `421` with `{ "home": "<address>" }`, the SDK moves there and sends the same call once more. Only the given address and the current home are heard, a `421` of a server the game left meanwhile says nothing. A home that can't be reached may be a stale note: the SDK asks the given address again, not more than once in 10 seconds, and tries the call once more when the game lives somewhere else now.
+A server that doesn't hold the game answers `421` with `{ "home": "<address>" }`, the SDK moves there and sends the same call once more. Only the given address and the current home are heard, a `421` of a server the game left meanwhile says nothing. A home that can't be reached may be a stale note: the SDK asks the given address again, not more than once in 10 seconds, and tries the call once more when the game lives somewhere else now and the call can go again.
 
 Servers of one network may have names on different domains. An address counts when it is `http` or `https` with a host, a port and a path and nothing else, and a game given over `https` takes only `https` ones. The same holds for the `url` of a room and the `probe` of a region.
 
@@ -140,7 +142,7 @@ Three methods only exist on a connection that stays open:
 
 An entry is `{ path, value, version, updatedAt, access }`. `next` is where `realtime.list` with `{ path, after: next }` continues, null on the last page. The empty path hears the whole game.
 
-A change can come twice, the SDK drops one whose `revision` isn't newer than the last it saw for that path. A pushed change can also be lost, so the SDK pings every 20 seconds: when the revision isn't the one it knows it calls `realtime.sync` with `{ since }` and gets `{ revision, reset, changes }`. `reset` means too much was missed, the SDK subscribes to every path again. After a sign in or a sign out it does the same, what a client may hear depends on who it is. A socket that breaks is opened again after a second, then waits twice as long each time up to 30 seconds, with a random part so a server that comes back isn't hit by every client at once.
+A change can come twice, the SDK drops one whose `revision` isn't newer than the last a listener heard for that path. A pushed change can also be lost, so the SDK pings every 20 seconds: it keeps for each path it listens to the revision up to which nothing is missing, from the answer of its `realtime.subscribe` or of the last `realtime.sync`, and when the oldest of them is behind it calls `realtime.sync` with that one in `{ since }` and gets `{ revision, reset, changes }`. `reset` means too much was missed, the SDK subscribes to every path again. After a sign in or a sign out it does the same, what a client may hear depends on who it is. A socket that breaks is opened again after a second, then waits twice as long each time up to 30 seconds, with a random part so a server that comes back isn't hit by every client at once.
 
 ## Rooms
 
@@ -274,7 +276,7 @@ Over UDP anyone can write any address in a packet, so the server only sends free
 
 A room over a link speaks like on its socket: in the binary format the body of a request is the call packet and the response is the reply packet, in JSON a request is `{ method: <type>, params: { data } }`. Inputs and pongs are requests whose response nobody waits for.
 
-The server forgets a session that stayed quiet for five minutes. The realtime module pings every 5 seconds over UDP and every 20 over anything else, a router forgets a quiet UDP road too. A UDP link that gets no answer within the timeout is gone, the client opens a new session when it needs one.
+The server forgets a session that stayed quiet for five minutes. The realtime module pings every 5 seconds over UDP and every 20 over anything else, a router forgets a quiet UDP road too. A UDP link that hears nothing at all while a call waits its whole timeout is gone, the client opens a new session when it needs one.
 
 ## WebTransport
 

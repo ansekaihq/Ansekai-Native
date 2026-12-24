@@ -52,8 +52,9 @@ namespace
 /**
  * Constructor
  */
-Socket::Socket(const tls::Config &tls, int timeout_ms) : tls_(tls), timeout_ms_(timeout_ms)
+Socket::Socket(const tls::Config &tls, int timeout_ms, const net::Stop *stop) : tls_(tls), timeout_ms_(timeout_ms), stop_(stop)
 {
+    socket_.stop_with(stop_);
 }
 
 /**
@@ -101,8 +102,11 @@ bool Socket::open(const http::Url &url, const std::string &target, std::string &
         host += ":" + std::to_string(url.port);
     }
 
-    if (!send_bytes("GET " + url.base + target + " HTTP/1.1\r\nHost: " + host + "\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: " + key +
-                    "\r\nSec-WebSocket-Version: 13\r\n\r\n"))
+    std::string ask = "GET " + url.base + target + " HTTP/1.1\r\nHost: " + host + "\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: " + key +
+                      "\r\nSec-WebSocket-Version: 13\r\n\r\n";
+    auto bytes = reinterpret_cast<const unsigned char *>(ask.data());
+
+    if ((session_ ? session_->send(bytes, ask.size()) : socket_.send(bytes, ask.size(), timeout_ms_)) < 0)
     {
         error = "network_error";
         return false;
@@ -158,8 +162,10 @@ bool Socket::open(const http::Url &url, const std::string &target, std::string &
     if (session_)
     {
         session_->stop_waiting();
+        outbox_.seal_with([this](const std::string &message, std::string &out) { return session_->seal(message, out); });
     }
 
+    heard_.heard();
     alive_ = true;
     return true;
 }
@@ -206,12 +212,15 @@ std::optional<json> Socket::request(json message, std::string &error)
 
     message["id"] = id;
 
-    if (!alive_ || !write(kText, message.dump()))
+    uint64_t end = 0;
+
+    if (!alive_ || !write(kText, message.dump(), &end))
     {
+        error = end != 0 && left(end) ? "connection_lost" : "network_error";
+
         std::lock_guard lock(waiting_mutex_);
 
         replies_.erase(id);
-        error = "network_error";
         return std::nullopt;
     }
 
@@ -220,13 +229,47 @@ std::optional<json> Socket::request(json message, std::string &error)
     auto reply = std::move(replies_[id]);
 
     replies_.erase(id);
+    lock.unlock();
 
-    if (!reply)
+    if (!reply && heard)
     {
-        error = heard ? "network_error" : "timeout";
+        error = left(end) ? "connection_lost" : "network_error";
+    }
+    else if (!reply)
+    {
+        error = "timeout";
+        silent_ = silent_ || quiet().count() >= timeout_ms_;
     }
 
     return reply;
+}
+
+bool Socket::left(uint64_t end)
+{
+    std::lock_guard lock(io_);
+
+    return outbox_.left(end);
+}
+
+// A ping of WebSocket, the server answers it by itself
+bool Socket::answers(int wait_ms)
+{
+    uint64_t before;
+
+    {
+        std::lock_guard lock(waiting_mutex_);
+
+        before = pongs_;
+    }
+
+    if (!alive_ || !write(kPing, ""))
+    {
+        return false;
+    }
+
+    std::unique_lock lock(waiting_mutex_);
+
+    return answered_.wait_for(lock, std::chrono::milliseconds(wait_ms), [this, before] { return pongs_ != before || !alive_; }) && alive_;
 }
 
 std::string Socket::protocol() const
@@ -239,9 +282,14 @@ bool Socket::alive() const
     return alive_;
 }
 
-bool Socket::send(const std::string &payload, bool binary)
+bool Socket::send(const std::string &payload, bool binary, uint64_t *end)
 {
-    return alive_ && write(binary ? kBinary : kText, payload);
+    return alive_ && write(binary ? kBinary : kText, payload, end);
+}
+
+bool Socket::offer(const std::string &payload, bool binary)
+{
+    return alive_ && write(binary ? kBinary : kText, payload, nullptr, true);
 }
 
 /**
@@ -274,6 +322,16 @@ void Socket::close()
 
     std::lock_guard lock(io_);
 
+    outbox_.finish(socket_);
+
+    // The end of TLS follows what left already, a network that takes nothing doesn't get it
+    if (session_ && !outbox_.waiting())
+    {
+        std::string last = session_->goodbye();
+
+        socket_.send_some(reinterpret_cast<const unsigned char *>(last.data()), last.size());
+    }
+
     session_.reset();
     socket_.close();
 }
@@ -290,8 +348,8 @@ void Socket::shutdown()
     fail_waiting();
 }
 
-// A frame of the client is always masked, the server refuses one that isn't
-bool Socket::write(int opcode, const std::string &payload)
+// A frame of the client is always masked, the server refuses one that isn't. It never waits: what the network doesn't take now the reader sends on
+bool Socket::write(int opcode, const std::string &payload, uint64_t *end, bool offered)
 {
     std::string frame;
     std::size_t size = payload.size();
@@ -336,15 +394,22 @@ bool Socket::write(int opcode, const std::string &payload)
         frame += static_cast<char>(payload[index] ^ mask[index % 4]);
     }
 
-    return send_bytes(frame);
-}
-
-bool Socket::send_bytes(const std::string &bytes)
-{
     std::lock_guard lock(io_);
-    auto data = reinterpret_cast<const unsigned char *>(bytes.data());
 
-    return (session_ ? session_->send(data, bytes.size()) : socket_.send(data, bytes.size())) >= 0;
+    if (offered)
+    {
+        outbox_.offer(std::move(frame));
+    }
+    else if (auto added = outbox_.add(frame); !added)
+    {
+        return false;
+    }
+    else if (end)
+    {
+        *end = *added;
+    }
+
+    return outbox_.flush(socket_);
 }
 
 // The thread of the socket: it waits without the lock, so calls go out while nothing comes in
@@ -355,8 +420,16 @@ void Socket::read()
 
     while (!stopping_ && !broke)
     {
+        bool waiting;
+
+        {
+            std::lock_guard lock(io_);
+
+            waiting = outbox_.waiting();
+        }
+
         // What came together with the answer to the upgrade is read already, the socket doesn't show it anymore
-        int ready = std::exchange(first, false) ? 1 : socket_.readable(kListenMs);
+        int ready = std::exchange(first, false) ? 1 : socket_.ready(kListenMs, waiting);
 
         if (ready < 0)
         {
@@ -364,13 +437,16 @@ void Socket::read()
             break;
         }
 
-        if (ready == 0)
-        {
-            continue;
-        }
-
         {
             std::lock_guard lock(io_);
+
+            // A network that takes nothing for as long as a call may wait is gone, what came before is still read
+            bool cut = !outbox_.flush(socket_) || outbox_.stuck(timeout_ms_);
+
+            if (ready == 0 && !cut)
+            {
+                continue;
+            }
 
             // Read everything there is, TLS may hold more than the socket shows
             while (true)
@@ -380,11 +456,12 @@ void Socket::read()
 
                 if (read > 0)
                 {
+                    heard_.heard();
                     buffer_.append(reinterpret_cast<const char *>(chunk), static_cast<std::size_t>(read));
                     continue;
                 }
 
-                broke = read != net::kTimeout;
+                broke = cut || read != net::kTimeout;
                 break;
             }
         }
@@ -494,12 +571,16 @@ bool Socket::frames()
 
         if (opcode == kPing)
         {
-            write(kPong, payload);
+            write(kPong, payload, nullptr, true);
             continue;
         }
 
         if (opcode == kPong)
         {
+            std::lock_guard lock(waiting_mutex_);
+
+            pongs_++;
+            answered_.notify_all();
             continue;
         }
 

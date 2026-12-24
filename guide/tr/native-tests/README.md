@@ -8,7 +8,7 @@ Bu modül **kütüphanenin kendisi değil**. Kütüphanenin etrafındaki, onu de
 
 - `CMakeLists.txt` ve `cmake/no_check.cmake`: SDK'yı ve tüm üçüncü parti kütüphaneleri derler.
 - `examples/*.c`: yedi küçük C programı (smoke, rooms, live, links, files, sync, dns). C API'yi gösterirler ama asıl işleri, backend'in uçtan uca testleri tarafından gerçek bir sunucuya karşı çalıştırılmaktır.
-- `tests/*`: sunucu istemeyen ya da kütüphanenin içine uzanan küçük test programları (`timeline.c`, `siv.cpp`, `storage.cpp`, `tls_group.cpp` ve sunucuları `server.cpp` içinde olan `wire.cpp`, `http.cpp`, `roads.cpp`, `client.cpp`) ve `LD_PRELOAD` ile yüklenen hata enjeksiyon kütüphanesi `netfault.c`.
+- `tests/*`: sunucu istemeyen ya da kütüphanenin içine uzanan küçük test programları (`timeline.c`, `siv.cpp`, `storage.cpp`, `tls_group.cpp` ve sunucuları `server.cpp` içinde olan `wire.cpp`, `http.cpp`, `roads.cpp`, `client.cpp`, `calls.cpp`) ve `LD_PRELOAD` ile yüklenen hata enjeksiyon kütüphanesi `netfault.c`.
 
 Kısaca kullanılan kelimeler:
 
@@ -56,13 +56,13 @@ Tüm bağlantılar [part-1.md](part-1.md) dosyasına gider.
 | `examples/sync.c` | senkronize nesneler ve hile önleme düzeltmesi | [part-1](part-1.md#examplessyncc--senkronize-nesneler-hile-önleme-düzeltmesi) |
 | `tests/netfault.c` | hata enjeksiyonu (`getaddrinfo`, `connect`, `recv`) | [part-1](part-1.md#testsnetfaultc--ld_preload-ile-hata-enjeksiyonu) |
 | `tests/siv.cpp` | bilinen vektörlere karşı AES-GCM-SIV | [part-1](part-1.md#testssivcpp--bilinen-vektörlere-karşı-aes-gcm-siv) |
-| `tests/server.hpp`, `tests/server.cpp` | aşağıdaki dört testin küçük sunucusu | [part-1](part-1.md#testsserverhpp-ve-testsservercpp--içeri-uzanan-testlerin-sunucusu) |
-| `tests/wire.cpp`, `tests/http.cpp`, `tests/roads.cpp`, `tests/client.cpp` | içeriden kütüphane: paketler ve JSON, HTTP, link ve WebSocket, bütün client | [part-1](part-1.md#testswirecpp-testshttpcpp-testsroadscpp-testsclientcpp--içeriden-kütüphane) |
+| `tests/server.hpp`, `tests/server.cpp` | aşağıdaki beş testin küçük sunucusu | [part-1](part-1.md#testsserverhpp-ve-testsservercpp--içeri-uzanan-testlerin-sunucusu) |
+| `tests/wire.cpp`, `tests/http.cpp`, `tests/roads.cpp`, `tests/client.cpp`, `tests/calls.cpp` | içeriden kütüphane: paketler ve JSON, HTTP, link ve WebSocket, bütün client, kopan bağlantılar | [part-1](part-1.md#testswirecpp-testshttpcpp-testsroadscpp-testsclientcpp-testscallscpp--içeriden-kütüphane) |
 | `tests/storage.cpp` | oturum dosyasının izinleri | [part-1](part-1.md#testsstoragecpp--oturum-dosyasının-izinleri) |
 | `tests/timeline.c` | C API'nin interpolasyon timeline'ı | [part-1](part-1.md#teststimelinec--c-apinin-timelineı) |
 | `tests/tls_group.cpp` | TLS ya da QUIC bağlantısının hangi anahtar değişiminde anlaştığı | [part-1](part-1.md#teststls_groupcpp--bir-bağlantı-hangi-anahtar-değişiminde-anlaştı) |
 | ayarlar ve sınırlar | sürümler, ortam değişkenleri, zaman aşımları | [part-1](part-1.md#ayarlar-sabitler-ve-sınırlar) |
-| tuzaklar | ısıran şeyler | [part-1](part-1.md#ısıran-şeyler) |
+| tuzaklar | ısıran şeyler | [part-1](part-1.md#isıran-şeyler) |
 | tarifler | nasıl değiştirilir | [part-1](part-1.md#nasıl-değiştirilir) |
 
 Tüm modülün mimarisi: [tests/ARCHITECTURE.tr.md](../../../tests/ARCHITECTURE.tr.md).

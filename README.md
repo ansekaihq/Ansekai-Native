@@ -37,7 +37,19 @@ ansekai_poll(client);
 ansekai_destroy(client);
 ```
 
-Calls never block. Each one returns a request id and the network work happens on threads of the SDK, `threads` of them, 3 by default. The callbacks run inside `ansekai_poll`, on the thread that calls it, so an engine calls it once a frame on its main thread and touches its scene from the callbacks safely. The strings of a result live until the callback returns, copy what you keep.
+Calls never block. Each one returns a request id and the network work happens on threads of the SDK, `threads` of them, 3 by default. The callbacks run inside `ansekai_poll`, on the thread that calls it, so an engine calls it once a frame on its main thread and touches its scene from the callbacks safely. The strings of a result live until the callback returns, copy what you keep. No function waits for the network, also not `ansekai_room_input` and `ansekai_sync_move`: while it takes nothing the newest 32 inputs of a room wait and the older ones are dropped.
+
+### When no answer came
+
+A call without an answer has `status` 0, and `error` says whether the server may have run it:
+
+| `error` | What happened | What a game does |
+| --- | --- | --- |
+| `network_error` | It never reached a server whole | Send it again when the network is back |
+| `connection_lost` | It left and the connection broke before the answer | It may have run: read first, then decide |
+| `timeout` | No answer came within `timeout_ms` | The same |
+
+The SDK sends a call again by itself only when that can't run it twice: after `network_error` on a connection that broke, and for calls that change nothing, like `data.get`. `data.increment`, a plugin call or an upload never goes twice. A write with a `version` is safe to repeat, the server refuses the second one.
 
 `ansekai_call` reaches every method of the protocol with its JSON parameters. Auth has its own functions too because the session belongs to the core: it is saved in `storage_path` and read back on the next run, the token goes with every call, and a session the server ended is gone from the device. Without `storage_path` the session lives in memory until the client is destroyed.
 
@@ -104,7 +116,7 @@ The binary format is smaller and carries vectors, the JSON one is easier to read
 
 A room whose template asks for TCP, UDP or WebTransport is joined over it when the server is `https`, a network that blocks it falls back to the WebSocket every room has. WebTransport carries only the binary format, a room joined in JSON takes the WebSocket. `ansekai_room_protocol` says which one a room uses.
 
-`ansekai_destroy` drops calls that are still waiting. A call already on the network finishes first, it waits at most `timeout_ms`.
+`ansekai_destroy` drops calls that are still waiting and stops uploads, downloads and waits in line at once. A call already on the network has 3 seconds to finish, or `timeout_ms` when that is less. A callback may destroy the client it came from, no other callback runs after it.
 
 ### Drawing others smoothly
 

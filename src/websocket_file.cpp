@@ -34,10 +34,11 @@ std::optional<json> Socket::file(const FileMove &move, std::string &error)
 
 std::optional<json> Socket::send_file(const tls::Config &tls, int timeout_ms, const http::Url &url, const FileMove &move, std::string &error)
 {
-    auto own = std::make_unique<Socket>(tls, timeout_ms);
+    auto own = std::make_unique<Socket>(tls, timeout_ms, move.stop);
 
     if (!own->open(url, "/api/socket/file", error))
     {
+        error = move.stop && move.stop->passed() ? "aborted" : "network_error";
         return std::nullopt;
     }
 
@@ -78,16 +79,38 @@ std::optional<json> Socket::move_file(const FileMove &move, std::string &error)
         }
     };
 
-    if (!write(kText, move.head))
+    // Wait until the network took what was written, an answer may come meanwhile. False when it broke, stopped or took nothing for the whole wait
+    auto sent_on = [&]
     {
-        error = "network_error";
+        while (outbox_.waiting() && !reply)
+        {
+            if (stop_ && stop_->passed())
+            {
+                error = "aborted";
+                return false;
+            }
+
+            if (!pump(kFileWaitMs) || outbox_.stuck(timeout_ms_))
+            {
+                error = "network_error";
+                return reply.has_value();
+            }
+        }
+
+        return true;
+    };
+
+    if (!write(kText, move.head) || !sent_on())
+    {
+        error = error.empty() ? "network_error" : error;
         return std::nullopt;
     }
+
+    uint64_t sent = 0;
 
     if (move.body)
     {
         char chunk[kFilePiece];
-        uint64_t sent = 0;
 
         // A refusal can come before the last byte, like for a file too big, the rest stays home then
         while (sent < move.body->size && !reply)
@@ -100,9 +123,15 @@ std::optional<json> Socket::move_file(const FileMove &move, std::string &error)
                 return std::nullopt;
             }
 
+            // A server that answered early may have closed already, its answer is read below
             if (!write(kBinary, std::string(chunk, static_cast<std::size_t>(read))))
             {
-                error = "network_error";
+                pump(0);
+                break;
+            }
+
+            if (!sent_on())
+            {
                 return std::nullopt;
             }
 
@@ -121,10 +150,25 @@ std::optional<json> Socket::move_file(const FileMove &move, std::string &error)
         }
     }
 
+    // The server can't have a file that never went out whole
+    bool whole = !move.body || (sent == move.body->size && !outbox_.waiting());
+
+    if (!whole && !reply)
+    {
+        error = "network_error";
+        return std::nullopt;
+    }
+
     auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms_);
 
     while (!broke && (!reply || got < length))
     {
+        if (stop_ && stop_->passed())
+        {
+            error = "aborted";
+            return std::nullopt;
+        }
+
         auto before = got;
         bool open = pump(kFileWaitMs);
 
@@ -141,7 +185,7 @@ std::optional<json> Socket::move_file(const FileMove &move, std::string &error)
 
         if (!open || std::chrono::steady_clock::now() > deadline)
         {
-            error = open ? "timeout" : "network_error";
+            error = open ? "timeout" : move.body ? "connection_lost" : "network_error";
             return std::nullopt;
         }
     }
@@ -154,10 +198,10 @@ std::optional<json> Socket::move_file(const FileMove &move, std::string &error)
     return reply;
 }
 
-// Read what came and take its frames, false when the server closed
+// Send on what waits, read what came and take its frames, false when the server closed
 bool Socket::pump(int wait_ms)
 {
-    int ready = socket_.readable(wait_ms);
+    int ready = socket_.ready(wait_ms, outbox_.waiting());
 
     if (ready < 0)
     {
@@ -169,6 +213,7 @@ bool Socket::pump(int wait_ms)
     if (ready > 0 || session_)
     {
         std::lock_guard lock(io_);
+        bool cut = !outbox_.flush(socket_);
 
         while (true)
         {
@@ -181,7 +226,7 @@ bool Socket::pump(int wait_ms)
                 continue;
             }
 
-            open = read == net::kTimeout;
+            open = !cut && read == net::kTimeout;
             break;
         }
     }

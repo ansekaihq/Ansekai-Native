@@ -95,7 +95,11 @@ namespace ansekai
         uint64_t call(const std::string &method, nlohmann::json params, Session session, Done done);
 
         // Run the callbacks of the calls that ended and of the changes that came, on this thread
+        // A callback may close the client, what still waits then is dropped
         int poll();
+
+        // No callback runs anymore, the threads end with the destructor
+        void close();
 
         // The signed in player as JSON, empty when nobody is
         std::string player();
@@ -119,6 +123,7 @@ namespace ansekai
 
         // A room this client joined, null after it was let go
         std::shared_ptr<Room> room(uint64_t handle);
+
 
         // Let a room go: it says leave, its socket closes and no more events come
         uint64_t leave(uint64_t handle);
@@ -163,6 +168,7 @@ namespace ansekai
         void later(std::function<void()> callback);
         const tls::Config &tls() const;
         int timeout_ms() const;
+        const net::Stop *stop() const; // Ends the waits of its connections with the client
 
     private:
         // What X-Ansekai-SDK says, like godot/1.0.1
@@ -177,6 +183,7 @@ namespace ansekai
             std::string token;
             Done done;
             std::function<Result(http::Pool &)> task; // Work of its own instead of a call, like waiting in line
+            uint64_t turn = 0;                        // Of a sign in or a sign out, a later one counts more
         };
 
         uint64_t start(std::function<Result(http::Pool &)> task, Done done);
@@ -200,16 +207,16 @@ namespace ansekai
         {
             std::atomic<uint64_t> done{0};
             std::atomic<uint64_t> total{0};
-            std::atomic<bool> cancelled{false};
+            net::Stop stop;
         };
 
         void work();
         Result run(http::Pool &pool, const Job &job, std::string &move);
         Result send(http::Pool &pool, const std::string &key, const std::string &method, const nlohmann::json &params, const std::string &token, bool again = false);
         Result over_http(http::Pool &pool, const std::string &method, const nlohmann::json &params, const std::string &token);
-        Result request(http::Pool &pool, const std::string &verb, const std::string &path, const nlohmann::json *body, const std::string &token, bool again = false);
         Result exchange(http::Pool &pool, http::Request request, const std::string &token, bool again = false, int busy = 0);
         bool retry(const http::Request &request, std::string &error);
+        void rest(double seconds, const net::Stop *stop);
         Result over_road(http::Pool &pool, const nlohmann::json &head, http::Source *body, const http::Request &request, bool &taken);
         std::shared_ptr<Road> file_session(http::Pool &pool);
         void heard_files(const Result &result);
@@ -217,6 +224,10 @@ namespace ansekai
         uint64_t transfer(std::function<Result(http::Pool &, Transfer &)> task, Done done);
         Result over_road(Road &road, const std::string &method, const nlohmann::json &params, const std::string &token);
         std::shared_ptr<Road> road_of(const std::string &key);
+        void drop(const std::string &key, const std::shared_ptr<Road> &road);
+        void retire(std::shared_ptr<Road> road);
+        void road_lost(const Road *road);
+        void close_roads();
         std::shared_ptr<Road> open_lane(http::Pool &pool, const std::string &key, const std::string &protocol);
         std::shared_ptr<link::Link> open_link(http::Pool &pool, const http::Url &url, const std::string &path, nlohmann::json body, bool udp, std::string &exchange, std::string &error);
         std::shared_ptr<wt::Transport> open_webtransport(const http::Url &url, int port, const std::string &target);
@@ -245,6 +256,8 @@ namespace ansekai
         std::string problem_;
         nlohmann::json session_; // {"token", "player", "expiresAt"} or null
         SessionListener session_listener_; // Under state_
+        uint64_t next_turn_ = 0;           // Sign ins and sign outs in the order the game asked for them, under state_
+        uint64_t session_turn_ = 0;        // The one the session comes from
         std::mutex state_;       // Guards the home and the session
         std::mutex locating_;    // One thread asks where the game lives, the others wait for its answer
 
@@ -253,6 +266,7 @@ namespace ansekai
         std::map<std::string, int> webtransport_ports_;   // By server, 0 where it has none
         std::string file_road_;                           // Where the bytes of files go, empty until a call of storage said
         std::shared_ptr<Road> file_session_;              // WebTransport for files alone, when storage is on another connection
+        std::vector<std::weak_ptr<Road>> retired_;        // Roads another one took over from, the last call on one closes it
         std::atomic<bool> webtransport_blocked_{false};   // The network let no QUIC through, the WebSocket stands in from then on
         std::mutex lanes_mutex_;
 
@@ -260,6 +274,9 @@ namespace ansekai
         std::mutex jobs_mutex_;
         std::condition_variable wake_;
         std::atomic<bool> stopping_{false};
+        std::atomic<bool> closed_{false};
+        net::Stop stop_;       // Files, roads that open and the realtime thread end with the client at once
+        net::Stop calls_stop_; // A call already on the network has a moment more
         uint64_t next_id_ = 1;
 
         std::deque<std::function<void()>> finished_;
@@ -269,9 +286,11 @@ namespace ansekai
         std::unique_ptr<Realtime> realtime_;
 
         std::map<uint64_t, std::shared_ptr<Room>> rooms_;
+        std::vector<std::weak_ptr<Room>> leaving_; // Rooms whose leave waits for its answer
         uint64_t next_room_ = 1;
         std::mutex rooms_mutex_;
         std::atomic<uint64_t> match_round_{0}; // Goes up when the game stops every wait in line
+        std::atomic<uint64_t> match_turn_{0};  // Goes up with every wait, a player has one place in line and the newest wait owns it
 
         std::map<uint64_t, std::shared_ptr<Transfer>> transfers_;
         std::mutex transfers_mutex_;

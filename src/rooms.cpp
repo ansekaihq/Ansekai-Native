@@ -157,7 +157,8 @@ bool Room::hello(const json &info, std::string &error)
 
     if (!greeting.error.empty())
     {
-        error = greeting.error;
+        // Whether the room heard it or not, this player isn't in it without the connection
+        error = greeting.error == "connection_lost" ? "network_error" : greeting.error;
         return false;
     }
 
@@ -270,16 +271,20 @@ ansekai::Result Room::say(const std::string &type, const json &data)
 
         writer.byte(wire::kCall).varint(id).text(type).value(data);
 
-        bool sent = transport ? transport->send(writer.bytes()) : socket->send(writer.bytes(), true);
+        uint64_t end = 0;
+        bool sent = transport ? transport->send(writer.bytes(), &end) : socket->send(writer.bytes(), true, &end);
         std::unique_lock lock(mutex_);
         bool heard = sent && answered_.wait_for(lock, std::chrono::milliseconds(client_.timeout_ms()), [this, id] { return replies_[id].has_value() || ended_; });
         auto packet = std::move(replies_[id]);
 
         replies_.erase(id);
+        lock.unlock();
 
         if (!packet)
         {
-            result.error = heard || !sent ? "network_error" : "timeout";
+            bool left = end != 0 && (transport ? transport->left(end) : socket->left(end));
+
+            result.error = sent && !heard ? "timeout" : left ? "connection_lost" : "network_error";
             return result;
         }
 
@@ -374,7 +379,7 @@ bool Room::post(const std::string &type, const json &data, const std::string &pa
         return false;
     }
 
-    return binary_ ? socket->send(packet, true) : socket->send(json{{"id", 0}, {"type", type}, {"data", data}}.dump(), false);
+    return binary_ ? socket->offer(packet, true) : socket->offer(json{{"id", 0}, {"type", type}, {"data", data}}.dump(), false);
 }
 
 void Room::leave()
@@ -547,8 +552,9 @@ bool Room::sample(uint32_t object, double time, float *position, float *rotation
 
 void Room::emit(RoomEvent event, const std::string &data, const std::string &error)
 {
-    client_.later([listener = listener_, handle = handle_, event, data, error] {
-        if (listener)
+    client_.later([&client = client_, listener = listener_, handle = handle_, event, data, error] {
+        // One that came before the game let the room go and still waited is none of its business anymore
+        if (listener && client.room(handle))
         {
             listener(handle, event, data, error);
         }

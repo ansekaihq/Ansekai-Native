@@ -8,7 +8,7 @@ Bu bölüm kütüphanenin kendisini değil, kütüphanenin çevresindeki dosyala
 
 - `CMakeLists.txt` ve `cmake/no_check.cmake`: SDK'nın ve tüm üçüncü taraf kütüphanelerinin nasıl derlendiği.
 - `examples/*.c`: yedi küçük program (smoke, rooms, live, links, files, sync, dns). C API örnekleridir, ama asıl işleri backend'in uçtan uca (end-to-end) testleri (`Ansekai/backend/tests/e2e/native.py`) tarafından, çalışan gerçek bir sunucuya karşı sürülmektir. Her biri `ok` yazdırıp 0 döndürür, ya da `FAILED <step>` yazdırıp 1 döndürür (kullanım hatası 2 döndürür).
-- `tests/*`: sunucu gerektirmeyen ya da kütüphanenin içine uzanan küçük test programları: `timeline.c`, `siv.cpp`, `storage.cpp`, `tls_group.cpp`, `wire.cpp`, `http.cpp`, `roads.cpp` ve `client.cpp` (kendi küçük sunucuları `server.cpp` içinde) ve `netfault.c` (`LD_PRELOAD` ile yüklenen bir hata enjeksiyonu (fault-injection) kütüphanesi).
+- `tests/*`: sunucu gerektirmeyen ya da kütüphanenin içine uzanan küçük test programları: `timeline.c`, `siv.cpp`, `storage.cpp`, `tls_group.cpp`, `wire.cpp`, `http.cpp`, `roads.cpp`, `client.cpp` ve `calls.cpp` (kendi küçük sunucuları `server.cpp` içinde) ve `netfault.c` (`LD_PRELOAD` ile yüklenen bir hata enjeksiyonu (fault-injection) kütüphanesi).
 
 ## Baştan sona nasıl çalışır
 
@@ -428,16 +428,18 @@ Bir program değil: 127.0.0.1 üzerinde, bir testin ne diyeceğini söylediği k
 - `Server(talk, certificate, old)`: boş bir portta dinler, her bağlantı `talk`'ı kendi iş parçacığında çalıştırır. Sertifika yoksa düz, varsa TLS'tir, `old` TLS 1.2'de durur. `port()`, `connections()`.
 - `Connection`: `write(bytes)`, `read()`, `read(size)` ve `request()` (gövdesiyle birlikte bir başlık).
 - `answers(reply)`: her isteğe, fonksiyonun o yol için verdiği `{status, body}` ile cevap veren bir `talk`.
+- `upgrade(request)`, `server_frame(opcode, text)`, `client_frame(connection)`: bir WebSocket'in karşı tarafı.
 - `check(ok, what)`: ok değilse `FAILED what` yazdırır.
 
-### `tests/wire.cpp`, `tests/http.cpp`, `tests/roads.cpp`, `tests/client.cpp` — içeriden kütüphane
+### `tests/wire.cpp`, `tests/http.cpp`, `tests/roads.cpp`, `tests/client.cpp`, `tests/calls.cpp` — içeriden kütüphane
 
 `ok` yazdırırlar ya da başarısız olan denetimi yazdırıp 1 döndürürler. Ansekai sunucusu gerekmez.
 
 - `wire.cpp`: boyutları sonunu aşan ya da başa saran paketler, sonu olmayan listeler, çok derin JSON, başka türden alanlar, UTF-8 olmayan metinler ve hangi host'ların bu makine sayıldığı.
 - `http.cpp`: sink ile ve sink'siz her boyutta parçalar, sonu olmayan başlıklar, neyin adres olup neyin olmadığı, içinde satır sonu olan bir başlık ve tek bir isteğin `timeout_ms`'i.
-- `roads.cpp`: `Window`, yeniden gönderilen bir paketi yalnızca bir kez duyan bir TCP link'i, başka hiçbir şey olmazken gelen ping'i ve yükseltme cevabıyla birlikte gelen ping'i yanıtlayan bir WebSocket (düz ve TLS), ve iyi mesajların arasında yanlış biçimli mesajlar ya da istisna fırlatan geri çağrılar.
+- `roads.cpp`: `Window`, yeniden gönderilen bir paketi yalnızca bir kez duyan bir TCP link'i, başka hiçbir şey olmazken gelen ping'i ve yükseltme cevabıyla birlikte gelen ping'i yanıtlayan bir WebSocket (düz ve TLS), ve iyi mesajların arasında yanlış biçimli mesajlar ya da istisna fırlatan geri çağrılar. Ayrıca TCP üzerindeki iki yol türü, yaşam belirtisi sorulunca cevap verirken ve vermezken.
 - `client.cpp`: bütün bir `Client`'ın hangi sunucuya gittiği: ilk başlangıcın home'u, yeni bir home, verilen adres kapalıyken saklanan home, başka bir adresin home'u, bir 421, giden bir home (bunun için 10 saniye bekler), https bir sunucunun home, oda ve bölge için adlandırdığı düz HTTP; bir istemcinin sertifikası; hibrit ile bilinen sunucular; her türlü yanlış biçimli cevap.
+- `calls.cpp`: bağlantı koptuğunda, sessizleştiğinde ya da yerini başkası aldığında bütün bir `Client`'ın ne yaptığı: bir yazma HTTP ve WebSocket üzerinden bir kez gider ve bir okuma sürer, bırakılan yoldaki çağrı cevabını alır, bütünüyle giden dosya bir kez gider, client'ını yok eden bir geri çağrı, oyunun durdurduğu bir yükleme, hiçbir şey okumayan bir sunucuya girdiler, bir yüklemenin ya da beklemenin ortasında biten client, bir çıkışın geçtiği giriş, ilk cevabı kaybolan sıra bekleyişi ve UDP'de kimsenin söylemediği bir değişiklik. `ONLY=ad` birini çalıştırır.
 
 ### `tests/tls_group.cpp` — bir bağlantı hangi anahtar değişiminde anlaştı
 

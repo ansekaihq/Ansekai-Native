@@ -97,6 +97,8 @@ One TLS connection over a `net::Socket`. Not copyable.
 
 - `Session(config, socket)`: holds references. The `Config` and the `Socket` must outlive the session.
 - `~Session()`.
+- `seal(message, out)`, `goodbye()`, `idle()`: see part 4.
+- `struct Wire`: how Mbed TLS reaches the network, through the socket or into a text.
 - `handshake(host, port, error)`: negotiates keys and checks that the certificate belongs to the host. Tries TLS 1.3 (picotls) first; on a server that only speaks TLS 1.2, and is not known for the hybrid, it uses `classic_handshake`. `port` is used to find a stored ticket for the same server. Returns false with an error code in `error`.
 - `stop_waiting()`: from now on a read never blocks; it returns `net::kTimeout` when nothing is there. Needed because another thread (the reader thread) polls the socket and only reads when data is ready. `ws::Socket::open` calls this after the upgrade.
 - `send(data, size)`: returns a count or a negative result.
@@ -139,6 +141,7 @@ Private members worth knowing:
 - `url_`: the URL it was opened with (used to open a second socket for files).
 - `masks_`: `std::mt19937` seeded from `std::random_device`, used for masks and the handshake nonce.
 - `waiting_mutex_`, `answered_` (condition variable), `replies_` (id to optional JSON), `next_id_` (starts at 1).
+Since a send never waits for the network: `outbox_` (a `net::Outbox` guarded by `io_`) holds what the network didn't take, `stop_` ends the waits of an open, `pongs_` counts the answers to the pings of `answers`. More public members: `offer`, `left`, `answers`.
 
 ### `src/websocket.cpp` — the WebSocket client
 
@@ -152,9 +155,9 @@ Encodes bytes to base64 with Mbed TLS. Allocates `((size+2)/3)*4+1` chars and tr
 
 SHA-1 of `key + kGuid`, then base64. This is what the server must answer in `Sec-WebSocket-Accept`, proof that it really speaks WebSocket.
 
-#### `Socket::Socket(tls, timeout_ms)`
+#### `Socket::Socket(tls, timeout_ms, stop)`
 
-Stores the config reference and timeout. Does nothing else; no connection yet.
+Stores the config reference, the timeout and the `Stop` of its waits. Does nothing else; no connection yet.
 
 #### `Socket::~Socket()`
 
@@ -164,7 +167,7 @@ Calls `close()`.
 
 Parameters: an `http::Url` (host, port, `secure`, `base` path prefix), and the target (path with query, such as `/api/socket?key=...&module=data`). Returns true on success; on failure `error` has a code.
 
-Steps: save `url_`; `socket_.connect` (error from net); if secure, create `tls::Session` and `handshake`; make 16 random bytes and base64 them as the key; build the `Host` header (IPv6 hosts in brackets, port added when it is not 443/80); send the upgrade request with `send_bytes`; read until `\r\n\r\n` (limit 64 KB and the timeout; a timeout gives `"timeout"`, other failures `"network_error"`); keep extra bytes after the header in `buffer_` (frames may follow in the same read). If the status line is not `HTTP/1.1 101`, the body is parsed as JSON and its `error` string is returned (like `invalid_key`), else `network_error`. The header is lowercased and `sec-websocket-accept:` is looked up and compared to `accept_for(key)`; a mismatch gives `network_error`. Last, `session_->stop_waiting()` and `alive_ = true`.
+Steps: save `url_`; `socket_.connect` (error from net); if secure, create `tls::Session` and `handshake`; make 16 random bytes and base64 them as the key; build the `Host` header (IPv6 hosts in brackets, port added when it is not 443/80); send the upgrade request; read until `\r\n\r\n` (limit 64 KB and the timeout; a timeout gives `"timeout"`, other failures `"network_error"`); keep extra bytes after the header in `buffer_` (frames may follow in the same read). If the status line is not `HTTP/1.1 101`, the body is parsed as JSON and its `error` string is returned (like `invalid_key`), else `network_error`. The header is lowercased and `sec-websocket-accept:` is looked up and compared to `accept_for(key)`; a mismatch gives `network_error`. Last, `session_->stop_waiting()`, the outbox seals with the session from here on, and `alive_ = true`.
 
 Side effects: opens a socket, does network I/O, may start TLS. It does not start the reader thread.
 Called from: `client.cpp` (module sockets, room sockets) and `send_file`.
@@ -180,7 +183,7 @@ Builds `{method, params}` (params must be an object, else an empty object), adds
 
 #### `Socket::request(message, error)`
 
-Sends any JSON message and waits for the reply with the same id. Takes an id under `waiting_mutex_`, puts an empty slot in `replies_`, sets `message["id"]`, and writes a text frame. If the socket is not alive or the write fails: erase the slot, error `network_error`. Otherwise waits up to `timeout_ms_` on `answered_` until the slot is filled or `alive_` becomes false. Result: the reply; or `nullopt` with `timeout` (nothing happened in time) or `network_error` (woken because the socket died).
+Sends any JSON message and waits for the reply with the same id. Takes an id under `waiting_mutex_`, puts an empty slot in `replies_`, sets `message["id"]`, and writes a text frame. Then waits up to `timeout_ms_` on `answered_` until the slot is filled or `alive_` becomes false. Result: the reply; or `nullopt` with `timeout` (and `silent_` when nothing at all was heard meanwhile), `connection_lost` (the socket ended after the frame left, see `left`) or `network_error` (the frame never left whole).
 Edge: many requests can be in flight at once, each waits on its own id. Used by `call` and by `rooms.cpp` (room calls in JSON mode).
 
 #### `Socket::protocol()`
@@ -191,29 +194,38 @@ Returns the string `"websocket"`.
 
 Returns the atomic `alive_` flag.
 
-#### `Socket::send(payload, binary)`
+#### `Socket::send(payload, binary, end)`
 
-Sends one message without waiting for any answer, text or binary. Returns false when not alive or the write failed. Used by rooms to send inputs and pongs.
+Sends one message without waiting for any answer, text or binary. Returns false when not alive or the socket broke. `end` gets the place where the message stops in everything this socket sends. Used by rooms for their calls.
+
+#### `Socket::offer(payload, binary)`
+
+The same for what the next one makes old, like inputs, moves and pongs: while the network takes nothing only the newest 32 wait.
+
+#### `Socket::left(end)`
+
+Did everything up to that place leave.
+
+#### `Socket::answers(wait_ms)`
+
+A ping of WebSocket and the wait for its pong, the server answers it by itself.
 
 #### `Socket::close()`
 
 Sets `stopping_`. If `alive_` was true, sends a close frame with code 1000 (bytes `0x03 0xE8`). Wakes waiters with `fail_waiting`. If a reader thread exists: when `close` is called from the reader thread itself (a callback closing the socket), it detaches the thread (a thread can't join itself); else it joins. Finally, under `io_`, resets the TLS session and closes the socket. Safe to call many times. Called by the destructor.
+What still has to go gets half a second (`Outbox::finish`) before the socket closes, then the `goodbye` of TLS.
 
 #### `Socket::shutdown()`
 
 Like `close` but without joining the reader or freeing anything: sets `stopping_`, sends the close frame if alive, wakes waiters. Safe from the socket's own thread; `close()` still frees later. Called from `rooms.cpp`.
 
-#### `Socket::write(opcode, payload)`
+#### `Socket::write(opcode, payload, end, offered)`
 
-Builds one masked frame: first byte `0x80 | opcode` (always a final frame; this client never splits), length in 7 bits, or 126 + 2 bytes, or 127 + 8 bytes; then a 4-byte random mask (taken under `io_`, since `masks_` is shared), then the payload XOR the mask. Client frames must be masked or the server refuses. Hands the frame to `send_bytes`. Returns its result.
-
-#### `Socket::send_bytes(bytes)`
-
-Locks `io_`, sends through TLS if there is a session, else through the plain socket. True if the result is not negative.
+Builds one masked frame: first byte `0x80 | opcode` (always a final frame; this client never splits), length in 7 bits, or 126 + 2 bytes, or 127 + 8 bytes; then a 4-byte random mask (taken under `io_`, since `masks_` is shared), then the payload XOR the mask. Client frames must be masked or the server refuses. Under `io_` the frame goes to the `Outbox` (`offered` for what may be left out) and the network gets what it takes now. It never waits, the reader sends the rest on. False when the socket broke.
 
 #### `Socket::read()`
 
-The reader thread. Loop while not stopping and not broken: `socket_.readable(kListenMs)` waits for data without holding the lock (so other threads can still write). Negative is a break; zero loops. When ready, under `io_` it reads everything available in 16 KB chunks (TLS may hold more than the socket shows, so it loops until `net::kTimeout`; any other non-positive result means the connection broke). The first round reads without waiting, since frames may have come together with the answer to the upgrade. Then `hear()`; false means break. A quiet game needs nothing for the pings of the server: this thread answers them. On leaving, if the stop was requested by us, it just returns. Otherwise: `alive_ = false`, `fail_waiting()`, and the `lost_` callback.
+The reader thread. Loop while not stopping and not broken: `socket_.ready(kListenMs)` waits for data without holding the lock (so other threads can still write), and for room to write too while the outbox has something. Then, under `io_`, it sends on what waits; a network that takes nothing for a whole `timeout_ms_` counts as gone, what came before is still read. It reads everything available in 16 KB chunks (TLS may hold more than the socket shows, so it loops until `net::kTimeout`; any other non-positive result means the connection broke) and notes that the server was heard. The first round reads without waiting, since frames may have come together with the answer to the upgrade. Then `hear()`; false means break. A quiet game needs nothing for the pings of the server: this thread answers them. On leaving, if the stop was requested by us, it just returns. Otherwise: `alive_ = false`, `fail_waiting()`, and the `lost_` callback.
 
 #### `Socket::hear()`
 Calls `frames()`. An exception from a message or its callback drops that message and goes on with the frames behind it. Only the reader thread uses it: a socket of a file calls `frames()` itself, there a lost message would be a hole in the file, so the exception ends the call.
@@ -224,7 +236,7 @@ Cuts whole frames out of `buffer_`. Returns false if the server closed or broke 
 
 - Close: return false.
 - Ping: answer with `kPong` carrying the same payload.
-- Pong: ignore.
+- Pong: count it and wake whoever waits in `answers`.
 - Any opcode that is not text, binary or continue: return false.
 - Text/binary start a new message and set `binary_`; continue frames append. The whole message cap is 16 MiB.
 - When the FIN bit is set: a binary message goes to `bytes_` (when set); a text message goes to `texts_` when set (file sockets), else `take`.
@@ -254,6 +266,7 @@ Overrides `Road::file`. Calls the static `send_file` with this socket's TLS conf
 #### `Socket::send_file(tls, timeout_ms, url, move, error)` (static)
 
 Makes a fresh `Socket`, opens `/api/socket/file`, runs `move_file`, closes it, returns the reply (`nullopt` plus `error` on failure). It can be used without an existing call socket. Called from `client.cpp` (upload and download, among the tries for a road).
+Its waits end with the `stop` of the move. A socket that couldn't open gives `network_error`, the bytes of the file never left.
 
 #### `Socket::move_file(move, error)`
 
@@ -266,10 +279,12 @@ All on the caller's thread; no reader thread. `FileMove` (from `road.hpp`) has `
 5. Returns the reply head, or `nullopt` when `broke`.
 
 Edge: a head that is not a JSON object becomes an empty object, so `length` is 0.
+After every piece it waits until the network took it (`sent_on`, still reading, so an early answer is heard); a network that takes nothing for the whole timeout or a server that closed in the middle is `network_error`: the server has no file then. Once the last byte left, an end without an answer is `connection_lost` or `timeout`, the file may be there.
 
 #### `Socket::pump(wait_ms)`
 
 Waits up to `wait_ms` for readable data (negative return means closed, false). Reads everything available under `io_` into `buffer_`, then calls `frames()`. Returns `frames() && open`; a close after the answer is the end of a file, so frames are taken first. Notice: when there is a TLS session it reads even if the socket shows nothing ready (TLS may hold bytes).
+It also sends on what waits in the outbox.
 
 ### `src/webtransport.hpp` — the WebTransport class
 
@@ -280,6 +295,7 @@ Declares `ansekai::wt::Transport`, a `Road` over HTTP/3 and QUIC. Comment at the
 Not copyable. Aliases `Push`, `Lost`, `Bytes` like the WebSocket (for `Bytes` the packet starts with a byte from 0x80). Public: constructor, destructor, `open(host, port, target, error)`, `listen`, `protocol`, `alive`, `call`, `request`, `carries_files`, `file`, `send`, `send_datagram`, `close`, `shutdown`, `group`, `resumed`, and `struct State` (forward-declared, defined in the `.cpp`, so QUIC headers stay out of this header).
 
 Private: `read`, `deliver`, `take`, `lose`, `tls_`, `timeout_ms_`, `state_` (unique_ptr<State>), `alive_`, `stopping_`, `reader_`, `listen_mutex_` (guards the callbacks and `listening_`), `listening_`, `push_`, `lost_`, `bytes_`, and the same `waiting_mutex_` / `answered_` / `replies_` / `next_id_` as the WebSocket.
+Also `answers(wait_ms)`, `left(end)` and `stop_`, the `Stop` that ends the wait of an open.
 
 ### `src/webtransport.cpp` — the QUIC and HTTP/3 client
 
@@ -375,6 +391,7 @@ The constructor allocates `State`; the destructor calls `close()`.
 #### `Transport::open(host, port, target, error)`
 
 Connects the UDP socket (waiting at most `min(timeout, 4000)` ms), copies local and remote addresses into `State` (an empty or oversized address is `network_error`), builds `authority` (IPv6 in brackets plus port) and `target`, then under the mutex `start_quic` and `flush`. Starts the reader thread, waits at most `min(timeout, 4000)` ms for Open or Failed. Open: `alive_ = true`, return true. Otherwise error is the state error or `timeout`, and it calls `close()`. The 4 s limit is "the same wait as in a browser": on a network that blocks UDP, the client takes the WebSocket after it. Called from `client.cpp` (`open_webtransport`).
+A `Stop` that passed ends the wait early.
 
 #### `Transport::read()`
 
@@ -394,11 +411,16 @@ Stores callbacks, sets `listening_`, then calls `deliver()` so packets that arri
 
 #### `Transport::call(...)`, `Transport::request(...)`
 
-Same as the WebSocket: `call` builds the message, `request` takes an id, `send(message.dump())`, waits for the reply, with `timeout` or `network_error` on failure.
+Same as the WebSocket: `call` builds the message, `request` takes an id, `send(message.dump())`, waits for the reply (`wait_ms`, 0 is the usual time), with `timeout`, `connection_lost` or `network_error` on failure. A timeout during which not one packet came makes the road `stale`.
+
+#### `Transport::answers(wait_ms)`, `Transport::left(end)`
+
+`answers` sends a call `ping` that no module has, any answer will do. `left` says whether the bytes up to a place in the stream were handed to QUIC at least once.
 
 #### `Transport::send(packet)`
 
 Frames the packet (QUIC varint length + bytes), and under the mutex: fails if not alive, not Open, or if unsent bytes + this packet would exceed 16 MiB ("a server that stopped reading holds no more than a WebSocket would"). Appends to `state.out` and `flush`es; a flush failure fails the session. Used for JSON messages and for big room packets.
+`end` gets the place where the packet stops in the stream.
 
 #### `Transport::carries_files()` / `Transport::file(move, error)`
 
@@ -407,10 +429,12 @@ True. `file` opens a new bidirectional QUIC stream (only if Open), queues the he
 Lambdas: `finish(stop)` marks the stream finished and, if QUIC has not closed it, sends a stop code `kFileStopped` (0x10c, H3_REQUEST_CANCELLED) either both ways (`stop`) or only the write side; erases the entry when `closed`. `failed(why)` sets `error`, calls `finish(true)`, returns `nullopt`.
 
 Errors: `network_error`, `read_failed`, `write_failed`, `aborted`, `timeout`.
+Every wait looks at the `stop` of the move and at the phase of the session, `close` and `shutdown` set it to `Failed`. A server that takes nothing of an upload for the whole timeout ends it. For an upload `failed` tells two ends apart: before its last byte was handed to QUIC the server has no file (`network_error`), after it the file may be there (`connection_lost` or `timeout`).
 
 #### `Transport::send_datagram(packet)`
 
 A packet over 1000 bytes goes through `send` (the stream) instead. Otherwise prepends the varint `session / 4`, queues it in `state.datagrams`, flushes. Returns false when not Open. A datagram may get lost; that is its job. Called from `rooms.cpp` for inputs, pongs and acks.
+While the network takes nothing only the newest 32 datagrams wait, and a big input is left out while the stream has more than 256 KiB to send.
 
 #### `Transport::take(text)`
 
@@ -426,11 +450,12 @@ Under the mutex: `resumed` returns `ptls_is_psk_handshake`; `group` returns the 
 
 #### `Transport::shutdown()`
 
-Sets `stopping_` and `alive_ = false`, wakes waiters. No join, no close packet. Safe from the reader thread.
+Sets `stopping_` and `alive_ = false`, marks the session as failed so a file that waits ends, wakes waiters. No join, no close packet. Safe from the reader thread.
 
 #### `Transport::close()`
 
 Sets `stopping_`. If the handshake finished and the connection is not already closing, writes a QUIC CONNECTION_CLOSE with application error `H3_NO_ERROR` and sends it, so the server forgets at once. Then `alive_ = false`, wakes waiters, joins the reader unless called from it. Called by the destructor.
+It marks the session as failed too, so a file that waits ends.
 
 ### `src/wire.cpp` — the binary format of rooms
 
@@ -496,6 +521,8 @@ Who uses it: `rooms.cpp` builds `kCall`, `kInput`, `kMove`, `kPong`, `kAck` pack
 | `kFileAhead` | 1 MiB | Unacked upload bytes before the next piece waits |
 | `kFilePiece` (webtransport.cpp) | 64 KiB | Upload piece |
 | `kFileStopped` | 0x10c | H3_REQUEST_CANCELLED for stopped files |
+| `kMaxWaiting` (webtransport.cpp) | 32 | Datagrams that wait while the network takes nothing |
+| `kMaxBehind` (webtransport.cpp) | 256 KiB | A big input is left out while the stream has more to send |
 | `kMaxDepth` (wire.cpp) | 32 | Deepest nesting of a value |
 | `kMaxExact` | 2^53 - 1 | Biggest whole number kept as int |
 | Value tags | 0 to 8 | nil, false, true, int, float, text, list, map, vector |
@@ -505,7 +532,7 @@ Who uses it: `rooms.cpp` builds `kCall`, `kInput`, `kMove`, `kPong`, `kAck` pack
 ## Things that bite
 
 - Every WebSocket send and receive goes through the `io_` mutex because TLS cannot read and write from two threads at once. The reader waits for readiness without the lock, then takes it only to read. Do not hold `io_` while waiting.
-- `Socket::write` takes `io_` just for the mask random numbers, then releases it before `send_bytes` takes it again. Do not merge them carelessly.
+- Nothing that holds `io_` may wait. `Socket::write` runs on the thread of the game for every input: it puts the frame in the outbox and gives the network what it takes now, no more.
 - Callbacks (`push_`, `lost_`, `bytes_`) run on the reader thread. A callback that calls `close()` on its own socket is handled by detaching the thread, but prefer `shutdown()`.
 - `Transport` keeps all QUIC state under `state.mutex`. `flush` and every ngtcp2 call need it held. Game callbacks are called in `deliver` outside that lock on purpose.
 - `Outgoing` chunks must never move once QUIC has seen them. Do not change `append` to a plain string append, and do not call `prepend` after bytes were written.

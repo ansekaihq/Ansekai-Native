@@ -34,7 +34,7 @@ Step by step:
 
 1. The constructor checks the URL, the key and TLS setup. If something is wrong, `problem_` is set (`invalid_url`, `invalid_key`, or a TLS error) and every call returns 0. Otherwise it reloads the saved "home" and "session" from `Storage` (files on the device) and starts the worker threads.
 2. `call()` makes a `Job` with the current token, puts it in `jobs_`, and wakes a worker.
-3. The worker calls `run()`. `locate()` asks once per start (`GET /api/network/home`) which server holds the game; the home kept on the device stands in while there is no answer. `send()` picks a road or HTTP. HTTP goes through `over_http` -> `request` -> `exchange`.
+3. The worker calls `run()`. `locate()` asks once per start (`GET /api/network/home`) which server holds the game; the home kept on the device stands in while there is no answer. `send()` picks a road or HTTP. HTTP goes through `over_http` -> `exchange`.
 4. The server may reply with hints in headers: `x-ansekai-protocol` (which connection this module wants), `x-ansekai-lane`, `x-ansekai-browser` (what to use when tcp/udp can't open), `x-ansekai-files` (where file bytes go). `follow()` stores them in the lane and the worker opens the wanted road right after the answer has been queued.
 5. `after()` applies session changes (a login stores token + player on the device and tells the realtime module).
 6. `finish()` queues the callback. The game's `poll()` runs it.
@@ -60,8 +60,8 @@ What the game gives the client.
 #### `struct Result`
 How a call ended. Passed to every `Done` callback.
 - `request`: the id the call got (set in `finish`).
-- `status`: HTTP status, or the status in a road reply. 0 means "never reached an answer" (network problem).
-- `error`: empty on success, else a short code from the server (`not_signed_in`, `busy`...) or from the client (`network_error`, `timeout`, `aborted`, `unknown_method`, `live_connection_needed`, `write_failed`, `read_failed`, `file_not_found`...).
+- `status`: HTTP status, or the status in a road reply. 0 means "no answer".
+- `error`: empty on success, else a short code from the server (`not_signed_in`, `busy`...) or from the client (`network_error`, `connection_lost`, `timeout`, `aborted`, `unknown_method`, `live_connection_needed`, `write_failed`, `read_failed`, `file_not_found`...). `network_error` is a call no server ran, `connection_lost` one that left before its connection broke.
 - `retry_after`: seconds, from `retryAfter` in an error body.
 - `body`: the answer as JSON text, `"null"` when empty or not JSON. For a memory download it is the raw bytes.
 - `protocol`: the connection the server asks this module to use. Empty if the current one is right.
@@ -86,8 +86,9 @@ What a call does with the session besides calling: `None`, `Start` (answer is a 
 Copying is deleted. Public methods are described below with their implementations. Private parts are described here:
 - `struct Job`: one queued unit: `id`, `method`, `params`, `session`, `token` (copied at call time, so a later login doesn't change an old call), `done`, and `task` (work of its own instead of a call, like waiting in line or a transfer).
 - `struct Lane`: per module key: `wanted` (default "http"), `road`, `opening` (a thread is opening it), `held` (the realtime module keeps its road even if HTTP is asked), `exchange` (key exchange name learned for tcp/udp), `browser` (fallbacks), `link_failed` (time tcp/udp failed).
-- `struct Transfer`: `done`, `total`, `cancelled` atomics for an upload/download.
+- `struct Transfer`: `done` and `total` (atomics) and `stop`, a `net::Stop` that ends every wait of an upload or a download.
 - Members: `options_`, `origin_` (the address the game was given), `home_` (where the game really lives), `located_`, `asked_` (when the origin was last asked, under `locating_`), `storage_`, `tls_`, `problem_`, `session_` (JSON `{token, player, expiresAt}` or null), `session_listener_`, mutexes `state_` (home and session) and `locating_` (one thread asks for the home), `lanes_`/`plugin_lanes_`/`webtransport_ports_`/`file_road_`/`file_session_`/`webtransport_blocked_` (an atomic flag, so it can also be read without the lock) under `lanes_mutex_`, the queue `jobs_` with `jobs_mutex_`, `wake_`, `stopping_`, `next_id_`, the queue `finished_` with `finished_mutex_`, `threads_`, `realtime_`, rooms (`rooms_`, `next_room_`, `rooms_mutex_`), `match_round_`, `transfers_` (with `transfers_mutex_`), the sets `active_`, `cancelled_`, `matches_` (all three under `jobs_mutex_`), and the "assigned room" listener state (`assigned_`, `assigned_room_`, `assigned_asking_`, `assigned_next_`, `assigned_mutex_`).
+- More members: `turn` in a `Job` with `next_turn_` and `session_turn_` (sign ins and sign outs in the order the game asked for them), `stop_` (files, roads that open and the realtime thread end with the client at once) and `calls_stop_` (a call over HTTP has a moment more), `closed_` (no callback runs anymore), `retired_` (roads another one took over from), `leaving_` (rooms whose leave waits for its answer) and `match_turn_` (the newest wait in line owns the place).
 
 ### `src/client.cpp` — the implementation
 
@@ -104,6 +105,8 @@ Local constants: how often matching looks for a room, how often the assigned-roo
 
 #### `kLiveOnly`
 Set of `realtime.subscribe`, `realtime.unsubscribe`, `realtime.ping`. Over HTTP these return `live_connection_needed` instead of `unknown_method`.
+#### `kTwice`
+The methods that change nothing, or nothing more the second time (`data.get`, `storage.list`, `rooms.current`, `realtime.*` reads, ...). Only they go again after their answer got lost. A new method that only reads belongs here; one that writes never does.
 
 #### `browser_modes(text)`
 Splits a comma list from `x-ansekai-browser`. Keeps only `webtransport` and `websocket`, each once, in order. Example: `"webtransport,foo,websocket,websocket"` gives `[webtransport, websocket]`.
@@ -139,13 +142,20 @@ Returns `options_.sdk + "/" + ANSEKAI_SDK_VERSION` (the version comes from the p
 Described in "start to finish". Order: parse URL, check key, check TLS error, set `origin_` and `home_`, load the saved `home` (only one kept with the same origin, and through `address_of`; any other is removed), give the servers saved under `hybrid` to `tls_` and keep new ones, load saved `session` (must be an object with a token), create `Realtime`, start threads. On error it returns early with `problem_` set and no threads. Storage failures are silent (the storage object handles them).
 
 #### `Client::~Client()`
-Shutdown order matters: set `stopping_` and clear queued jobs; bump `match_round_` so waits in line end; let go every room (swap out of `rooms_` and drop them, outside the lock); take every road out of the lanes (and `file_session_`) and `close()` them so no thread waits for its timeout; stop realtime; wake and join all workers. Callbacks still sitting in `finished_` are never run.
+Shutdown order matters. `close()` first, then `stopping_` and the queued jobs go. `stop_` ends the files, the roads that are being opened and the realtime thread at once; `calls_stop_` gives a call over HTTP that is on its way `kLastCallMs`, because it may be the last save of the game and the thread that destroys the client is the one the game draws on. `match_round_` ends the waits in line. Every room, also one whose `leave` waits, gets `end()` so its calls wake up. `close_roads` ends every road, realtime stops, the workers are joined, and `close_roads` runs once more for a road that opened meanwhile. Callbacks still in `finished_` never run.
+
+#### `Client::close()`
+Sets `closed_`: `poll` runs no callback after it. The C API calls it before it lets go of the client, so a callback can destroy the client it came from.
+
+#### `Client::close_roads()` (private)
+Takes every road out of the lanes, `file_session_` and the ones in `retired_`, calls `shutdown()` on all of them and then `close()`, so all together take as long as one.
 
 #### `Client::call(method, params, session, done)`
 Public. Returns the request id, or 0 if the client has a problem or is stopping. It copies the current token into the job. For `Session::End` the session is removed from memory and device at once (even if the server never hears it), then, only if a session really existed, `realtime_->signed_in_changed()` and a `SignedOut` event follow. For `Me` or `End` with no token it answers immediately without any network (`{"player":null}` or `null`). Otherwise the job is queued and a worker is woken. Edge case: the token in the job is the one at call time. Caller: the C API.
+A sign in or a sign out takes the next `turn`, a sign out counts at once.
 
 #### `Client::poll()`
-Public, game thread. First, if someone listens with `on_assigned`, nobody is already asking, the 2 s timer passed and a token exists, it starts a hidden `rooms.current` request. When that answers, a room whose id differs from the last announced one calls the listener with the room JSON (once per new room). Then it swaps out `finished_` and runs every callback in order. Returns how many ran. Callbacks run without any lock held, so they can call back into the client.
+Public, game thread. Gives 0 after `close()`. First, if someone listens with `on_assigned`, nobody is already asking, the 2 s timer passed and a token exists, it starts a hidden `rooms.current` request. When that answers and the same player is still signed in, a room whose id differs from the last announced one calls the listener with the room JSON (once per new room). Then it runs the callbacks that were in `finished_` when it began, in order and one at a time: it takes one out, runs it and looks at `closed_` again, so a callback may destroy the client and one that throws takes no other with it. Returns how many ran. Callbacks run without any lock held, so they can call back into the client.
 
 #### `Client::player()`
 Returns the player JSON string, or `""` if nobody is signed in. Under `state_`.
@@ -169,10 +179,10 @@ Pushes any function into `finished_` so it runs in the next `poll()`. Used by ro
 Return the TLS config and the timeout (at least 1).
 
 #### `Client::live_call(pool, method, params)`
-For the realtime module. It marks lane `realtime` as `held`, decides the wanted protocol (tcp/udp/webtransport as asked, otherwise websocket, since HTTP can't hear changes), waits up to the timeout (polling every 10 ms) while another thread is opening the road, opens it if needed via `open_lane`, then calls on it with `over_road`. Returns `network_error` if no road could be opened. Caller: realtime.cpp.
+For the realtime module. It marks lane `realtime` as `held`, decides the wanted protocol (tcp/udp/webtransport as asked, otherwise websocket, since HTTP can't hear changes), takes the road of the lane with `road_of` (one that kept silent is let go there), waits up to the timeout (polling every 10 ms) while another thread is opening it, opens it if needed via `open_lane`, then calls on it with `over_road`. Returns `network_error` if no road could be opened. Ends early when the client does. Caller: realtime.cpp.
 
 #### `Client::release_live()`
-Clears `held`. If the module wants HTTP, the road is taken out and closed (outside the lock).
+Clears `held`. If the module wants HTTP, the road is taken out of the lane and retired.
 
 #### `Client::work()`
 The worker thread loop. It owns one `http::Pool` (so its HTTP connections stay open between calls). It waits on `wake_`, pops a job, runs it (`task(pool)` or `run`), then `heard_files`, `after`, `finish`. If `run` set `move`, it opens that lane right away with `open_lane`. Returns when `stopping_`.
@@ -181,20 +191,21 @@ The worker thread loop. It owns one `http::Pool` (so its HTTP connections stay o
 Gets the lane key, `locate`, `send`. For `plugins.call` with a status it stores or erases the plugin's own lane (`plugin_lanes_[name]`) depending on `result.lane`. For any module except `rooms` it calls `follow` with the lane and hints. Rooms never move: they use HTTP and their own sockets.
 
 #### `Client::send(pool, key, method, params, token, again)`
-Chooses the road for a key. If the road can't carry the size (`fits`, UDP carries one packet; size is estimated as method + params + token + 64) it goes by HTTP this once. If the road broke and status is 0 it retries once over HTTP (`again`). If the server answers `wrong_connection` and names a protocol, it stores the browser fallbacks, opens that lane and repeats the call once, only if the opened road is the asked protocol or one of the fallbacks. Recursion is limited by `again`.
+Chooses the road for a key. If the road can't carry the size (`fits`, UDP carries one packet; size is estimated as method + params + token + 64) it goes by HTTP this once. A call that isn't in `kTwice` is only given to a road that is surely there: when nothing was heard on it for `kRested`, `answers` asks for a sign of life first (`kAnswerMs`), and a road without one is dropped and HTTP takes the call.
+
+If the road broke under the call or kept silent (status 0, not `alive` or `stale`), the call goes once more over HTTP when it never left whole (`network_error`) or when it is in `kTwice`. Anything else ends with `connection_lost` or `timeout`, the server may have run it. A read never ends with `connection_lost`, it is `network_error` then.
+
+If the server answers `wrong_connection` and names a protocol, it stores the browser fallbacks, opens that lane and repeats the call once, only if the opened road is the asked protocol or one of the fallbacks. Recursion is limited by `again`.
 
 #### `Client::over_http(pool, method, params, token)`
-Looks up `kRoutes`. Unknown gives `unknown_method` (or `live_connection_needed`). POST bodies are the params when it is an object, else `{}`. Calls `request`.
-
-#### `Client::request(pool, verb, path, body, token, again)`
-Builds an `http::Request` with a JSON content type and the body text, calls `exchange`.
+Looks up `kRoutes`. Unknown gives `unknown_method` (or `live_connection_needed`). Builds the `http::Request`: a POST body is the params when it is an object, else `{}`, and `twice` says whether the method is in `kTwice`. Calls `exchange`.
 
 #### `Client::exchange(pool, request, token, again, busy)`
 The one door for every HTTP call. Adds `X-Ansekai-Key`, `X-Ansekai-SDK` and `Authorization: Bearer` (if a token). Sends to `home_`. Then:
-- No response: if not already retried and the error comes from the network (not `aborted`, `read_failed`, `write_failed` or `invalid_request`), `home_moved` asks the origin again and the call goes once more when the game lives somewhere else.
+- No response: when the request left whole (`pool.left()`) and can't go twice, the server may have run it: it ends with `connection_lost` (or `timeout`). Otherwise, if not already retried and the error comes from the network (not `aborted`, `read_failed`, `write_failed` or `invalid_request`), `home_moved` asks the origin again and the call goes once more when the game lives somewhere else.
 - Reads headers `x-ansekai-protocol` (accepted values http, websocket, webtransport, tcp, udp), `x-ansekai-lane`, `x-ansekai-files`, `x-ansekai-browser`, `etag` (strips `W/` and quotes).
-- Status 421: the body names a new `home`. `told_home` decides whether it counts and keeps it; the call then repeats once.
-- Status 503 with error `busy` (up to `kBusyTries` times): sleeps `retry-after` seconds (1 if missing) times a random 0.5..1.5, so a crowd turned away together does not return together, and retries.
+- Status 421: the body names a new `home`. `told_home` decides whether it counts and keeps it; the call then repeats once, that server didn't run it.
+- Status 503 with error `busy` (up to `kBusyTries` times): `rest`s `retry-after` seconds (1 if missing) times a random 0.5..1.5, so a crowd turned away together does not return together, and retries.
 - Status >= 400: `error` from the body or `server_error`, and `retryAfter` if an integer.
 - `body` is `"null"` when empty or not JSON, else the raw text.
 Note the body may be a sink-streamed download (then the body is empty).
@@ -202,11 +213,21 @@ Note the body may be a sink-streamed download (then the body is empty).
 #### `Client::retry(request, error)`
 Before repeating a request, rewinds a file source and resets a sink. If that fails the repeat is cancelled with `read_failed` or `write_failed`.
 
+#### `Client::rest(seconds, stop)`
+A sleep between two tries in steps of 50 ms, it ends early when the client stops or `stop` passed.
+
 #### `Client::over_road(road, method, params, token)` (call over a road)
 Calls `road.call`. Turns the reply `{status, body, protocol, lane, files, browser}` into a `Result` exactly like the HTTP path (so callers do not care which road). Error and `retryAfter` are read the same way. A reply of nullopt becomes `failed(error)`.
 
 #### `Client::road_of(key)`
-Returns the open road of a lane, or null. A road that is dead, or a link the server forgot while quiet (`stale()`), is removed and closed here (outside the lock) so a road never closes itself on its own thread.
+Returns the open road of a lane, or null. A road that is dead or `stale()` (the server forgot it, or it kept silent under a call) is taken out of the lane and retired, and for the `realtime` lane `realtime_->lost()` follows. Never on the thread of the road itself.
+
+#### `Client::drop(key, road)`, `Client::retire(road)`, `Client::road_lost(road)`
+`drop` lets a road go that a call found gone, unless another one took its place already.
+
+`retire` is how a road leaves: no new call takes it, the calls on it still get their answers, and whoever holds the last `shared_ptr` closes it (at once when nobody does). `retired_` remembers it weakly so the destructor can end it. Closing a road that others still wait on would leave their writes without an answer.
+
+`road_lost` is what a road of the realtime module calls when it ended by itself. One that another road took over from says nothing about the one in use.
 
 #### `Client::open_link(pool, url, path, body, udp, exchange, error)`
 Makes a TCP or UDP link. It POSTs to `path` (`/api/link/session` for modules, `/api/rooms/link` for rooms) over TLS, sending the key and, if the key exchange is `ml_kem...`, a fresh public key (`kem::generate`) in `publicKey`. If the exchange is `ml_kem...` but `kem::generate` fails, the error is `unsupported_key_exchange`. If the server answers `invalid_public_key` and names a supported `keyExchange`, it adopts that and tries once more (two attempts max). If the answer has `ciphertext`, it decapsulates (`kem::decapsulate`) and derives the session key (`kem::derive`) mixed with the TLS key; failure is `key_exchange_failed`. `link::session_of` reads the session; then a `link::Link` is created and `open(host)` connects. Returns null on any error with `error` filled. The `exchange` parameter is in/out: the learned exchange name is kept in the lane.
@@ -225,9 +246,11 @@ Opens the road a module wants. Returns null if another thread is already opening
 4. WebSocket `/api/socket?key=...&module=...` if allowed.
 5. Under the lock: clear `opening`, swap the new road in, close the old one outside the lock.
 Caution: `opening` is cleared however the function ends, also by an exception: a guard object made right after it was set does it.
+The old road is retired, not closed. When it was the one of the `realtime` module, `realtime_->moved()` tells the server every path again on the new one.
 
 #### `Client::follow(key, protocol, browser, move)`
 The module said what connection it wants. Stores `browser`, maps `webtransport` to `websocket` if blocked, sets `lane.wanted`. If the wanted road is not there, not resting, and not being opened, sets `move = key` (the worker opens it after the answer). A tcp/udp counts as "resting" when the lane has an alive road (the one standing in) and `link_failed` is less than `kLinkRetry` ago (so a blocking network does not make each call wait for a timeout). If it wants HTTP and a road exists that is not `held`, closes that road.
+A road that is let go is retired.
 
 #### `Client::lane_key(method, params)`
 Normally `module_of(method)`. For `plugins.call` with a known `name` in `plugin_lanes_`, that plugin's own lane.
@@ -257,6 +280,7 @@ Session bookkeeping after a call, under `state_`:
 - Error `not_signed_in` or `token_expired` and the job's token equals the current one: clear the session, event `Ended` (a newer session that came meanwhile is kept).
 - `Me` with `not_signed_in`: error is cleared and body becomes `{"player":null}`.
 Then, outside the lock, `realtime_->signed_in_changed()` if the session started or ended (an `Upgrade` does not call it) and `session_changed` for the event. Edge case: for a `Me` call that ends `Ended`, the error is cleared first, so the listener gets an empty `error`.
+A `Start` whose `turn` is older than the one the session comes from changes nothing and ends with `aborted`: the game signed someone else in or out since. An `Upgrade` only changes the player of the session it was asked with.
 
 #### `Client::on_session(listener)`
 Sets the listener (empty stops it).
@@ -287,6 +311,7 @@ With an empty `path` the bytes end up in `result.body` (memory). With a path (no
 
 #### `Client::over_road(pool, head, body, request, taken)` (file version)
 Moves one file on the road the server named for files. The decision `road` comes from `file_road_` or from the storage lane if it carries files, else http. WebTransport is tried on the storage lane or on a separate session (`file_session`), then a WebSocket (`ws::Socket::send_file`). `taken` tells the caller: true means "this is the final answer", false means "use HTTP". If a road breaks, the source is rewound and the next road starts from byte one. `aborted`, `read_failed`, `write_failed` stop everything (`taken` true). Returns an empty `Result` when nothing took the file.
+An upload that ends with `connection_lost` or `timeout` left whole, the server may have the file: it stops there (`taken` true) instead of making a second one on the next road.
 
 #### `Client::file_session(pool)`
 A WebTransport session just for files, when storage lives on another connection. Reused while alive, replaced if it broke. Returns null if no WebTransport port or it fails to open.
@@ -302,6 +327,7 @@ Reads an upload or a download's counters. False when not running.
 
 #### `Client::cancel(request)`
 Sets `cancelled` on a transfer (the progress callback sees it and stops for real). If the job is still queued it is removed and ended with `aborted`. If it is already running, the id goes into `cancelled_` and the result becomes `aborted` when it ends (the server may still have done it). A running match bumps `match_round_` so its wait ends.
+The `stop` of a transfer ends its waits at once, also when the network takes nothing.
 
 #### `Client::on_assigned(listener)`
 Sets the listener and resets the timer so the next `poll` asks at once.
@@ -317,6 +343,7 @@ Fetches texts and remote config. The language is cleaned to letters, digits, `-`
 
 #### `Client::match(template, region, done)`
 Waiting in line. Takes a snapshot of `match_round_`. The task: pick the region (the given one, or `nearest_region`), call `rooms.current` to remember the room the player was in before, call `rooms.match`. Then loop: sleep in 50 ms steps up to 1 s, checking `stopped()` (client stopping or round changed): on stop it calls `rooms.cancel` and returns `aborted`. Then `rooms.current`; a room with a different id than before ends the wait and returns the room JSON. If the line forgot the player (`waiting` false), it calls `rooms.match` again. Errors in a poll are ignored. It holds one worker thread the whole time. After queueing, the id is added to `matches_` so `cancel` can stop it.
+When the answer of the first `rooms.match` got lost (`connection_lost`, `timeout`) the player may be in line, so the wait goes on; if the first `rooms.current` gets no answer either, the server is away and the call ends with that error. A poll that says nobody is signed in ends it too. On a stop `rooms.cancel` only goes out while no newer wait began, a player has one place in line.
 
 #### `Client::cancel_matches()`
 Bumps `match_round_`: every waiting match ends with `aborted`.
@@ -333,6 +360,7 @@ The Room for a handle or null.
 
 #### `Client::leave(handle)`
 Removes the room from the map at once (no more events) and says leave on a worker (it waits for the room). Returns the request id or 0.
+The room is kept weakly in `leaving_` until then, so the destructor can end its wait.
 
 #### `Client::sync_spawn`, `sync_despawn`, `sync_list`
 Sync = the physics sync feature: objects a player moves in a room are shared with others. These run `Room::spawn`, `Room::despawn` and `Room::list` on a worker (they wait for the room's reply). They return 0 if the handle is unknown. `sync_list` has no callback and no id (a snapshot comes as an event).
@@ -357,6 +385,10 @@ Runs `Room::say("message", message)` on a worker. 0 if the handle is unknown.
 | `kPingWaitMs` | 3000 | longest wait for one ping |
 | `kKnownHomeWaitMs` | 3000 | how long a start waits for the origin when a home is known |
 | `kHomeRest` | 10 s | the origin is not asked again sooner than this |
+| `kRested` | 40 s | a road quiet for longer is asked for a sign of life before a write |
+| `kAnswerMs` | 3000 | how long that sign may take |
+| `kLastCallMs` | 3000 | what a call on its way has when the client ends |
+| `kLook` | 50 ms | how often a wait looks whether it should stop |
 | `kMaxDepth` (fields.cpp) | 300 | deepest JSON that is read |
 | size margin in `send` | +64 | bytes added to the call size when checking `fits` |
 | storage keys | `home` (`{origin, url}`), `session`, `content`, `hybrid` | what is kept on the device |
@@ -378,6 +410,8 @@ Runs `Room::say("message", message)` on a worker. 0 if the handle is unknown.
 - `Session::End` clears the session before the server hears the logout; the token of the job is still sent.
 - Rooms calls always need a signed-in player and never move to another road.
 - Read JSON of a server with `read_json` and the helpers of `fields.hpp`, never with `json::value` or `operator[]` on a constant: a field of another type throws there, and a missing one is undefined.
+- Never send a call again by hand after status 0. `kTwice` and the error say what may go again, a write that goes twice adds twice.
+- Don't `close()` a road that calls may still wait on, `retire` it.
 
 ## How to change it
 

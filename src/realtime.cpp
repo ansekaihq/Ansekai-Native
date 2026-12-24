@@ -91,7 +91,7 @@ uint64_t Realtime::subscribe(const std::string &path, Listener listener)
 
     uint64_t id = next_id_++;
 
-    listeners_[id] = {path, std::move(listener)};
+    listeners_[id] = {path, std::move(listener), {}};
     fresh_.insert(path);
     forgotten_.erase(path);
 
@@ -116,14 +116,15 @@ void Realtime::unsubscribe(uint64_t id)
         return;
     }
 
-    std::string path = found->second.first;
+    std::string path = found->second.path;
 
     listeners_.erase(found);
 
-    bool heard = std::any_of(listeners_.begin(), listeners_.end(), [&path](const auto &entry) { return entry.second.first == path; });
+    bool heard = std::any_of(listeners_.begin(), listeners_.end(), [&path](const auto &entry) { return entry.second.path == path; });
 
     if (!heard)
     {
+        known_.erase(path);
         fresh_.erase(path);
         forgotten_.insert(path);
     }
@@ -162,10 +163,15 @@ void Realtime::signed_in_changed()
     wake_.notify_all();
 }
 
+void Realtime::moved()
+{
+    signed_in_changed();
+}
+
 // The thread of the realtime module, until the client stops
 void Realtime::loop()
 {
-    http::Pool pool(client_.tls(), client_.timeout_ms());
+    http::Pool pool(client_.tls(), client_.timeout_ms(), client_.stop());
     bool running = true;
 
     while (running)
@@ -213,10 +219,9 @@ bool Realtime::round(http::Pool &pool)
             // Nobody hears anything: the road goes back to HTTP and what this client knew is forgotten
             release = connected_;
             connected_ = false;
-            seen_.clear();
+            known_.clear();
             fresh_.clear();
             forgotten_.clear();
-            revision_ = 0;
         }
         else if (!connected_)
         {
@@ -228,7 +233,7 @@ bool Realtime::round(http::Pool &pool)
             {
                 for (const auto &[id, entry] : listeners_)
                 {
-                    fresh_.insert(entry.first);
+                    fresh_.insert(entry.path);
                 }
 
                 refresh_ = false;
@@ -300,7 +305,7 @@ bool Realtime::connect(http::Pool &pool)
 
     for (const auto &[id, entry] : listeners_)
     {
-        fresh_.insert(entry.first);
+        fresh_.insert(entry.path);
     }
 
     wake_.notify_all();
@@ -357,21 +362,28 @@ bool Realtime::watch(http::Pool &pool, const std::string &path)
         page = body_of(more);
     }
 
-    // What this client knew and the server doesn't have anymore was deleted while it was away
-    std::vector<std::string> gone;
+    // What a listener knew and the server doesn't have anymore was deleted while it was away
+    std::set<std::string> gone;
 
     {
         std::lock_guard lock(mutex_);
 
-        for (const auto &[known, version] : seen_)
+        for (const auto &[id, entry] : listeners_)
         {
-            if (covers(path, known) && !present.contains(known))
+            for (const auto &[known, seen] : entry.seen)
             {
-                gone.push_back(known);
+                if (!seen.deleted && covers(path, known) && !present.contains(known))
+                {
+                    gone.insert(known);
+                }
             }
         }
 
-        revision_ = std::max(revision_, revision);
+        // The game may have stopped it meanwhile
+        if (std::any_of(listeners_.begin(), listeners_.end(), [&path](const auto &entry) { return entry.second.path == path; }))
+        {
+            known_[path] = revision;
+        }
     }
 
     for (const auto &known : gone)
@@ -401,12 +413,28 @@ bool Realtime::ping(http::Pool &pool)
     }
 
     int64_t revision = whole_of(body_of(answer), "revision");
-    int64_t known;
+    int64_t known = revision;
 
+    // A path that was asked for later knows more than an older one may have missed, the oldest counts
     {
         std::lock_guard lock(mutex_);
 
-        known = revision_;
+        for (const auto &[path, heard] : known_)
+        {
+            // A game that started again counts from the beginning, what was heard before says nothing about it
+            if (heard > revision)
+            {
+                for (auto &[id, entry] : listeners_)
+                {
+                    entry.seen.clear();
+                }
+
+                refresh_ = true;
+                return true;
+            }
+
+            known = std::min(known, heard);
+        }
     }
 
     if (revision == known)
@@ -437,7 +465,11 @@ bool Realtime::ping(http::Pool &pool)
 
     std::lock_guard lock(mutex_);
 
-    revision_ = std::max(revision_, whole_of(changes, "revision", revision));
+    for (auto &[path, heard] : known_)
+    {
+        heard = std::max(heard, whole_of(changes, "revision", revision));
+    }
+
     return true;
 }
 
@@ -450,22 +482,27 @@ void Realtime::deliver(const json &change)
 
     {
         std::lock_guard lock(mutex_);
-        auto &seen = seen_[path];
 
-        if (seen >= revision)
+        for (auto &[id, entry] : listeners_)
         {
-            return;
-        }
-
-        seen = revision;
-
-        for (const auto &[id, entry] : listeners_)
-        {
-            if (covers(entry.first, path))
+            if (!covers(entry.path, path))
             {
+                continue;
+            }
+
+            Seen &seen = entry.seen[path];
+
+            if (seen.revision < revision)
+            {
+                seen = {revision, flag_of(change, "deleted")};
                 hearing.push_back(id);
             }
         }
+    }
+
+    if (hearing.empty())
+    {
+        return;
     }
 
     Change heard;
@@ -490,7 +527,7 @@ void Realtime::deliver(const json &change)
                     return;
                 }
 
-                listener = found->second.second;
+                listener = found->second.listener;
             }
 
             heard.subscription = id;

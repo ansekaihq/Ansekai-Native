@@ -12,6 +12,7 @@
 #include <chrono>
 #include <cstring>
 #include <mutex>
+#include <utility>
 
 /**
  * Usings
@@ -65,14 +66,22 @@ namespace
     // Mbed TLS reads and writes through the socket of the SDK
     int send_bio(void *context, const unsigned char *data, std::size_t size)
     {
-        int sent = static_cast<ansekai::net::Socket *>(context)->send(data, size);
+        auto &wire = *static_cast<Session::Wire *>(context);
 
-        return sent >= 0 ? sent : MBEDTLS_ERR_NET_SEND_FAILED;
+        if (wire.kept)
+        {
+            wire.out.append(reinterpret_cast<const char *>(data), size);
+            return static_cast<int>(size);
+        }
+
+        int sent = wire.socket.send(data, size, wire.timeout_ms);
+
+        return sent >= 0 ? sent : sent == ansekai::net::kTimeout ? MBEDTLS_ERR_SSL_TIMEOUT : MBEDTLS_ERR_NET_SEND_FAILED;
     }
 
     int receive_bio(void *context, unsigned char *data, std::size_t size, uint32_t timeout_ms)
     {
-        int read = static_cast<ansekai::net::Socket *>(context)->receive(data, size, static_cast<int>(timeout_ms));
+        int read = static_cast<Session::Wire *>(context)->socket.receive(data, size, static_cast<int>(timeout_ms));
 
         if (read == ansekai::net::kTimeout)
         {
@@ -89,7 +98,7 @@ namespace
 
     int receive_now(void *context, unsigned char *data, std::size_t size)
     {
-        int read = static_cast<ansekai::net::Socket *>(context)->receive(data, size, 0);
+        int read = static_cast<Session::Wire *>(context)->socket.receive(data, size, 0);
 
         if (read == ansekai::net::kTimeout)
         {
@@ -306,10 +315,10 @@ namespace
 {
     constexpr int kPeerAlert = PTLS_ERROR_CLASS_PEER_ALERT;
 
-    // Write what picotls put in a buffer, all of it or nothing
-    bool flush(ansekai::net::Socket &socket, ptls_buffer_t &buffer)
+    // Write what picotls put in a buffer, all of it or an error of net
+    int flush(ansekai::net::Socket &socket, ptls_buffer_t &buffer, int timeout_ms)
     {
-        bool sent = buffer.off == 0 || socket.send(buffer.base, buffer.off) == static_cast<int>(buffer.off);
+        int sent = buffer.off == 0 ? 0 : socket.send(buffer.base, buffer.off, timeout_ms);
 
         ptls_buffer_dispose(&buffer);
         return sent;
@@ -319,7 +328,7 @@ namespace
 /**
  * Constructor
  */
-Session::Session(const Config &config, net::Socket &socket) : config_(config), socket_(socket)
+Session::Session(const Config &config, net::Socket &socket) : config_(config), socket_(socket), wire_{socket, config.timeout_ms(), false, {}}
 {
     mbedtls_ssl_init(&context_);
 }
@@ -329,20 +338,41 @@ Session::Session(const Config &config, net::Socket &socket) : config_(config), s
  */
 Session::~Session()
 {
-    if (classic_)
+    // One that doesn't wait said it through its outbox already. Nobody waits for a network that takes nothing here
+    if (waiting_)
     {
-        mbedtls_ssl_close_notify(&context_);
-    }
-    else if (modern_ && modern_->tls && ptls_handshake_is_complete(modern_->tls))
-    {
-        ptls_buffer_t buffer;
+        std::string last = goodbye();
 
-        ptls_buffer_init(&buffer, const_cast<char *>(""), 0);
-        ptls_send_alert(modern_->tls, &buffer, PTLS_ALERT_LEVEL_WARNING, PTLS_ALERT_CLOSE_NOTIFY);
-        flush(socket_, buffer);
+        socket_.send_some(reinterpret_cast<const unsigned char *>(last.data()), last.size());
     }
 
     mbedtls_ssl_free(&context_);
+}
+
+std::string Session::goodbye()
+{
+    if (classic_)
+    {
+        wire_.kept = true;
+        mbedtls_ssl_close_notify(&context_);
+
+        return std::exchange(wire_.out, {});
+    }
+
+    if (!modern_ || !modern_->tls || !ptls_handshake_is_complete(modern_->tls))
+    {
+        return "";
+    }
+
+    ptls_buffer_t buffer;
+
+    ptls_buffer_init(&buffer, const_cast<char *>(""), 0);
+    ptls_send_alert(modern_->tls, &buffer, PTLS_ALERT_LEVEL_WARNING, PTLS_ALERT_CLOSE_NOTIFY);
+
+    std::string last(reinterpret_cast<const char *>(buffer.base), buffer.off);
+
+    ptls_buffer_dispose(&buffer);
+    return last;
 }
 
 /**
@@ -390,9 +420,9 @@ bool Session::handshake(const std::string &host, int port, std::string &error)
 
         modern_->in.erase(0, used);
 
-        if (!flush(socket_, buffer))
+        if (int sent = flush(socket_, buffer, left()); sent < 0)
         {
-            error = "network_error";
+            error = sent == net::kTimeout ? "timeout" : "network_error";
             return false;
         }
 
@@ -438,7 +468,7 @@ bool Session::classic_handshake(const std::string &host, std::string &error)
 {
     classic_ = true;
     mbedtls_ssl_setup(&context_, config_.get());
-    mbedtls_ssl_set_bio(&context_, &socket_, send_bio, nullptr, receive_bio);
+    mbedtls_ssl_set_bio(&context_, &wire_, send_bio, nullptr, receive_bio);
     mbedtls_ssl_set_hostname(&context_, host.c_str());
 
     int result;
@@ -476,11 +506,65 @@ std::string Session::group() const
 void Session::stop_waiting()
 {
     waiting_ = false;
+    wire_.kept = true;
 
     if (classic_)
     {
-        mbedtls_ssl_set_bio(&context_, &socket_, send_bio, receive_now, nullptr);
+        mbedtls_ssl_set_bio(&context_, &wire_, send_bio, receive_now, nullptr);
     }
+}
+
+bool Session::seal(const std::string &message, std::string &out)
+{
+    auto data = reinterpret_cast<const unsigned char *>(message.data());
+
+    if (!classic_)
+    {
+        ptls_buffer_t buffer;
+
+        ptls_buffer_init(&buffer, const_cast<char *>(""), 0);
+
+        bool sealed = modern_ && ptls_send(modern_->tls, &buffer, data, message.size()) == 0;
+
+        if (sealed)
+        {
+            out.assign(reinterpret_cast<const char *>(buffer.base), buffer.off);
+        }
+
+        ptls_buffer_dispose(&buffer);
+        return sealed;
+    }
+
+    if (send(data, message.size()) < 0)
+    {
+        return false;
+    }
+
+    out = std::exchange(wire_.out, {});
+    return true;
+}
+
+bool Session::idle()
+{
+    // Tickets come after the handshake, they are read here and count as nothing
+    unsigned char byte;
+    bool waited = std::exchange(waiting_, false);
+
+    if (classic_)
+    {
+        mbedtls_ssl_set_bio(&context_, &wire_, send_bio, receive_now, nullptr);
+    }
+
+    int read = receive(&byte, 1);
+
+    waiting_ = waited;
+
+    if (classic_ && waited)
+    {
+        mbedtls_ssl_set_bio(&context_, &wire_, send_bio, nullptr, receive_bio);
+    }
+
+    return read == net::kTimeout;
 }
 
 int Session::send(const unsigned char *data, std::size_t size)
@@ -497,7 +581,9 @@ int Session::send(const unsigned char *data, std::size_t size)
             return net::kFailed;
         }
 
-        return flush(socket_, buffer) ? static_cast<int>(size) : net::kFailed;
+        int sent = flush(socket_, buffer, config_.timeout_ms());
+
+        return sent < 0 ? sent : static_cast<int>(size);
     }
 
     std::size_t sent = 0;
@@ -513,7 +599,7 @@ int Session::send(const unsigned char *data, std::size_t size)
 
         if (written < 0)
         {
-            return net::kFailed;
+            return written == MBEDTLS_ERR_SSL_TIMEOUT ? net::kTimeout : net::kFailed;
         }
 
         sent += static_cast<std::size_t>(written);

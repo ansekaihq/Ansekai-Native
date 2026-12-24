@@ -42,6 +42,9 @@ constexpr uint64_t kWebTransportBidi = 0x41;
 constexpr uint64_t kFileAhead = 1 << 20;     // Bytes of an upload that wait for their acks, the next piece waits above this
 constexpr std::size_t kFilePiece = 64 * 1024;
 constexpr uint64_t kFileStopped = 0x10c;      // H3_REQUEST_CANCELLED, a file the game stopped
+constexpr std::size_t kMaxWaiting = 32;        // Datagrams that wait for the network, half a second of a game that sends one every frame
+constexpr std::size_t kMaxBehind = 256 * 1024; // An input too big for a datagram is left out while the stream has more than this to send
+constexpr int kLookMs = 50;                    // How often a wait looks whether it should stop
 
 namespace
 {
@@ -920,7 +923,7 @@ namespace
 /**
  * Constructor
  */
-Transport::Transport(const tls::Config &tls, int timeout_ms) : tls_(tls), timeout_ms_(timeout_ms), state_(std::make_unique<State>())
+Transport::Transport(const tls::Config &tls, int timeout_ms, const net::Stop *stop) : tls_(tls), timeout_ms_(timeout_ms), stop_(stop), state_(std::make_unique<State>())
 {
 }
 
@@ -939,7 +942,7 @@ bool Transport::open(const std::string &host, int port, const std::string &targe
 {
     State &state = *state_;
 
-    if (!state.socket.connect(host, port, std::min(timeout_ms_, kOpenMs), error))
+    if (!state.socket.connect(host, port, std::min(timeout_ms_, kOpenMs), error, stop_))
     {
         return false;
     }
@@ -973,10 +976,17 @@ bool Transport::open(const std::string &host, int port, const std::string &targe
     reader_ = std::thread([this] { read(); });
 
     std::unique_lock lock(state.mutex);
-    bool settled = state.changed.wait_for(lock, std::chrono::milliseconds(std::min(timeout_ms_, kOpenMs)), [&state] { return state.phase == State::Phase::Open || state.phase == State::Phase::Failed; });
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(std::min(timeout_ms_, kOpenMs));
+    bool settled = false;
+
+    while (!settled && std::chrono::steady_clock::now() < deadline && !(stop_ && stop_->passed()))
+    {
+        settled = state.changed.wait_for(lock, std::chrono::milliseconds(kLookMs), [&state] { return state.phase == State::Phase::Open || state.phase == State::Phase::Failed; });
+    }
 
     if (state.phase == State::Phase::Open)
     {
+        heard_.heard();
         alive_ = true;
         return true;
     }
@@ -1009,6 +1019,11 @@ void Transport::read()
 
         int got = state.socket.receive(buffer.data(), buffer.size(), wait);
         bool failed = false;
+
+        if (got > 0)
+        {
+            heard_.heard();
+        }
 
         {
             std::lock_guard lock(state.mutex);
@@ -1132,7 +1147,7 @@ std::optional<json> Transport::call(const std::string &method, const json &param
 /**
  * Send a message and wait for the reply that names it
  */
-std::optional<json> Transport::request(json message, std::string &error)
+std::optional<json> Transport::request(json message, std::string &error, int wait_ms)
 {
     uint64_t id;
 
@@ -1145,30 +1160,55 @@ std::optional<json> Transport::request(json message, std::string &error)
 
     message["id"] = id;
 
-    if (!send(message.dump()))
+    uint64_t end = 0;
+
+    if (!send(message.dump(), &end))
     {
+        error = end != 0 && left(end) ? "connection_lost" : "network_error";
+
         std::lock_guard lock(waiting_mutex_);
 
         replies_.erase(id);
-        error = "network_error";
         return std::nullopt;
     }
 
+    auto wait = std::chrono::milliseconds(wait_ms > 0 ? wait_ms : timeout_ms_);
     std::unique_lock lock(waiting_mutex_);
-    bool heard = answered_.wait_for(lock, std::chrono::milliseconds(timeout_ms_), [this, id] { return replies_[id].has_value() || !alive_; });
+    bool heard = answered_.wait_for(lock, wait, [this, id] { return replies_[id].has_value() || !alive_; });
     auto reply = std::move(replies_[id]);
 
     replies_.erase(id);
+    lock.unlock();
 
-    if (!reply)
+    if (!reply && heard)
     {
-        error = heard ? "network_error" : "timeout";
+        error = left(end) ? "connection_lost" : "network_error";
+    }
+    else if (!reply)
+    {
+        error = "timeout";
+        silent_ = silent_ || quiet() >= wait;
     }
 
     return reply;
 }
 
-bool Transport::send(const std::string &packet)
+// Any answer will do, the server has one for a call it doesn't know
+bool Transport::answers(int wait_ms)
+{
+    std::string error;
+
+    return request({{"method", "ping"}, {"params", json::object()}}, error, wait_ms).has_value();
+}
+
+bool Transport::left(uint64_t end)
+{
+    std::lock_guard lock(state_->mutex);
+
+    return state_->out.base + state_->out.written >= end;
+}
+
+bool Transport::send(const std::string &packet, uint64_t *end)
 {
     std::string framed;
 
@@ -1185,6 +1225,11 @@ bool Transport::send(const std::string &packet)
     }
 
     state.out.append(framed);
+
+    if (end)
+    {
+        *end = state.out.base + state.out.size;
+    }
 
     if (!flush(state))
     {
@@ -1258,9 +1303,21 @@ std::optional<json> Transport::file(const FileMove &move, std::string &error)
             state.files.erase(file);
         }
     };
-    auto failed = [&](const char *why)
+    auto stopped = [&move] { return move.stop != nullptr && move.stop->passed(); };
+    auto failed = [&](const std::string &why)
     {
         error = why;
+
+        // The server may have an upload once its last byte left, before that it has none
+        if (move.body != nullptr && (why == "network_error" || why == "timeout"))
+        {
+            std::lock_guard lock(state.mutex);
+            auto file = state.files.find(id);
+            bool whole = file != state.files.end() && file->second.out.fin_written;
+
+            error = !whole ? "network_error" : why == "timeout" ? "timeout" : "connection_lost";
+        }
+
         finish(true);
         return std::nullopt;
     };
@@ -1270,14 +1327,28 @@ std::optional<json> Transport::file(const FileMove &move, std::string &error)
     {
         std::string chunk(kFilePiece, '\0');
         uint64_t sent = 0;
+        uint64_t left = 0;
+        auto moved = std::chrono::steady_clock::now();
 
         while (sent < move.body->size)
         {
+            if (stopped())
+            {
+                return failed("aborted");
+            }
+
             {
                 std::unique_lock lock(state.mutex);
                 FileStream &file = state.files[id];
 
                 state.changed.wait_for(lock, std::chrono::milliseconds(kListenMs), [&] { return file.out.size < kFileAhead || file.ended || state.phase == State::Phase::Failed; });
+
+                // The wait is for a server that takes nothing, a slow one goes on
+                if (uint64_t now = file.out.base + file.out.written; now != left)
+                {
+                    left = now;
+                    moved = std::chrono::steady_clock::now();
+                }
 
                 if (state.phase == State::Phase::Failed)
                 {
@@ -1293,6 +1364,12 @@ std::optional<json> Transport::file(const FileMove &move, std::string &error)
 
                 if (file.out.size >= kFileAhead)
                 {
+                    if (std::chrono::steady_clock::now() - moved > std::chrono::milliseconds(timeout_ms_))
+                    {
+                        lock.unlock();
+                        return failed("timeout");
+                    }
+
                     continue;
                 }
             }
@@ -1335,6 +1412,11 @@ std::optional<json> Transport::file(const FileMove &move, std::string &error)
 
     for (;;)
     {
+        if (stopped())
+        {
+            return failed("aborted");
+        }
+
         std::string taken;
         bool ended = false;
 
@@ -1430,6 +1512,15 @@ bool Transport::send_datagram(const std::string &packet)
 {
     if (packet.size() > kMaxDatagram)
     {
+        {
+            std::lock_guard lock(state_->mutex);
+
+            if (state_->out.unsent() > kMaxBehind)
+            {
+                return false;
+            }
+        }
+
         return send(packet);
     }
 
@@ -1446,6 +1537,11 @@ bool Transport::send_datagram(const std::string &packet)
     put_varint(datagram, static_cast<uint64_t>(state.session) / 4);
     datagram += packet;
     state.datagrams.push_back(std::move(datagram));
+
+    if (state.datagrams.size() > kMaxWaiting)
+    {
+        state.datagrams.pop_front();
+    }
 
     if (!flush(state))
     {
@@ -1532,6 +1628,13 @@ void Transport::shutdown()
     stopping_ = true;
     alive_ = false;
 
+    // A file that waits hears it too, the reader that would tell it is on its way out
+    {
+        std::lock_guard lock(state_->mutex);
+
+        state_->fail("network_error");
+    }
+
     std::lock_guard lock(waiting_mutex_);
 
     answered_.notify_all();
@@ -1566,6 +1669,9 @@ void Transport::close()
                 state.socket.send(packet.data(), static_cast<std::size_t>(written));
             }
         }
+
+        // A file that waits hears it too, the reader that would tell it is on its way out
+        state.fail("network_error");
     }
 
     alive_ = false;

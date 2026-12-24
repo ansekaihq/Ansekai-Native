@@ -85,6 +85,12 @@ namespace test
     using Reply = std::pair<int, std::string>;
     Server::Talk answers(std::function<Reply(const std::string &path, const std::string &request)> reply);
 
+    // The other side of a WebSocket: the answer to an upgrade, a frame to the client and the whole frame a client sent without its mask,
+    // whose first byte is the opcode with the bit of the last part; empty when the client is gone
+    std::string upgrade(const std::string &request);
+    std::string server_frame(unsigned char opcode, const std::string &text);
+    std::string client_frame(Connection &connection);
+
     // Print the check that failed, the name of a test ends its program with it
     bool check(bool ok, const std::string &what);
 } // namespace test

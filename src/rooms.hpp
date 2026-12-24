@@ -73,6 +73,9 @@ namespace ansekai
         // Tell the room and close the socket, no more events come
         void leave();
 
+        // The same without a word to the room, its calls that wait end with an error; safe from the thread of its socket
+        void end();
+
         // The clock of the room in seconds since 1970, learned from its pings
         double server_time();
 
@@ -106,10 +109,9 @@ namespace ansekai
         void clock(double time, std::optional<double> rtt);
         void change(const nlohmann::json &set, const nlohmann::json &removed, bool full, double time);
         void event(const std::string &name, const nlohmann::json &data);
-        void end();
         bool hello(const nlohmann::json &info, std::string &error);
 
-        // Send without waiting for anything: the packet in the binary format, the type and its data in JSON
+        // Send what the next one makes old, without waiting for anything: the packet in the binary format, the type and its data in JSON
         bool post(const std::string &type, const nlohmann::json &data, const std::string &packet);
 
         Client &client_;

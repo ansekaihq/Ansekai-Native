@@ -97,6 +97,8 @@ Bir `net::Socket` üzerindeki tek bir TLS bağlantısı. Kopyalanamaz.
 
 - `Session(config, socket)`: referansları tutar. `Config` ve `Socket`, oturumdan uzun yaşamalıdır.
 - `~Session()`.
+- `seal(message, out)`, `goodbye()`, `idle()`: bölüm 4'e bakın.
+- `struct Wire`: Mbed TLS'in ağa nasıl ulaştığı, soket üzerinden ya da bir metnin içine.
 - `handshake(host, port, error)`: anahtarları müzakere eder ve sertifikanın host'a ait olduğunu denetler. Önce TLS 1.3'ü (picotls) dener; yalnızca TLS 1.2 konuşan ve hibrit ile bilinmeyen bir sunucuda `classic_handshake` kullanır. `port`, aynı sunucu için saklanmış bir bilet bulmakta kullanılır. Başarısızsa false döner ve `error` içine bir hata kodu koyar.
 - `stop_waiting()`: bundan sonra bir okuma asla bloklanmaz; orada bir şey yoksa `net::kTimeout` döner. Gereklidir, çünkü başka bir iş parçacığı (okuyucu iş parçacığı) soketi yoklar ve yalnızca veri hazır olunca okur. `ws::Socket::open`, yükseltmeden (upgrade) sonra bunu çağırır.
 - `send(data, size)`: bir sayı ya da negatif bir sonuç döndürür.
@@ -139,6 +141,7 @@ Bilmeye değer özel üyeler:
 - `url_`: açıldığı URL (dosyalar için ikinci bir soket açarken kullanılır).
 - `masks_`: `std::random_device` ile tohumlanan (seeded) `std::mt19937`; maskeler ve el sıkışma nonce'u için kullanılır.
 - `waiting_mutex_`, `answered_` (koşul değişkeni), `replies_` (id'den isteğe bağlı JSON'a), `next_id_` (1'den başlar).
+Bir gönderme ağı hiç beklemediği için: `outbox_` (`io_`'nun koruduğu bir `net::Outbox`) ağın almadıklarını tutar, `stop_` bir açılışın beklemelerini bitirir, `pongs_` `answers`'ın ping'lerine gelen cevapları sayar. Diğer açık üyeler: `offer`, `left`, `answers`.
 
 ### `src/websocket.cpp` — WebSocket istemcisi
 
@@ -152,9 +155,9 @@ Baytları Mbed TLS ile base64'e kodlar. `((size+2)/3)*4+1` karakter ayırır ve 
 
 `key + kGuid`'in SHA-1'i, sonra base64. Sunucunun `Sec-WebSocket-Accept` içinde yanıtlaması gereken budur; gerçekten WebSocket konuştuğunun kanıtıdır.
 
-#### `Socket::Socket(tls, timeout_ms)`
+#### `Socket::Socket(tls, timeout_ms, stop)`
 
-Config referansını ve zaman aşımını saklar. Başka bir şey yapmaz; henüz bağlantı yoktur.
+Ayar referansını, zaman aşımını ve beklemelerinin `Stop`'unu saklar. Başka bir şey yapmaz; henüz bağlantı yok.
 
 #### `Socket::~Socket()`
 
@@ -164,7 +167,7 @@ Config referansını ve zaman aşımını saklar. Başka bir şey yapmaz; henüz
 
 Parametreler: bir `http::Url` (host, port, `secure`, `base` yol öneki) ve hedef (sorgulu yol, örneğin `/api/socket?key=...&module=data`). Başarıda true döner; başarısızlıkta `error` bir kod taşır.
 
-Adımlar: `url_` kaydedilir; `socket_.connect` (hata net'ten gelir); secure ise `tls::Session` oluşturulur ve `handshake` yapılır; 16 rastgele bayt üretilip anahtar olarak base64'lenir; `Host` başlığı kurulur (IPv6 host'lar köşeli parantez içinde, port 443/80 değilse eklenir); yükseltme isteği `send_bytes` ile gönderilir; `\r\n\r\n`'e kadar okunur (sınır 64 KB ve zaman aşımı; zaman aşımı `"timeout"`, diğer hatalar `"network_error"` verir); başlıktan sonraki fazla baytlar `buffer_` içinde tutulur (çerçeveler aynı okumada gelebilir). Durum satırı `HTTP/1.1 101` değilse gövde JSON olarak ayrıştırılır ve `error` string'i döndürülür (`invalid_key` gibi), yoksa `network_error`. Başlık küçük harfe çevrilir, `sec-websocket-accept:` aranır ve `accept_for(key)` ile karşılaştırılır; uyuşmazlık `network_error` verir. Son olarak `session_->stop_waiting()` ve `alive_ = true`.
+Adımlar: `url_` kaydedilir; `socket_.connect` (hata net'ten gelir); secure ise `tls::Session` oluşturulur ve `handshake` yapılır; 16 rastgele bayt üretilip anahtar olarak base64'lenir; `Host` başlığı kurulur (IPv6 host'lar köşeli parantez içinde, port 443/80 değilse eklenir); yükseltme isteği gönderilir; `\r\n\r\n`'e kadar okunur (sınır 64 KB ve zaman aşımı; zaman aşımı `"timeout"`, diğer hatalar `"network_error"` verir); başlıktan sonraki fazla baytlar `buffer_` içinde tutulur (çerçeveler aynı okumada gelebilir). Durum satırı `HTTP/1.1 101` değilse gövde JSON olarak ayrıştırılır ve `error` string'i döndürülür (`invalid_key` gibi), yoksa `network_error`. Başlık küçük harfe çevrilir, `sec-websocket-accept:` aranır ve `accept_for(key)` ile karşılaştırılır; uyuşmazlık `network_error` verir. Son olarak `session_->stop_waiting()` ve `alive_ = true`.
 
 Yan etkiler: bir soket açar, ağ G/Ç'si yapar, TLS başlatabilir. Okuyucu iş parçacığını başlatmaz.
 Çağrıldığı yerler: `client.cpp` (modül soketleri, oda soketleri) ve `send_file`.
@@ -180,8 +183,8 @@ Geri çağrıları saklar ve `read` ile okuyucu iş parçacığını başlatır.
 
 #### `Socket::request(message, error)`
 
-Herhangi bir JSON mesajı gönderir ve aynı id'li yanıtı bekler. `waiting_mutex_` altında bir id alır, `replies_` içine boş bir yuva koyar, `message["id"]` ayarlar ve bir metin çerçevesi yazar. Soket canlı değilse ya da yazma başarısızsa: yuva silinir, hata `network_error`. Aksi halde yuva dolana ya da `alive_` false olana kadar `answered_` üzerinde en çok `timeout_ms_` bekler. Sonuç: yanıt; ya da `timeout` (zamanında bir şey olmadı) veya `network_error` (soket öldüğü için uyandırıldı) ile `nullopt`.
-Uç durum: aynı anda birçok istek uçuşta olabilir, her biri kendi id'sini bekler. `call` ve `rooms.cpp` (JSON kipindeki oda çağrıları) tarafından kullanılır.
+Herhangi bir JSON mesajı gönderir ve aynı id'li cevabı bekler. `waiting_mutex_` altında bir id alır, `replies_`'e boş bir yuva koyar, `message["id"]`'yi kurar ve bir metin çerçevesi yazar. Sonra yuva dolana ya da `alive_` false olana kadar en çok `timeout_ms_` boyunca `answered_` üzerinde bekler. Sonuç: cevap; ya da `nullopt` ile `timeout` (bu arada hiçbir şey duyulmadıysa `silent_` de), `connection_lost` (soket, çerçeve gittikten sonra bitti, `left`'e bakın) ya da `network_error` (çerçeve hiç bütünüyle gitmedi).
+Kenar: aynı anda çok istek yolda olabilir, her biri kendi id'sini bekler. `call` ve `rooms.cpp` (JSON kipindeki oda çağrıları) kullanır.
 
 #### `Socket::protocol()`
 
@@ -191,29 +194,38 @@ Uç durum: aynı anda birçok istek uçuşta olabilir, her biri kendi id'sini be
 
 Atomik `alive_` bayrağını döndürür.
 
-#### `Socket::send(payload, binary)`
+#### `Socket::send(payload, binary, end)`
 
-Hiçbir yanıt beklemeden metin ya da ikili tek bir mesaj gönderir. Canlı değilse ya da yazma başarısızsa false döner. Odalar tarafından input ve pong göndermek için kullanılır.
+Hiç cevap beklemeden bir mesaj gönderir, metin ya da ikili. Canlı değilse ya da soket koptuysa false. `end`, mesajın bu soketin gönderdiği her şeyin içinde bittiği yeri alır. Odalar çağrıları için kullanır.
+
+#### `Socket::offer(payload, binary)`
+
+Bir sonrakinin eskittiği şeyler için aynısı, girdiler, hareketler ve pong'lar gibi: ağ hiçbir şey almazken yalnızca en yeni 32'si bekler.
+
+#### `Socket::left(end)`
+
+O yere kadar olan her şey çıktı mı.
+
+#### `Socket::answers(wait_ms)`
+
+Bir WebSocket ping'i ve pong'unu bekleme, sunucu ona kendiliğinden cevap verir.
 
 #### `Socket::close()`
 
 `stopping_` ayarlar. `alive_` true idiyse 1000 kodlu bir kapatma çerçevesi gönderir (`0x03 0xE8` baytları). Bekleyenleri `fail_waiting` ile uyandırır. Bir okuyucu iş parçacığı varsa: `close` okuyucu iş parçacığının kendisinden çağrılmışsa (bir geri çağrı soketi kapatıyorsa) iş parçacığını detach eder (bir iş parçacığı kendini join edemez); değilse join eder. Son olarak `io_` altında TLS oturumunu sıfırlar ve soketi kapatır. Birçok kez çağrılması güvenlidir. Yıkıcı tarafından çağrılır.
+Hâlâ gitmesi gerekenler, soket kapanmadan önce yarım saniye alır (`Outbox::finish`), sonra TLS'in `goodbye`'ı.
 
 #### `Socket::shutdown()`
 
 `close` gibi ama okuyucuyu join etmeden ve hiçbir şeyi serbest bırakmadan: `stopping_` ayarlar, canlıysa kapatma çerçevesini gönderir, bekleyenleri uyandırır. Soketin kendi iş parçacığından çağrılması güvenlidir; `close()` yine de sonradan serbest bırakır. `rooms.cpp` içinden çağrılır.
 
-#### `Socket::write(opcode, payload)`
+#### `Socket::write(opcode, payload, end, offered)`
 
-Maskelenmiş tek bir çerçeve kurar: ilk bayt `0x80 | opcode` (her zaman son çerçeve; bu istemci asla bölmez), uzunluk 7 bitte, ya da 126 + 2 bayt, ya da 127 + 8 bayt; sonra 4 baytlık rastgele bir maske (`masks_` paylaşıldığı için `io_` altında alınır), sonra yük (payload) XOR maske. İstemci çerçeveleri maskelenmelidir, yoksa sunucu reddeder. Çerçeveyi `send_bytes`'a verir. Onun sonucunu döndürür.
-
-#### `Socket::send_bytes(bytes)`
-
-`io_`'yu kilitler, oturum varsa TLS üzerinden, yoksa düz soket üzerinden gönderir. Sonuç negatif değilse true.
+Tek bir maskeli çerçeve kurar: ilk bayt `0x80 | opcode` (her zaman son çerçeve; bu istemci bölmez), uzunluk 7 bit, ya da 126 + 2 bayt, ya da 127 + 8 bayt; sonra 4 baytlık rastgele maske (`masks_` paylaşıldığı için `io_` altında alınır), sonra maskeyle XOR'lanmış yük. İstemci çerçeveleri maskeli olmalıdır, yoksa sunucu reddeder. Çerçeve `io_` altında `Outbox`'a gider (atılabilecekler için `offered`) ve ağ şimdi aldığını alır. Asla beklemez, gerisini okuyucu gönderir. Soket koptuysa false.
 
 #### `Socket::read()`
 
-Okuyucu iş parçacığı. Durdurulmadığı ve bozulmadığı sürece döngü: `socket_.readable(kListenMs)` kilidi tutmadan veri bekler (böylece diğer iş parçacıkları yazmaya devam edebilir). Negatif bir kopmadır; sıfır döngüye devam eder. Hazır olunca `io_` altında mevcut her şeyi 16 KB'lık parçalarla okur (TLS soketin gösterdiğinden fazlasını tutabilir, bu yüzden `net::kTimeout`'a kadar döner; pozitif olmayan başka herhangi bir sonuç bağlantının koptuğu anlamına gelir). İlk tur beklemeden okur, çünkü çerçeveler yükseltme cevabıyla birlikte gelmiş olabilir. Sonra `hear()`; false kopma demektir. Sessiz bir oyunun sunucunun ping'leri için bir şey yapması gerekmez: onları bu iş parçacığı yanıtlar. Çıkarken durdurma bizden istenmişse sadece döner. Aksi halde: `alive_ = false`, `fail_waiting()` ve `lost_` geri çağrısı.
+Okuyucu iş parçacığı. Durmadığı ve kopmadığı sürece döner: `socket_.ready(kListenMs)` kilidi tutmadan veri bekler (böylece diğerleri yazabilir), outbox'ta bir şey varken yazacak yeri de. Sonra `io_` altında bekleyeni göndermeyi sürdürür; bütün bir `timeout_ms_` boyunca hiçbir şey almayan ağ gitmiş sayılır, ondan önce gelen yine okunur. Var olan her şeyi 16 KB'lık parçalarla okur (TLS soketin gösterdiğinden fazlasını tutabilir, bu yüzden `net::kTimeout`'a kadar döner; başka pozitif olmayan her sonuç bağlantının koptuğu anlamına gelir) ve sunucunun duyulduğunu not eder. İlk tur beklemeden okur, çünkü çerçeveler yükseltme cevabıyla birlikte gelmiş olabilir. Sonra `hear()`; false kopma demektir. Sessiz bir oyunun sunucunun ping'leri için bir şey yapması gerekmez: bu iş parçacığı cevaplar. Çıkarken, durmayı biz istediysek yalnızca döner. Değilse: `alive_ = false`, `fail_waiting()` ve `lost_` callback'i.
 
 #### `Socket::hear()`
 `frames()`'i çağırır. Bir mesajdan ya da geri çağrısından gelen istisna o mesajı düşürür ve arkasındaki çerçevelerle devam eder. Onu yalnızca okuyucu iş parçacığı kullanır: bir dosyanın soketi `frames()`'i kendisi çağırır, orada kaybolan bir mesaj dosyada bir delik olurdu, bu yüzden istisna çağrıyı bitirir.
@@ -224,7 +236,7 @@ Okuyucu iş parçacığı. Durdurulmadığı ve bozulmadığı sürece döngü: 
 
 - Close: false döner.
 - Ping: aynı yükü taşıyan `kPong` ile yanıtlanır.
-- Pong: yok sayılır.
+- Pong: say ve `answers` içinde bekleyeni uyandır.
 - Metin, ikili ya da continue olmayan her opcode: false döner.
 - Metin/ikili yeni bir mesaj başlatır ve `binary_` ayarlar; continue çerçeveleri ekler. Tüm mesaj sınırı 16 MiB'dir.
 - FIN biti ayarlıysa: ikili mesaj `bytes_`'a gider (ayarlıysa); metin mesajı `texts_` ayarlıysa oraya (dosya soketleri), değilse `take`'e gider.
@@ -254,6 +266,7 @@ True döndürür. `Road` taban sınıfı, dosyaların bunu kullanıp kullanamaya
 #### `Socket::send_file(tls, timeout_ms, url, move, error)` (statik)
 
 Yepyeni bir `Socket` yapar, `/api/socket/file` adresini açar, `move_file` çalıştırır, kapatır, yanıtı döndürür (başarısızlıkta `nullopt` artı `error`). Mevcut bir çağrı soketi olmadan kullanılabilir. `client.cpp` içinden çağrılır (yükleme ve indirme, bir yol için yapılan denemeler arasında).
+Beklemeleri hareketin `stop`'uyla biter. Açılamayan bir soket `network_error` verir, dosyanın baytları hiç gitmemiştir.
 
 #### `Socket::move_file(move, error)`
 
@@ -266,10 +279,12 @@ Hepsi çağıranın iş parçacığında; okuyucu iş parçacığı yok. `FileMo
 5. Yanıt başlığını döndürür, `broke` ise `nullopt`.
 
 Uç durum: JSON nesnesi olmayan bir başlık boş nesneye dönüşür, yani `length` 0 olur.
+Her parçadan sonra ağ onu alana kadar bekler (`sent_on`, okumayı sürdürür, böylece erken bir cevap duyulur); bütün zaman aşımı boyunca hiçbir şey almayan ağ ya da ortada kapatan sunucu `network_error`'dur: sunucuda dosya yoktur. Son bayt gittikten sonra cevapsız bir bitiş `connection_lost` ya da `timeout`'tur, dosya orada olabilir.
 
 #### `Socket::pump(wait_ms)`
 
 Okunabilir veri için en çok `wait_ms` bekler (negatif dönüş kapandı demektir, false). `io_` altında mevcut her şeyi `buffer_` içine okur, sonra `frames()` çağırır. `frames() && open` döndürür; yanıttan sonra gelen kapanış bir dosyanın sonudur, bu yüzden önce çerçeveler alınır. Dikkat: bir TLS oturumu varsa soket hazır göstermese bile okur (TLS bayt tutuyor olabilir).
+Outbox'ta bekleyeni de göndermeyi sürdürür.
 
 ### `src/webtransport.hpp` — WebTransport sınıfı
 
@@ -280,6 +295,7 @@ HTTP/3 ve QUIC üzerinde bir `Road` olan `ansekai::wt::Transport`'u bildirir. En
 Kopyalanamaz. `Push`, `Lost`, `Bytes` takma adları WebSocket'tekiyle aynıdır (`Bytes` için paket 0x80'den bir baytla başlar). Genel: kurucu, yıkıcı, `open(host, port, target, error)`, `listen`, `protocol`, `alive`, `call`, `request`, `carries_files`, `file`, `send`, `send_datagram`, `close`, `shutdown`, `group`, `resumed` ve `struct State` (ileri bildirim, `.cpp` içinde tanımlı; böylece QUIC başlıkları bu başlığın dışında kalır).
 
 Özel: `read`, `deliver`, `take`, `lose`, `tls_`, `timeout_ms_`, `state_` (unique_ptr<State>), `alive_`, `stopping_`, `reader_`, `listen_mutex_` (geri çağrıları ve `listening_`'i korur), `listening_`, `push_`, `lost_`, `bytes_` ve WebSocket'tekiyle aynı `waiting_mutex_` / `answered_` / `replies_` / `next_id_`.
+Ayrıca `answers(wait_ms)`, `left(end)` ve bir açılışın beklemesini bitiren `stop_`.
 
 ### `src/webtransport.cpp` — QUIC ve HTTP/3 istemcisi
 
@@ -375,6 +391,7 @@ Kurucu `State`'i ayırır; yıkıcı `close()` çağırır.
 #### `Transport::open(host, port, target, error)`
 
 UDP soketini bağlar (en çok `min(timeout, 4000)` ms bekleyerek), yerel ve uzak adresleri `State` içine kopyalar (boş ya da aşırı büyük bir adres `network_error`'dır), `authority` (IPv6 köşeli parantezli artı port) ve `target` kurar, sonra mutex altında `start_quic` ve `flush` yapar. Okuyucu iş parçacığını başlatır, Open ya da Failed için en çok `min(timeout, 4000)` ms bekler. Open: `alive_ = true`, true döner. Aksi halde hata, state hatası ya da `timeout`'tur ve `close()` çağırır. 4 sn sınırı "bir tarayıcıdakiyle aynı bekleme"dir: UDP'yi engelleyen bir ağda istemci bundan sonra WebSocket'i alır. `client.cpp` içinden çağrılır (`open_webtransport`).
+Geçmiş bir `Stop` beklemeyi erken bitirir.
 
 #### `Transport::read()`
 
@@ -394,11 +411,16 @@ Geri çağrıları saklar, `listening_` ayarlar, sonra `deliver()` çağırır, 
 
 #### `Transport::call(...)`, `Transport::request(...)`
 
-WebSocket ile aynı: `call` mesajı kurar, `request` bir id alır, `send(message.dump())` yapar, yanıtı bekler; başarısızlıkta `timeout` ya da `network_error`.
+WebSocket ile aynı: `call` mesajı kurar, `request` bir id alır, `send(message.dump())`, cevabı bekler (`wait_ms`, 0 olağan süredir), başarısızlıkta `timeout`, `connection_lost` ya da `network_error`. Tek bir paketin bile gelmediği bir zaman aşımı road'u `stale` yapar.
+
+#### `Transport::answers(wait_ms)`, `Transport::left(end)`
+
+`answers` hiçbir modülde olmayan bir `ping` çağrısı gönderir, her cevap yeter. `left`, akışta bir yere kadar olan baytların en az bir kez QUIC'e verilip verilmediğini söyler.
 
 #### `Transport::send(packet)`
 
 Paketi çerçeveler (QUIC varint uzunluğu + baytlar) ve mutex altında: canlı değilse, Open değilse ya da gönderilmemiş baytlar + bu paket 16 MiB'ı aşacaksa başarısız olur ("okumayı bırakmış bir sunucu bir WebSocket'in tutacağından fazlasını tutmaz"). `state.out`'a ekler ve `flush` yapar; flush başarısızlığı oturumu başarısız kılar. JSON mesajları ve büyük oda paketleri için kullanılır.
+`end`, paketin akışta bittiği yeri alır.
 
 #### `Transport::carries_files()` / `Transport::file(move, error)`
 
@@ -407,10 +429,12 @@ True. `file` yeni bir çift yönlü QUIC akışı açar (yalnızca Open ise), ba
 Lambdalar: `finish(stop)` akışı finished işaretler ve QUIC kapatmadıysa `kFileStopped` (0x10c, H3_REQUEST_CANCELLED) durdurma kodunu ya iki yöne (`stop`) ya da yalnızca yazma tarafına gönderir; `closed` ise kaydı siler. `failed(why)` `error` ayarlar, `finish(true)` çağırır, `nullopt` döndürür.
 
 Hatalar: `network_error`, `read_failed`, `write_failed`, `aborted`, `timeout`.
+Her bekleme hareketin `stop`'una ve oturumun aşamasına bakar, `close` ve `shutdown` onu `Failed` yapar. Bir yüklemeden bütün zaman aşımı boyunca hiçbir şey almayan sunucu onu bitirir. Bir yükleme için `failed` iki sonu ayırır: son baytı QUIC'e verilmeden önce sunucuda dosya yoktur (`network_error`), sonrasında dosya orada olabilir (`connection_lost` ya da `timeout`).
 
 #### `Transport::send_datagram(packet)`
 
 1000 baytı aşan bir paket onun yerine `send` (akış) ile gider. Aksi halde `session / 4` varint'ini öne ekler, `state.datagrams` içine kuyruğa koyar, flush yapar. Open değilse false döner. Bir datagram kaybolabilir; işi budur. `rooms.cpp` içinden input, pong ve ack için çağrılır.
+Ağ hiçbir şey almazken yalnızca en yeni 32 datagram bekler, akışta gönderilecek 256 KiB'dan fazlası varken büyük bir girdi atılır.
 
 #### `Transport::take(text)`
 
@@ -426,11 +450,12 @@ Mutex altında: `resumed` `ptls_is_psk_handshake` döndürür; `group` müzakere
 
 #### `Transport::shutdown()`
 
-`stopping_` ayarlar ve `alive_ = false` yapar, bekleyenleri uyandırır. Join yok, kapatma paketi yok. Okuyucu iş parçacığından çağrılması güvenlidir.
+`stopping_`'i ve `alive_ = false`'u kurar, bekleyen bir dosyanın bitmesi için oturumu başarısız işaretler, bekleyenleri uyandırır. Bekleme yok, kapanış paketi yok. Okuyucu iş parçacığından güvenlidir.
 
 #### `Transport::close()`
 
 `stopping_` ayarlar. El sıkışma bittiyse ve bağlantı zaten kapanmıyorsa, uygulama hatası `H3_NO_ERROR` ile bir QUIC CONNECTION_CLOSE yazar ve gönderir, böylece sunucu hemen unutur. Sonra `alive_ = false` yapar, bekleyenleri uyandırır, okuyucudan çağrılmadıysa onu join eder. Yıkıcı tarafından çağrılır.
+Oturumu da başarısız işaretler, böylece bekleyen bir dosya biter.
 
 ### `src/wire.cpp` — odaların ikili biçimi
 
@@ -496,6 +521,8 @@ Kim kullanır: `rooms.cpp`, `kCall`, `kInput`, `kMove`, `kPong`, `kAck` paketler
 | `kFileAhead` | 1 MiB | Sonraki parça beklemeden önce onaylanmamış yükleme baytları |
 | `kFilePiece` (webtransport.cpp) | 64 KiB | Yükleme parçası |
 | `kFileStopped` | 0x10c | Durdurulan dosyalar için H3_REQUEST_CANCELLED |
+| `kMaxWaiting` (webtransport.cpp) | 32 | Ağ hiçbir şey almazken bekleyen datagramlar |
+| `kMaxBehind` (webtransport.cpp) | 256 KiB | Akışta gönderilecek daha fazlası varken büyük bir girdi atılır |
 | `kMaxDepth` (wire.cpp) | 32 | Bir değerin en derin iç içeliği |
 | `kMaxExact` | 2^53 - 1 | int olarak tutulan en büyük tam sayı |
 | Değer etiketleri | 0 ile 8 | nil, false, true, int, float, text, list, map, vector |
@@ -505,7 +532,7 @@ Kim kullanır: `rooms.cpp`, `kCall`, `kInput`, `kMove`, `kPong`, `kAck` paketler
 ## Isıran şeyler
 
 - Her WebSocket gönderme ve alma işlemi, TLS iki iş parçacığından aynı anda okuyup yazamadığı için `io_` mutex'inden geçer. Okuyucu hazır olmayı kilitsiz bekler, sonra yalnızca okumak için kilidi alır. Beklerken `io_`'yu tutmayın.
-- `Socket::write`, `io_`'yu yalnızca maske rastgele sayıları için alır, sonra `send_bytes` onu yeniden almadan önce bırakır. Bunları dikkatsizce birleştirmeyin.
+- `io_`'yu tutan hiçbir şey bekleyemez. `Socket::write` her girdi için oyunun iş parçacığında çalışır: çerçeveyi outbox'a koyar ve ağa şimdi aldığını verir, fazlasını değil.
 - Geri çağrılar (`push_`, `lost_`, `bytes_`) okuyucu iş parçacığında çalışır. Kendi soketinde `close()` çağıran bir geri çağrı, iş parçacığı detach edilerek ele alınır, ama `shutdown()` tercih edilmelidir.
 - `Transport` tüm QUIC durumunu `state.mutex` altında tutar. `flush` ve her ngtcp2 çağrısı onun tutulmasını gerektirir. Oyun geri çağrıları bilerek bu kilidin dışında, `deliver` içinde çağrılır.
 - `Outgoing` parçaları, QUIC onları gördükten sonra asla yer değiştirmemelidir. `append`'i düz bir string eklemeye çevirmeyin ve baytlar yazıldıktan sonra `prepend` çağırmayın.

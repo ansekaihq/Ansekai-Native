@@ -93,13 +93,21 @@ namespace ansekai::tls
         // Agree on keys and check that the certificate belongs to the host, the port is for reaching it again with TLS 1.2
         bool handshake(const std::string &host, int port, std::string &error);
 
-        // From now on a read never waits, it gives net::kTimeout when nothing is there, for a socket another thread watches
+        // From now on a read never waits, it gives net::kTimeout when nothing is there, and nothing is written here anymore: what goes out comes from seal
+        // For a socket another thread watches
         void stop_waiting();
 
         int send(const unsigned char *data, std::size_t size);
 
+        // What goes on the wire for a message, for the outbox of a session that doesn't wait, and what says that no more comes
+        bool seal(const std::string &message, std::string &out);
+        std::string goodbye();
+
         // A count of bytes, or one of the results of net
         int receive(unsigned char *data, std::size_t size);
+
+        // Between two requests: is the other side still there and silent, a look that doesn't wait
+        bool idle();
 
         // The key exchange the connection agreed on, like X25519MLKEM768, or TLS 1.2
         std::string group() const;
@@ -109,11 +117,21 @@ namespace ansekai::tls
 
         struct Modern;
 
+        // How Mbed TLS reaches the network: through the socket, or into a text once the session doesn't wait anymore
+        struct Wire
+        {
+            net::Socket &socket;
+            int timeout_ms;
+            bool kept = false;
+            std::string out;
+        };
+
     private:
         bool classic_handshake(const std::string &host, std::string &error);
 
         const Config &config_;
         net::Socket &socket_;
+        Wire wire_;
         std::unique_ptr<Modern> modern_;
         mbedtls_ssl_context context_;
         bool classic_ = false;
