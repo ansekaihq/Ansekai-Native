@@ -10,6 +10,7 @@
 #include <functional>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <string>
 #include <thread>
@@ -86,6 +87,7 @@ namespace ansekai
         bool ping(http::Pool &pool);
         void deliver(const nlohmann::json &change);
         void failed();
+        void again();
 
         Client &client_;
         std::thread thread_;
@@ -98,6 +100,7 @@ namespace ansekai
         std::set<std::string> fresh_;     // Paths the server doesn't hear yet
         std::set<std::string> forgotten_; // Paths nobody hears anymore
         bool connected_ = false;
+        std::optional<Clock::time_point> worked_; // When the first path of this connection was heard, empty before that
         bool refresh_ = false;
         Clock::time_point next_ping_;
         Clock::time_point retry_at_;

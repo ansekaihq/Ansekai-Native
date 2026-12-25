@@ -126,6 +126,7 @@ namespace
         bool blocked = false;
         bool fin = false;
         bool fin_written = false;
+        bool over = false; // What waits here never leaves anymore
 
         void append(std::string_view bytes)
         {
@@ -168,7 +169,7 @@ namespace
 
         bool waiting() const
         {
-            return written < size || (fin && !fin_written);
+            return !over && (written < size || (fin && !fin_written));
         }
 
         // The next bytes for QUIC, from one chunk
@@ -748,6 +749,12 @@ namespace
     // Write what waits: HTTP/3 first, then the stream of the session, then datagrams
     bool flush(State &state)
     {
+        // Who waited on it was told what left, nothing follows
+        if (state.phase == State::Phase::Failed)
+        {
+            return false;
+        }
+
         std::array<uint8_t, kMaxPacket> packet{};
         ngtcp2_path path = state.path();
         ngtcp2_tstamp now = now_ns();
@@ -897,7 +904,7 @@ namespace
         {
             if (state.status != 200)
             {
-                state.fail(state.status == 401 ? "invalid_ticket" : state.status == 404 ? "not_found" : state.status == 503 ? "server_busy" : "network_error");
+                state.fail(state.status == 401 ? "invalid_ticket" : state.status == 404 ? "not_found" : state.status == 503 ? "server_busy" : "refused");
                 return false;
             }
 
@@ -1132,7 +1139,7 @@ bool Transport::alive() const
     return alive_;
 }
 
-std::optional<json> Transport::call(const std::string &method, const json &params, const std::string &token, std::string &error)
+std::optional<json> Transport::call(const std::string &method, const json &params, const std::string &token, std::string &error, int wait_ms)
 {
     json message = {{"method", method}, {"params", params.is_object() ? params : json::object()}};
 
@@ -1141,7 +1148,7 @@ std::optional<json> Transport::call(const std::string &method, const json &param
         message["token"] = token;
     }
 
-    return request(std::move(message), error);
+    return request(std::move(message), error, wait_ms);
 }
 
 /**
@@ -1164,7 +1171,7 @@ std::optional<json> Transport::request(json message, std::string &error, int wai
 
     if (!send(message.dump(), &end))
     {
-        error = end != 0 && left(end) ? "connection_lost" : "network_error";
+        error = end != 0 && !withdraw(end) ? "connection_lost" : "network_error";
 
         std::lock_guard lock(waiting_mutex_);
 
@@ -1172,7 +1179,7 @@ std::optional<json> Transport::request(json message, std::string &error, int wai
         return std::nullopt;
     }
 
-    auto wait = std::chrono::milliseconds(wait_ms > 0 ? wait_ms : timeout_ms_);
+    auto wait = std::chrono::milliseconds(wait_ms > 0 ? std::min(wait_ms, timeout_ms_) : timeout_ms_);
     std::unique_lock lock(waiting_mutex_);
     bool heard = answered_.wait_for(lock, wait, [this, id] { return replies_[id].has_value() || !alive_; });
     auto reply = std::move(replies_[id]);
@@ -1182,7 +1189,7 @@ std::optional<json> Transport::request(json message, std::string &error, int wai
 
     if (!reply && heard)
     {
-        error = left(end) ? "connection_lost" : "network_error";
+        error = withdraw(end) ? "network_error" : "connection_lost";
     }
     else if (!reply)
     {
@@ -1193,19 +1200,42 @@ std::optional<json> Transport::request(json message, std::string &error, int wai
     return reply;
 }
 
-// Any answer will do, the server has one for a call it doesn't know
+// A list is no call, the server says so and that is an answer. It names no call, so whoever waits for one looks whether any came
 bool Transport::answers(int wait_ms)
 {
-    std::string error;
+    uint64_t before;
 
-    return request({{"method", "ping"}, {"params", json::object()}}, error, wait_ms).has_value();
+    {
+        std::lock_guard lock(waiting_mutex_);
+
+        before = heard_questions_;
+    }
+
+    if (!send("[]"))
+    {
+        return false;
+    }
+
+    auto wait = std::chrono::milliseconds(std::min(wait_ms, timeout_ms_));
+    std::unique_lock lock(waiting_mutex_);
+    bool heard = answered_.wait_for(lock, wait, [this, before] { return heard_questions_ != before || !alive_; });
+
+    silent_ = silent_ || (!heard && quiet() >= wait);
+    return heard_questions_ != before;
 }
 
-bool Transport::left(uint64_t end)
+bool Transport::withdraw(uint64_t end)
 {
     std::lock_guard lock(state_->mutex);
 
-    return state_->out.base + state_->out.written >= end;
+    if (state_->out.base + state_->out.written >= end)
+    {
+        return false;
+    }
+
+    // A session that failed writes nothing more
+    state_->fail("network_error");
+    return true;
 }
 
 bool Transport::send(const std::string &packet, uint64_t *end)
@@ -1308,6 +1338,12 @@ std::optional<json> Transport::file(const FileMove &move, std::string &error)
     {
         error = why;
 
+        // Nothing came on the whole session for as long as the file waited, the next one takes another road
+        if (why == "timeout")
+        {
+            silent_ = silent_ || quiet() >= std::chrono::milliseconds(timeout_ms_);
+        }
+
         // The server may have an upload once its last byte left, before that it has none
         if (move.body != nullptr && (why == "network_error" || why == "timeout"))
         {
@@ -1316,6 +1352,12 @@ std::optional<json> Transport::file(const FileMove &move, std::string &error)
             bool whole = file != state.files.end() && file->second.out.fin_written;
 
             error = !whole ? "network_error" : why == "timeout" ? "timeout" : "connection_lost";
+
+            // It goes another way now, not one more byte of it leaves here
+            if (file != state.files.end())
+            {
+                file->second.out.over = true;
+            }
         }
 
         finish(true);
@@ -1571,12 +1613,23 @@ void Transport::take(const std::string &text)
         return;
     }
 
-    if (!message.contains("id") || !message["id"].is_number_unsigned())
+    // The answer to a question names no call
+    bool question = message.contains("id") && message["id"].is_null() && message.contains("reply");
+
+    if (!question && (!message.contains("id") || !message["id"].is_number_unsigned()))
     {
         return;
     }
 
     std::lock_guard lock(waiting_mutex_);
+
+    if (question)
+    {
+        heard_questions_++;
+        answered_.notify_all();
+        return;
+    }
+
     auto waiting = replies_.find(message["id"].get<uint64_t>());
 
     if (waiting != replies_.end())

@@ -278,9 +278,11 @@ A room over a link speaks like on its socket: in the binary format the body of a
 
 The server forgets a session that stayed quiet for five minutes. The realtime module pings every 5 seconds over UDP and every 20 over anything else, a router forgets a quiet UDP road too. A UDP link that hears nothing at all while a call waits its whole timeout is gone, the client opens a new session when it needs one.
 
+A network can hand out the session over HTTPS and swallow what goes to the port. So the SDK asks a question on every connection of the modules before it gives a call to it, and again before a write on one that was quiet for 40 seconds. The question is a message that is a list instead of an object: `[]`, over UDP `["..."]` filled to a whole datagram because some networks only let small ones through. It is no call, so a server answers `{ "status": 400, "body": { "error": "invalid_request" } }` before it looks at a module or counts it for a limit, on a WebSocket and WebTransport with `"id": null`. Without any answer in a few seconds the connection is closed and another one stands in for a minute. The native SDK asks a WebSocket with a ping of its own, also the one of a file before the bytes of an upload and together with the head of a download. A browser can't send a ping, there a file is only given to a WebSocket when the server was heard on one in the last 40 seconds, on `/api/socket/file` it answers a head `[]` with `400` too. A room has no question, its `hello` has 4 seconds on everything but the WebSocket.
+
 ## WebTransport
 
-A module or a room template can ask for `webtransport`: HTTP/3 over QUIC on UDP, with the TLS 1.3 inside QUIC and the ALPN `h3`. It needs a server on `https`. A client that gets no session within 4 seconds takes the WebSocket, and stays on it, since the network lets no QUIC through.
+A module or a room template can ask for `webtransport`: HTTP/3 over QUIC on UDP, with the TLS 1.3 inside QUIC and the ALPN `h3`. It needs a server on `https`. A client that gets no session within 4 seconds takes the WebSocket and tries again a minute later, the network may let no QUIC through or the server was away for a moment.
 
 ```
 GET /api/link/webtransport       { "webtransport": { "port": 4102, "certificateHash": "<64 hex>" or null } }, null when the server has none

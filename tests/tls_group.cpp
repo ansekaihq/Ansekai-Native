@@ -5,16 +5,18 @@
 //
 // The ca "insecure" is insecure_tls of the SDK, it only skips the check of a server on this machine
 //
-// It prints the group, like X25519MLKEM768, or FAILED and why
+// It prints the group, like X25519MLKEM768, or FAILED and why. Over QUIC several threads ask the server whether it is there first, each has to hear it
 #include "net.hpp"
 #include "tls.hpp"
 #include "webtransport.hpp"
 
+#include <atomic>
 #include <chrono>
 #include <fstream>
 #include <iostream>
 #include <sstream>
 #include <thread>
+#include <vector>
 
 int main(int argc, char **argv)
 {
@@ -60,6 +62,31 @@ int main(int argc, char **argv)
 
             // The ticket comes in a packet right after the handshake, the reader takes it meanwhile
             std::this_thread::sleep_for(std::chrono::milliseconds(again ? 300 : 0));
+
+            // Threads that ask whether the server is there at the same moment all hear it
+            transport.listen([](const std::string &) {}, [] {});
+
+            for (int turn = 0; turn < 100; turn++)
+            {
+                std::atomic<int> unheard{0};
+                std::vector<std::thread> asking;
+
+                for (int index = 0; index < 3; index++)
+                {
+                    asking.emplace_back([&] { unheard += !transport.answers(2000); });
+                }
+
+                for (auto &thread : asking)
+                {
+                    thread.join();
+                }
+
+                if (unheard > 0)
+                {
+                    std::cout << "FAILED " << unheard << " of 3 threads that asked at once heard nothing\n";
+                    return 1;
+                }
+            }
 
             if (round == (again ? 1 : 0))
             {

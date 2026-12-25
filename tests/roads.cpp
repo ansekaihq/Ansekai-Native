@@ -5,6 +5,7 @@
 #include "server.hpp"
 #include "websocket.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -223,13 +224,169 @@ namespace
         socket.close();
         return ok;
     }
+
+    // The other side of a road for withdrawn: it reads nothing, ends its own side when told and reads all there is after that
+    struct Deaf
+    {
+        std::atomic<bool> ending{false};
+        std::atomic<bool> reading{false};
+        std::atomic<bool> ended{false};
+        std::mutex mutex;
+        std::vector<int> came;
+
+        void wait(test::Connection &connection)
+        {
+            until([this] { return ending.load(); });
+            connection.finish();
+            until([this] { return reading.load(); });
+        }
+
+        void heard(const std::string &text)
+        {
+            std::lock_guard lock(mutex);
+
+            came.push_back(nlohmann::json::parse(text)["params"].value("number", -1));
+        }
+    };
+
+    // A server that takes nothing and ends, calls wait in the queue then and hear that they never left. It reads again before the road closes:
+    // what was told that it never left goes another way, so it never arrives here
+    bool withdrawn(ansekai::Road &road, const std::function<void(const std::string &)> &offer, Deaf &deaf, const std::string &name)
+    {
+        constexpr int kCalls = 20;
+        std::vector<std::string> errors(kCalls);
+        std::vector<std::thread> threads;
+
+        // Far more than the network takes without a reader, and on for a while because the system finds more room now and then. The calls stand behind it
+        const std::string fill = nlohmann::json{{"method", "room.input"}, {"params", {{"fill", std::string(15000, 'x')}}}}.dump();
+
+        for (int index = 0; index < 2500; index++)
+        {
+            offer(fill);
+
+            if (index > 2000)
+            {
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            }
+        }
+
+        for (int number = 0; number < kCalls; number++)
+        {
+            threads.emplace_back([&road, &errors, number] { road.call("data.increment", {{"number", number}, {"fill", std::string(15000, 'x')}}, "", errors[static_cast<std::size_t>(number)]); });
+        }
+
+        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+
+        bool waiting = check(road.alive() && !road.stale(), name + " is there while the calls wait");
+
+        deaf.ending = true;
+
+        for (auto &thread : threads)
+        {
+            thread.join();
+        }
+
+        deaf.reading = true;
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        road.close();
+
+        if (!waiting || !check(until([&] { return deaf.ended.load(); }), name + " ends"))
+        {
+            return false;
+        }
+
+        int never = 0;
+        int late = 0;
+        std::lock_guard lock(deaf.mutex);
+
+        for (int number = 0; number < kCalls; number++)
+        {
+            bool stayed = errors[static_cast<std::size_t>(number)] == "network_error";
+
+            never += stayed;
+            late += stayed && std::ranges::find(deaf.came, number) != deaf.came.end();
+        }
+
+        return check(never > 0, "a call that never left " + name + " says so, got " + errors[0]) && check(late == 0, std::to_string(late) + " calls that never left " + name + " arrived after all");
+    }
+
+    bool queues()
+    {
+        const std::string id(16, '\x21');
+        const std::string key(32, '\x42');
+        Deaf far_link;
+        Deaf far_socket;
+        test::Server tcp([&](test::Connection &connection) {
+            Sealer sealer("chacha20_poly1305", key);
+
+            far_link.wait(connection);
+
+            for (std::string size = connection.read(4); size.size() == 4; size = connection.read(4))
+            {
+                std::size_t length = 0;
+
+                for (char byte : size)
+                {
+                    length = length << 8 | static_cast<unsigned char>(byte);
+                }
+
+                std::string packet = connection.read(length);
+                std::string message;
+
+                // The link ended in the middle of a frame
+                if (packet.size() != length)
+                {
+                    break;
+                }
+
+                if (sealer.open(std::string(4, '\0') + packet.substr(17, 8), packet.substr(0, 25), packet.substr(25, length - 41), packet.substr(length - 16), message))
+                {
+                    far_link.heard(message.substr(5));
+                }
+            }
+
+            far_link.ended = true;
+        });
+        test::Server web([&](test::Connection &connection) {
+            connection.write(upgrade(connection.request()));
+            far_socket.wait(connection);
+
+            for (std::string got = client_frame(connection); !got.empty(); got = client_frame(connection))
+            {
+                if (got[0] == '\x81')
+                {
+                    far_socket.heard(got.substr(1));
+                }
+            }
+
+            far_socket.ended = true;
+        });
+        Link link(false, {id, key, "chacha20_poly1305", tcp.port(), 0}, 8000);
+        std::string error;
+        bool opened = link.open("127.0.0.1", error);
+
+        link.listen([](const std::string &) {}, [] {});
+
+        if (!check(opened, "a link opens") || !withdrawn(link, [&link](const std::string &message) { link.post(message); }, far_link, "a TCP link"))
+        {
+            return false;
+        }
+
+        ansekai::tls::Config tls("", false, 3000);
+        ansekai::ws::Socket socket(tls, 8000);
+
+        opened = socket.open(*ansekai::http::Url::parse("http://127.0.0.1:" + std::to_string(web.port())), "/api/socket", error);
+        socket.listen([](const std::string &) {}, [] {});
+
+        return check(opened, "a WebSocket opens") && withdrawn(socket, [&socket](const std::string &message) { socket.offer(message, false); }, far_socket, "a WebSocket");
+    }
 } // namespace
 
 int main()
 {
     test::Certificate certificate = test::make_certificate(true);
 
-    if (!window() || !link() || !websocket(nullptr) || !websocket(&certificate) || !signs())
+    if (!window() || !link() || !websocket(nullptr) || !websocket(&certificate) || !signs() || !queues())
     {
         return 1;
     }

@@ -20,6 +20,7 @@ constexpr std::chrono::seconds kPing(20);
 constexpr std::chrono::seconds kUdpPing(5); // A lost change has no other way to show up, and a router forgets a quiet road
 constexpr int kFirstRetryMs = 1000;
 constexpr int kLastRetryMs = 30000;
+constexpr std::chrono::seconds kSteady(10); // A connection that carried what the game hears for this long was a good one, the wait after it is short again
 
 namespace
 {
@@ -29,10 +30,10 @@ namespace
         return watched.empty() || path == watched || (path.size() > watched.size() && path.compare(0, watched.size(), watched) == 0 && path[watched.size()] == '/');
     }
 
-    // Only silence means that the road is gone, a refusal comes from a server that works
-    bool silent(const ansekai::Result &result)
+    // Without an answer the road is gone, however it ended, a refusal comes from a server that works
+    bool gone(const ansekai::Result &result)
     {
-        return result.error == "network_error" || result.error == "timeout";
+        return result.error == "network_error" || result.error == "timeout" || result.error == "connection_lost";
     }
 
     json body_of(const ansekai::Result &result)
@@ -148,8 +149,7 @@ void Realtime::lost()
 
     if (connected_)
     {
-        connected_ = false;
-        retry_at_ = Clock::now();
+        again();
     }
 
     wake_.notify_all();
@@ -163,9 +163,15 @@ void Realtime::signed_in_changed()
     wake_.notify_all();
 }
 
+// Another road took over: it hears every path again, and how soon it is pinged depends on what it is
 void Realtime::moved()
 {
-    signed_in_changed();
+    auto every = client_.protocol_of("realtime") == "udp" ? kUdpPing : kPing;
+    std::lock_guard lock(mutex_);
+
+    next_ping_ = Clock::now() + every;
+    refresh_ = true;
+    wake_.notify_all();
 }
 
 // The thread of the realtime module, until the client stops
@@ -267,7 +273,7 @@ bool Realtime::round(http::Pool &pool)
 
     for (const auto &path : forget_now)
     {
-        fine = fine && !silent(client_.live_call(pool, "realtime.unsubscribe", {{"path", path}}));
+        fine = fine && !gone(client_.live_call(pool, "realtime.unsubscribe", {{"path", path}}));
     }
 
     for (const auto &path : watch_now)
@@ -291,7 +297,7 @@ bool Realtime::round(http::Pool &pool)
 // Open the road and tell the server every path again, what changed while away shows up as changes
 bool Realtime::connect(http::Pool &pool)
 {
-    if (silent(client_.live_call(pool, "realtime.ping", json::object())))
+    if (gone(client_.live_call(pool, "realtime.ping", json::object(), true)))
     {
         return false;
     }
@@ -300,7 +306,7 @@ bool Realtime::connect(http::Pool &pool)
     std::lock_guard lock(mutex_);
 
     connected_ = true;
-    retry_ms_ = kFirstRetryMs;
+    worked_.reset();
     next_ping_ = Clock::now() + every;
 
     for (const auto &[id, entry] : listeners_)
@@ -312,13 +318,30 @@ bool Realtime::connect(http::Pool &pool)
     return true;
 }
 
-// Waits longer after every failure, a server that comes back isn't hit by every client at once
+// A call without an answer: the road is gone, unless it told so itself already
 void Realtime::failed()
 {
-    static thread_local std::mt19937 random{std::random_device{}()};
     std::lock_guard lock(mutex_);
 
+    if (connected_ || Clock::now() >= retry_at_)
+    {
+        again();
+    }
+}
+
+// Waits longer every time, a server that comes back isn't hit by every client at once and one that lets each connection go isn't asked without an end
+// Only a connection that worked for a while starts the wait over
+void Realtime::again()
+{
+    static thread_local std::mt19937 random{std::random_device{}()};
+
+    if (worked_ && Clock::now() - *worked_ >= kSteady)
+    {
+        retry_ms_ = kFirstRetryMs;
+    }
+
     connected_ = false;
+    worked_.reset();
     retry_at_ = Clock::now() + std::chrono::milliseconds(static_cast<int>(retry_ms_ * std::uniform_real_distribution<double>(0.5, 1.0)(random)));
     retry_ms_ = std::min(retry_ms_ * 2, kLastRetryMs);
 }
@@ -330,7 +353,16 @@ bool Realtime::watch(http::Pool &pool, const std::string &path)
 
     if (!answer.error.empty())
     {
-        return !silent(answer);
+        return !gone(answer);
+    }
+
+    {
+        std::lock_guard lock(mutex_);
+
+        if (connected_ && !worked_)
+        {
+            worked_ = Clock::now();
+        }
     }
 
     json page = body_of(answer);
@@ -356,7 +388,7 @@ bool Realtime::watch(http::Pool &pool, const std::string &path)
 
         if (!more.error.empty())
         {
-            return !silent(more);
+            return !gone(more);
         }
 
         page = body_of(more);
@@ -409,7 +441,7 @@ bool Realtime::ping(http::Pool &pool)
 
     if (!answer.error.empty())
     {
-        return !silent(answer);
+        return !gone(answer);
     }
 
     int64_t revision = whole_of(body_of(answer), "revision");
@@ -446,7 +478,7 @@ bool Realtime::ping(http::Pool &pool)
 
     if (!missed.error.empty())
     {
-        return !silent(missed);
+        return !gone(missed);
     }
 
     json changes = body_of(missed);

@@ -60,7 +60,7 @@ Results of a read or write besides a byte count: `-1` timeout (nothing came in t
 
 `Quiet` says how long ago something was heard. It looks at two clocks: the one that never jumps stands still in some devices that sleep, the one on the wall goes on, the longer time counts.
 
-`Outbox` is what waits to go out on a connection, so a send never holds the thread it comes from. `add(message)` is for what has to go and returns where the message ends in everything this connection sends, `left(end)` says later whether everything up to there went out. `offer(message)` is for what the next one makes old, like the input of a frame: only the newest 32 wait. `flush(socket)` gives the network what it takes now, `stuck(ms)` is true when it took nothing for that long, `finish(socket)` gives a closing connection up to half a second for what has to go. `seal_with` puts TLS in between; a message is sealed when it is added, an offered one only when it can go. Its owner guards it with a lock.
+`Outbox` is what waits to go out on a connection, so a send never holds the thread it comes from. `add(message)` is for what has to go and returns where the message ends in everything this connection sends, `left(end)` says later whether everything up to there went out. `offer(message)` is for what the next one makes old, like the input of a frame: only the newest 32 wait. `flush(socket)` gives the network what it takes now, `stuck(ms)` is true when it took nothing for that long, `finish(socket)` gives a closing connection up to half a second for what has to go. `drop()` forgets everything that waits and takes nothing more, `dropped()` says so: a call that was told that it never left goes another way, the old connection must not send it after all. `seal_with` puts TLS in between; a message is sealed when it is added, an offered one only when it can go. Its owner guards it with a lock.
 
 #### `class Socket`
 A TCP connection. The handle is a `std::intptr_t` (a `SOCKET` on Windows, a file descriptor elsewhere); `-1` means closed. Not copyable. It never blocks: every wait has an end, and a `Stop` ends it early. Methods: `connect`, `stop_with`, `send`, `send_some`, `receive`, `ready`, `room`, `close`, `open`. Each one is explained under `net.cpp`.
@@ -119,7 +119,7 @@ The same for room to write alone.
 #### `Stop::within`, `Stop::passed`, `Quiet::heard`, `Quiet::since`
 The code of the two small classes above. Both only touch atomics.
 
-#### `Outbox::add`, `offer`, `flush`, `finish`, `left`, `stuck`
+#### `Outbox::add`, `offer`, `flush`, `finish`, `left`, `drop`, `dropped`, `stuck`
 See the class above. `flush` seals the oldest offered message only when nothing else is on its way, so a newer one may still take the place of an older one before that.
 
 #### `loopback(host)`
@@ -329,7 +329,7 @@ True if `kHeaderSize + kMessageHead + size + kTagSize` is at most 1400 (UDP) or 
 True if nothing was sent or received for more than 4 minutes, or when nothing at all was heard while a call waited its whole time (`Road::stale`). `Client::road_of` doesn't give such a road to a new call.
 
 #### `Link::answers(wait_ms)`
-Asks the server for a sign of life: a call `ping` that no module has. Any answer will do, also a refusal.
+Asks the server for a sign of life with a list, `[]`. That is no call, the server says so before it looks at a module, so it counts for no limit, and any answer will do. Over UDP the question is as big as a datagram gets, a network that only lets small ones through would answer a small one and lose the calls.
 
 #### `Link::call(method, params, token, error)`
 Makes the JSON `{"method","params"}` (params replaced by `{}` if it is not an object) plus `"token"` when not empty, sends it with `request` and parses the answer. The answer is whatever HTTP would say (an object like `{"status","body",...}`). `server_error` when it is not a JSON object. Same shape as the other roads.

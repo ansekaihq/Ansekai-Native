@@ -21,6 +21,7 @@ constexpr std::size_t kFilePiece = 16 * 1024; // The server takes messages up to
 constexpr int kFileWaitMs = 200;               // How long one read of a file waits for the server
 constexpr int kText = 0x1;
 constexpr int kBinary = 0x2;
+constexpr int kPing = 0x9;
 
 bool Socket::carries_files() const
 {
@@ -35,21 +36,31 @@ std::optional<json> Socket::file(const FileMove &move, std::string &error)
 std::optional<json> Socket::send_file(const tls::Config &tls, int timeout_ms, const http::Url &url, const FileMove &move, std::string &error)
 {
     auto own = std::make_unique<Socket>(tls, timeout_ms, move.stop);
+    auto began = std::chrono::steady_clock::now();
 
     if (!own->open(url, "/api/socket/file", error))
     {
-        error = move.stop && move.stop->passed() ? "aborted" : "network_error";
+        // Without a word of the server it is the network that lets none through
+        error = move.stop && move.stop->passed() ? "aborted" : error == "network_error" || error == "timeout" ? "no_answer" : "network_error";
         return std::nullopt;
     }
 
-    auto reply = own->move_file(move, error);
+    auto reply = own->move_file(move, first_wait(began, timeout_ms), error);
+
+    // A file that goes another way or that the game stopped sends nothing more here
+    if (!reply)
+    {
+        std::lock_guard lock(own->io_);
+
+        own->outbox_.drop();
+    }
 
     own->close();
     return reply;
 }
 
 // On the thread of the caller, no reader runs: the head, the bytes in messages the server takes, then the answer and the bytes of a download
-std::optional<json> Socket::move_file(const FileMove &move, std::string &error)
+std::optional<json> Socket::move_file(const FileMove &move, int answer_ms, std::string &error)
 {
     std::optional<json> reply;
     uint64_t length = 0;
@@ -100,7 +111,23 @@ std::optional<json> Socket::move_file(const FileMove &move, std::string &error)
         return true;
     };
 
-    if (!write(kText, move.head) || !sent_on())
+    // The server is heard before a file is given to it: an upload that a network swallows may be a file already and can't go another way,
+    // and a download would wait its whole time. The head of a download changes nothing, so it goes along with the question and costs no way more
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(answer_ms);
+    bool open = write(kPing, "") && (move.body || write(kText, move.head));
+
+    while (open && pongs_ == 0 && !reply && !broke && std::chrono::steady_clock::now() < deadline && !(stop_ && stop_->passed()))
+    {
+        open = pump(kFileWaitMs);
+    }
+
+    if (pongs_ == 0 && !reply)
+    {
+        error = stop_ && stop_->passed() ? "aborted" : "no_answer";
+        return std::nullopt;
+    }
+
+    if (move.body && (!write(kText, move.head) || !sent_on()))
     {
         error = error.empty() ? "network_error" : error;
         return std::nullopt;
@@ -159,7 +186,7 @@ std::optional<json> Socket::move_file(const FileMove &move, std::string &error)
         return std::nullopt;
     }
 
-    auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms_);
+    deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms_);
 
     while (!broke && (!reply || got < length))
     {

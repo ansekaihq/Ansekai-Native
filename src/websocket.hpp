@@ -46,10 +46,11 @@ namespace ansekai::ws
         std::string protocol() const override;
 
         // Send a call and wait for its reply, which is {"status", "body", "protocol", "lane"}
-        std::optional<nlohmann::json> call(const std::string &method, const nlohmann::json &params, const std::string &token, std::string &error) override;
+        std::optional<nlohmann::json> call(const std::string &method, const nlohmann::json &params, const std::string &token, std::string &error, int wait_ms = 0) override;
 
         // Send any JSON message with an id of its own and wait for the reply that names it
-        std::optional<nlohmann::json> request(nlohmann::json message, std::string &error);
+        // 0 waits the usual time
+        std::optional<nlohmann::json> request(nlohmann::json message, std::string &error, int wait_ms = 0);
 
         // Send a message without waiting for anything, binary or text, end is where it stops in everything this socket sends
         bool send(const std::string &payload, bool binary, uint64_t *end = nullptr);
@@ -57,8 +58,8 @@ namespace ansekai::ws
         // Send a message the next one makes old, like an input of a frame: while the network takes nothing only the newest of them wait
         bool offer(const std::string &payload, bool binary);
 
-        // Did everything up to an end leave
-        bool left(uint64_t end);
+        // Take back a message of a connection that is over, false when it left whole and the server may have it. One that was taken back never leaves
+        bool withdraw(uint64_t end);
 
         bool answers(int wait_ms) override;
 
@@ -78,7 +79,7 @@ namespace ansekai::ws
         void shutdown() override;
 
     private:
-        std::optional<nlohmann::json> move_file(const FileMove &move, std::string &error);
+        std::optional<nlohmann::json> move_file(const FileMove &move, int answer_ms, std::string &error);
         bool pump(int wait_ms);
         bool write(int opcode, const std::string &payload, uint64_t *end = nullptr, bool offered = false);
         void read();

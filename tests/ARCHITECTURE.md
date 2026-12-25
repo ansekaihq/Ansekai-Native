@@ -72,7 +72,7 @@ Build flow: configure downloads pinned archives, patches nghttp3, rewrites the p
 ## Security boundaries
 
 - Trusts: the server it is pointed at; the built-in CA roots unless `ca pem` is given; `insecure_tls` only for a local test server.
-- Checks: certificate errors (`smoke.c untrusted` expects `certificate_error`); addresses, sizes, sent again packets and answers of the wrong shape (`wire.cpp`, `http.cpp`, `roads.cpp`, `client.cpp`); that a write goes once and a client ends in time (`calls.cpp`); forged Self packets are refused (`siv.cpp`); the session file with the player's token is owner-only and never written through a link (`storage.cpp`); key exchange group (`tls_group.cpp`, for example `X25519MLKEM768`); server-side anti-cheat correction (`sync.c`).
+- Checks: certificate errors (`smoke.c untrusted` expects `certificate_error`); addresses, sizes, sent again packets and answers of the wrong shape (`wire.cpp`, `http.cpp`, `roads.cpp`, `client.cpp`); that a write goes once and a client ends in time, also on networks that swallow a connection (`calls.cpp`); that nothing leaves a road after its call was told so (`roads.cpp`); forged Self packets are refused (`siv.cpp`); the session file with the player's token is owner-only and never written through a link (`storage.cpp`); key exchange group (`tls_group.cpp`, for example `X25519MLKEM768`); server-side anti-cheat correction (`sync.c`).
 - The examples build JSON with `snprintf` and parse with `strstr`: tests only, not a pattern for games.
 
 ## Performance limits

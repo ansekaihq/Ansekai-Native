@@ -38,6 +38,7 @@ namespace ansekai
         std::string ca_pem;
         bool insecure_tls = false;
         std::string sdk = "native"; // Told to the server in X-Ansekai-SDK with the version
+        int rest_ms = 60 * 1000;    // A connection that failed or fell silent is tried again after this, the tests don't wait that long
     };
 
     // How a call ended
@@ -162,7 +163,7 @@ namespace ansekai
         const std::string &problem() const;
 
         // For the realtime module: its road stays on a WebSocket while it hears, calls on it wait for their answer
-        Result live_call(http::Pool &pool, const std::string &method, const nlohmann::json &params);
+        Result live_call(http::Pool &pool, const std::string &method, const nlohmann::json &params, bool open = false);
         void release_live();
         std::string token();
         void later(std::function<void()> callback);
@@ -174,6 +175,13 @@ namespace ansekai
         // What X-Ansekai-SDK says, like godot/1.0.1
         std::string sdk_name() const;
 
+        // What a call did already, each of them only once: it went over HTTP after its road broke, a road was opened for it
+        struct Tried
+        {
+            bool http = false;
+            bool opened = false;
+        };
+
         struct Job
         {
             uint64_t id;
@@ -184,6 +192,35 @@ namespace ansekai
             Done done;
             std::function<Result(http::Pool &)> task; // Work of its own instead of a call, like waiting in line
             uint64_t turn = 0;                        // Of a sign in or a sign out, a later one counts more
+            std::string lane;                         // The road a module sent it to, empty before that
+            Tried tried{};
+            std::chrono::steady_clock::time_point until{}; // The end of its time, counted from when a thread took it
+        };
+
+        // A module that didn't take a call on the connection it came on, and what the game hears when no other one opens
+        struct Refusal
+        {
+            std::string lane;                  // The module or a plugin with its own settings, empty when nothing was refused
+            std::string protocol;              // The connection it asks for
+            std::vector<std::string> accepted; // And every one it lets in
+            std::string road;                  // The connection it refused, empty for HTTP
+            Result result;
+        };
+
+        // A call that waits for a road beside the queue, it holds no thread
+        struct Parked
+        {
+            Job job;
+            Refusal refusal;
+        };
+
+        // A road somebody wants open
+        struct Wish
+        {
+            std::string lane;
+            std::string protocol;
+            std::string refused; // The connection the module refused, it isn't taken for it
+            bool running = false;
         };
 
         uint64_t start(std::function<Result(http::Pool &)> task, Done done);
@@ -199,7 +236,16 @@ namespace ansekai
             bool held = false; // A module that hears changes keeps its road even when it asks for HTTP
             std::string exchange; // The key exchange of its TCP or UDP, learned from the server the first time
             std::vector<std::string> browser; // What the module takes when its TCP or UDP can't open, empty until the server says
-            std::chrono::steady_clock::time_point link_failed; // Its TCP or UDP didn't open, the road that stands in stays a while
+            std::map<std::string, std::chrono::steady_clock::time_point> failed; // The connections that fell silent under a call of it or that it can't have, and how long each rests
+            std::map<std::string, int> silences; // How often in a row each of them fell silent soon after it opened
+        };
+
+        // Why a connection didn't open
+        enum class Failure
+        {
+            Away,    // The server wasn't reached at all, that says nothing about its connections
+            Network, // The server is there and nothing got through on this one, no module will have it
+            Module,  // The server said no, or this client can't speak what the module wants: the others may have it
         };
 
         // An upload or a download while it runs
@@ -211,8 +257,9 @@ namespace ansekai
         };
 
         void work();
-        Result run(http::Pool &pool, const Job &job, std::string &move);
-        Result send(http::Pool &pool, const std::string &key, const std::string &method, const nlohmann::json &params, const std::string &token, bool again = false);
+        Result run(http::Pool &pool, const Job &job, std::string &move, Refusal &refusal);
+        Result send(http::Pool &pool, const std::string &key, const std::string &method, const nlohmann::json &params, const std::string &token,
+                    std::chrono::steady_clock::time_point until, Tried tried, Refusal *refusal = nullptr);
         Result over_http(http::Pool &pool, const std::string &method, const nlohmann::json &params, const std::string &token);
         Result exchange(http::Pool &pool, http::Request request, const std::string &token, bool again = false, int busy = 0);
         bool retry(const http::Request &request, std::string &error);
@@ -220,17 +267,39 @@ namespace ansekai
         Result over_road(http::Pool &pool, const nlohmann::json &head, http::Source *body, const http::Request &request, bool &taken);
         std::shared_ptr<Road> file_session(http::Pool &pool);
         void heard_files(const Result &result);
-        void hint(http::Pool &pool, const std::string &key, const Result &result);
+        void hint(const std::string &key, const Result &result);
         uint64_t transfer(std::function<Result(http::Pool &, Transfer &)> task, Done done);
-        Result over_road(Road &road, const std::string &method, const nlohmann::json &params, const std::string &token);
+        Result over_road(Road &road, const std::string &method, const nlohmann::json &params, const std::string &token, int wait_ms = 0);
         std::shared_ptr<Road> road_of(const std::string &key);
         void drop(const std::string &key, const std::shared_ptr<Road> &road);
+        void settle(const std::string &key);
+        bool answered(const std::shared_ptr<Road> &road, int wait_ms);
+        std::chrono::steady_clock::time_point rested(int times = 1) const;
+        bool resting(const std::string &key, const std::string &mode);
+        void waited_in_vain(const std::string &key, Road &road, const Result &result);
+        std::vector<std::string> ways_of(const std::string &key, const std::string &protocol);
+        std::shared_ptr<Road> open_way(http::Pool &pool, const http::Url &url, const std::string &key, const std::string &mode, bool there, Failure &failure);
+
+        // A road opens on the thread whose call asked for it while another one is free for calls, and on one beside them otherwise: a network that blocks a road holds
+        // up nothing but the calls that have no other way
+        void open_roads();
+        void fulfill(http::Pool &pool, const Wish &wanted);
+        std::optional<Wish> own_wish();
+        bool hand_over();
+        void wish(const std::string &lane, const std::string &protocol);
+        bool want(Wish wish);
+        void park(Job job, Refusal refusal);
+        void opened(const std::string &lane);
+        std::vector<Parked> late_calls();
+        void give_up(Parked parked);
+        bool takes(const Refusal &refusal);
+        int left_of(std::chrono::steady_clock::time_point until) const;
         void retire(std::shared_ptr<Road> road);
         void road_lost(const Road *road);
         void close_roads();
-        std::shared_ptr<Road> open_lane(http::Pool &pool, const std::string &key, const std::string &protocol);
-        std::shared_ptr<link::Link> open_link(http::Pool &pool, const http::Url &url, const std::string &path, nlohmann::json body, bool udp, std::string &exchange, std::string &error);
-        std::shared_ptr<wt::Transport> open_webtransport(const http::Url &url, int port, const std::string &target);
+        std::string way_to(const std::string &mode, const http::Url &server);
+        std::shared_ptr<Road> open_lane(http::Pool &pool, const std::string &key, const std::string &protocol, const std::string &refused = "", bool there = true);
+        std::shared_ptr<link::Link> open_link(http::Pool &pool, const http::Url &url, const std::string &path, nlohmann::json body, bool udp, std::string &exchange, std::string &error, int &answer_ms);
         int webtransport_port(http::Pool &pool, const http::Url &url);
         void follow(const std::string &key, const std::string &protocol, const std::vector<std::string> &browser, std::string &move);
         std::string lane_key(const std::string &method, const nlohmann::json &params);
@@ -266,14 +335,22 @@ namespace ansekai
         std::map<std::string, int> webtransport_ports_;   // By server, 0 where it has none
         std::string file_road_;                           // Where the bytes of files go, empty until a call of storage said
         std::shared_ptr<Road> file_session_;              // WebTransport for files alone, when storage is on another connection
+        std::map<std::string, std::chrono::steady_clock::time_point> failed_; // The connections the network let nothing through on and how long each rests, for every module, those of a room on another server with its host
+        std::optional<std::chrono::steady_clock::time_point> files_muted_; // A road of files fell silent, HTTP carries them until then
         std::vector<std::weak_ptr<Road>> retired_;        // Roads another one took over from, the last call on one closes it
-        std::atomic<bool> webtransport_blocked_{false};   // The network let no QUIC through, the WebSocket stands in from then on
         std::mutex lanes_mutex_;
 
         std::deque<Job> jobs_;
         std::mutex jobs_mutex_;
         std::condition_variable wake_;
         std::atomic<bool> stopping_{false};
+        int idle_ = 0;                                // Threads that wait for a call, under jobs_mutex_
+        std::vector<std::thread> openers_;            // They open roads when no thread of the calls is free for it, started the first time that happens
+        std::condition_variable opener_wake_;
+        std::condition_variable opened_;              // A wish came true or didn't
+        std::vector<Wish> wishes_;                    // One for each lane at most, all of this under jobs_mutex_
+        std::vector<Parked> parked_;
+        std::map<std::string, std::chrono::steady_clock::time_point> vain_; // Lanes where nothing opened a moment ago
         std::atomic<bool> closed_{false};
         net::Stop stop_;       // Files, roads that open and the realtime thread end with the client at once
         net::Stop calls_stop_; // A call already on the network has a moment more

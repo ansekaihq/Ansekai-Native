@@ -40,7 +40,7 @@ worker: run -> locate (GET /api/network/home, once per start) -> send
    no answer: again only when it never left whole or is in kTwice, else connection_lost or timeout
    follow: hint headers (x-ansekai-protocol, -lane, -browser, -files) -> open a lane later
    after: session change (login, logout, expired) -> Storage + Realtime
-   finish -> finished_ queue
+   finish -> finished_ queue, then the wish for the road the module asked for (own_wish or an opener thread)
 game: ansekai_poll -> cb(user, result)
 ```
 
@@ -52,13 +52,13 @@ kem::generate -> HTTPS call (/api/link/session or /api/rooms/link) with public k
  -> link::session_of -> Link(udp, session) -> open -> listen -> call / request
 ```
 
-Joining a room: `rooms.join` (ticket) -> open socket (link, WebTransport, or WebSocket; WebTransport waits 4 s then falls back) -> `Room::attach` -> `hello` -> events and state go to `emit` -> `client_.later` -> game poll.
+Joining a room: `rooms.join` (ticket) -> open socket (link, WebTransport, or WebSocket; where nobody is heard in 4 s the WebSocket takes over with a new ticket, and what rests goes behind it) -> `Room::attach` -> `hello` -> events and state go to `emit` -> `client_.later` -> game poll.
 
 Realtime: `subscribe` starts a thread; `connect`, `watch` each path, ping every 20 s (5 s on UDP), pushes arrive through `Realtime::push`, `deliver` dedupes by revision.
 
 ## State and where it lives
 
-- Memory: `Client` fields (jobs_, finished_, lanes, session, home, `webtransport_blocked_`), `Realtime` (its listeners with what each one heard, `known_` per path), `Room` (replies_, state, `Timeline` per object, clock offset), connection pools. Nothing is shared between clients.
+- Memory: `Client` fields (jobs_, finished_, lanes, session, home, `failed_`), `Realtime` (its listeners with what each one heard, `known_` per path), `Room` (replies_, state, `Timeline` per object, clock offset), connection pools. Nothing is shared between clients.
 - Files: `Storage` keeps one small JSON file with keys `home` (with the address it belongs to), `session`, `content` and `hybrid` (the servers that agreed on X25519MLKEM768). It is rewritten whole on every `set`: a new file with a random name and mode 0600 (non-Windows) takes the place of the old one. Downloads leave `path.part` and `path.part.etag` for resume.
 - Database: none. The server holds all data. TLS tickets are kept in memory in `tls::Config`.
 
@@ -80,8 +80,11 @@ Realtime: `subscribe` starts a thread; `connect`, `watch` each path, ping every 
 - A call without an answer: `network_error` never left whole, no server ran it. `connection_lost` and `timeout` may have run. Only the first kind and calls that change nothing (`kTwice` in `client.cpp`) go again by themselves, an upload whose last byte left never does.
 - A road quiet for 40 s is asked for a sign of life before a write goes on it, a pooled HTTP connection that quiet isn't given a write at all.
 - Home: the given address is asked at every start (3 s at most when a home is known) and again when the home does not answer, not more than once in 10 s. While it gives no answer the known home stays. 421 of the current home moves it. 503 `busy` is retried 3 times with a random wait.
-- A failed TCP/UDP link is not retried for 60 s (`kLinkRetry`); the client falls back to the browser modes. WebTransport that fails stays blocked for the life of the client.
-- Realtime reconnects with backoff 1 s up to 30 s plus jitter and then catches up with `realtime.sync`.
+- A new road carries no call before the server answered on it once (`Client::answered`, `first_wait`: 2 s, up to 5 s when opening it was slow). Until then the calls go over HTTP or the road that stands in.
+- A road that didn't open or fell silent under a call rests for 60 s (`Options::rest_ms`), noted by protocol: in `failed_` when the network let nothing through (every module, and rooms), in `Lane::failed` when the server refused it to one module or it fell silent under a call of one. `ways_of` gives the order: the wish, then the browser modes or the WebSocket. What rests goes last and is only tried when nothing else opens. WebTransport is no exception, it is tried again after its minute. A road that falls silent again and again soon after it opened rests twice as long each time, up to 15 minutes.
+- A call its module refused on this connection parks beside the queue until one road opened for all of them, or until its `timeout_ms` is over. Workers keep one of them free for other calls, an opener thread (`kOpeners`) opens the road otherwise.
+- Realtime reconnects with backoff 1 s up to 30 s plus jitter and then catches up with `realtime.sync`. Every way a connection ends counts, and the wait starts over only after one that carried a subscription for 10 s (`kSteady`).
+- A call that hears `network_error` never leaves: a road that broke or was given up drops its queue (`Outbox::drop`), its close sends nothing of it.
 - A UDP request is resent every 250 ms; a timeout during which nothing at all was heard ends the link and a new one is opened. The same silence on another road moves new calls off it.
 - TLS 1.3 refused: close, reconnect with TLS 1.2 (Mbed TLS), but not for a server that is known for the hybrid: that ends with `tls_error`.
 - An answer or a packet of the wrong shape: the call ends with `server_error`, a pushed message is left out, a round of `Realtime` starts again. No exception leaves a thread of the SDK or a C function.

@@ -69,12 +69,12 @@ Bir dinleyicinin (listener) duyduğu şey. Alanlar: `subscription` (`subscribe`'
 `std::function<void(const Change &)>`. Bir oyunun `subscribe`'a verdiği fonksiyon.
 
 #### `class Realtime`
-Bir oyunun duyduğu haliyle Realtime Database, kendi bağlantısında. Kopyalanamaz. Bilmeye değer üyeler: `thread_` (işçi), `mutex_` ve `wake_` (kilit ve uyandırma), `listeners_` (id'den bir `Heard`'e: yolu, dinleyicisi ve `seen`, yani her yol için duyduğu en yeni `Seen` revision'ı; çünkü bir değişiklik iki kez gelebilir ve aynı yoldaki başka bir dinleyici orada şimdi olanla başlar), `known_` (izlenen her yol için, o yolda hiçbir şeyin eksik olmadığı revision), `fresh_` (sunucunun henüz göndermediği yollar), `forgotten_` (artık kimsenin duymadığı yollar), `connected_`, `refresh_`, `next_ping_`, `retry_at_`, `retry_ms_`, `next_id_`.
+Bir oyunun duyduğu haliyle Realtime Database, kendi bağlantısında. Kopyalanamaz. Bilmeye değer üyeler: `thread_` (işçi), `mutex_` ve `wake_` (kilit ve uyandırma), `listeners_` (id'den bir `Heard`'e: yolu, dinleyicisi ve `seen`, yani her yol için duyduğu en yeni `Seen` revision'ı; çünkü bir değişiklik iki kez gelebilir ve aynı yoldaki başka bir dinleyici orada şimdi olanla başlar), `known_` (izlenen her yol için, o yolda hiçbir şeyin eksik olmadığı revision), `fresh_` (sunucunun henüz göndermediği yollar), `forgotten_` (artık kimsenin duymadığı yollar), `connected_`, `refresh_`, `next_ping_`, `retry_at_`, `retry_ms_`, `worked_` (bu bağlantıda ilk yolun ne zaman duyulduğu), `next_id_`.
 Açık metotlar aşağıda `realtime.cpp` altında anlatılır.
 
 ### `src/realtime.cpp` — Realtime'ın çalışan iş parçacığı
 
-Üstteki sabitler: `kPing` (20 sn), `kUdpPing` (5 sn), `kFirstRetryMs` (1000), `kLastRetryMs` (30000). UDP daha sık ping atar, çünkü UDP'de kaybolan bir değişikliğin başka türlü ortaya çıkma yolu yoktur ve bir yönlendirici (router) sessiz kalan bir UDP yolunu unutur.
+Üstteki sabitler: `kPing` (20 sn), `kUdpPing` (5 sn), `kFirstRetryMs` (1000), `kLastRetryMs` (30000), `kSteady` (10 sn). UDP daha sık ping atar, çünkü UDP'de kaybolan bir değişikliğin başka türlü ortaya çıkma yolu yoktur ve bir yönlendirici (router) sessiz kalan bir UDP yolunu unutur.
 
 #### `covers(watched, path)` (özel yardımcı)
 `path`, izlenen yolun kendisi ise veya onun altında yer alıyorsa doğru döner (izlenen metinden sonraki karakter `/` olmalıdır). Boş izlenen yol her şeyi kapsar. Örnek: izlenen `lobby`, `lobby/a`'yı kapsar ama `lobbyx`'i kapsamaz.
@@ -110,7 +110,7 @@ Soket sona erdiğinde `Client` tarafından çağrılır. Bağlıysa bağlı değ
 #### `Realtime::signed_in_changed()`
 Oturum açma/kapamadan sonra `Client` tarafından çağrılır (oyuncunun duyabildiği şey değişti). `refresh_` ayarlanır, böylece her yol sunucuya yeniden bildirilir. Sunucu `reset` dediğinde `ping` de bunu çağırır.
 #### `Realtime::moved()`
-Sunucunun değişiklikleri gönderdiği road'un yerini başkası aldığında `Client` çağırır. `signed_in_changed` gibi, yenisinde her yolu yeniden ister.
+Sunucunun değişiklikleri gönderdiği road'un yerini başkası aldığında `Client` çağırır. `signed_in_changed` gibi, yenisinde her yolu yeniden ister ve sonraki ping'i onun ne olduğuna göre ayarlar: UDP'ye bir WebSocket'in 20 saniyesinden sonra değil 5 saniye sonra bir ping gerekir.
 
 #### `Realtime::loop()` (iş parçacığı gövdesi) ve `Realtime::round(pool)`
 `loop` kendi `http::Pool` nesnesini oluşturur ve `round` false döndürene kadar (client durur) onu çalıştırır. Bir turdaki istisna, örneğin yanlış biçimli bir cevap, `failed()` sayılır: sonraki tur yeniden bağlanır. Bir tur: kilit altında yapılacak bir şey olana kadar bekler (durdurma, unutulan yollar, bağlıyken taze yollar veya yenileme, bağlı değilken yeniden deneme zamanı). Sonra karar verir:
@@ -120,10 +120,10 @@ Sunucunun değişiklikleri gönderdiği road'un yerini başkası aldığında `C
 Sonra kilidin dışında (ağı çağırırken kilidini asla tutmaz): release, connect, unutulan yollar için `realtime.unsubscribe` gönderme, taze yollar için `watch`, zamanı geldiyse `ping`. Her sessiz başarısızlık `failed()` çağırır.
 
 #### `Realtime::connect(pool)`
-`realtime.ping` gönderir. Sessizse false döner. Aksi halde `connected_` ayarlar, yeniden deneme gecikmesini sıfırlar, sonraki ping'i ayarlar (`client_.protocol_of("realtime")` değerine göre UDP için 5 sn, diğerleri için 20 sn) ve her dinleyici yolunu `fresh_` içine koyar, böylece her şey sunucuya yeniden bildirilir. Uzaktayken yapılan değişiklikler değişiklik olarak görünür.
+`realtime.ping` gönderir, road açabilen tek çağrı budur. Cevap yoksa false döner. Aksi halde `connected_` ayarlar, `worked_` değerini unutur, sonraki ping'i ayarlar (`client_.protocol_of("realtime")` değerine göre UDP için 5 sn, diğerleri için 20 sn) ve her dinleyici yolunu `fresh_` içine koyar, böylece her şey sunucuya yeniden bildirilir. Uzaktayken yapılan değişiklikler değişiklik olarak görünür.
 
-#### `Realtime::failed()`
-Bağlı değil olarak işaretler ve yeniden deneme zamanını jitter'lı üstel geri çekilme (exponential backoff) ile ayarlar: `retry_ms_` çarpı 0.5 ile 1.0 arasında rastgele bir sayı kadar bekler, sonra `retry_ms_` değerini 30 sn'ye kadar ikiye katlar. Bu, tüm client'ların geri dönen sunucuya aynı anda yüklenmesini önler.
+#### `Realtime::failed()`, `Realtime::again()`
+`failed` cevap almayan bir çağrı içindir, `lost` bittiğini kendisi söyleyen bir road için; bir kopuş bir kez sayılır. İkisi de `again` ile biter: bağlı değil olarak işaretler ve yeniden deneme zamanını jitter'lı üstel geri çekilme (exponential backoff) ile ayarlar: `retry_ms_` çarpı 0.5 ile 1.0 arasında rastgele bir sayı kadar bekler, sonra `retry_ms_` değerini 30 sn'ye kadar ikiye katlar. Bu, tüm client'ların geri dönen sunucuya aynı anda yüklenmesini önler. Beklemeyi ancak bir aboneliği (`worked_`, `watch` içinde ayarlanır) `kSteady` boyunca taşımış bir bağlantı baştan başlatır, böylece her bağlantıyı açıp yeniden kapatan bir proxy'ye giderek daha seyrek sorulur.
 
 #### `Realtime::watch(pool, path)`
 Yol için `realtime.subscribe` çağırır. Cevapta `revision` ve `entries` (her biri `path`, `value`, `version`) ve belki `next` vardır. Her girişi teslim eder, `next` bir metin oldukça `after` ile `realtime.list` çağırır. Sonra `path` altında bir dinleyicinin bildiği ama girişlerde olmayan her yol bir kez silinmiş olarak teslim edilir (istemci uzaktayken silinmiştir). Oyun yolu bu arada durdurmadıysa `known_[path]` sayfanın revision'ı olur. Yalnızca sessizlikte false döndürür. Not: silinme değişikliği sayfanın `revision`'ını taşır, daha yenisini duymuş bir dinleyici onu atar.
@@ -147,9 +147,9 @@ Açık kalan ve bir modülün çağrılarını taşıyan soyut bağlantı: WebSo
 - `protocol()` "websocket", "webtransport", "tcp" ya da "udp" döndürür.
 - `alive()`.
 - `call(method, params, token, error)` bir çağrı gönderir ve `{"status","body","protocol","lane"}` cevabını bekler; başarısızlıkta `nullopt` döndürür ve `error`'u kurar. Hata çağrının nereye kadar geldiğini söyler: `network_error` hiç bütünüyle gitmedi, `connection_lost` road bitmeden gitti, `timeout` zamanında hiçbir şey duymadı.
-- `answers(wait_ms)` hiçbir şeyi değiştirmeyen bir şeyle sunucudan yaşam belirtisi ister.
-- `stale()` yeni çağrıların başka yoldan gideceğini söyler: sunucu road'u unutmuş olabilir ya da bir çağrı bütün süresini beklerken üzerinde hiçbir şey duyulmamıştır (`silent_`).
-- `quiet()` sunucunun en son ne kadar önce duyulduğudur (`heard_`).
+- `answers(wait_ms)` hiçbir şeyi değiştirmeyen ve hiçbir sınıra sayılmayan bir şeyle sunucudan yaşam belirtisi ister.
+- `stale()` yeni çağrıların başka yoldan gideceğini söyler: sunucu road'u unutmuş olabilir ya da bir çağrı bütün süresini beklerken üzerinde hiçbir şey duyulmamıştır (`silent_`, onu `silent()` verir).
+- `quiet()` sunucunun en son ne kadar önce duyulduğudur (`heard_`), `worked()` road açıldıktan sonra ne kadar süre duyulduğu, `count_silence()` road'u sessiz bulan ilk çağıran için true'dur.
 - `fits(size)` varsayılan true; TCP ve UDP değiştirir, UDP tek paket taşır.
 - `carries_files()` varsayılan false.
 - `file(move, error)` varsayılan olarak `error = "unsupported"` kurar ve `nullopt` döndürür. Dosya taşıyan bir road `{"status","headers","body","length"}` döndürür. Bir yükleme için `network_error`, baytlarının hiç bütünüyle çıkmadığı anlamına gelir.
@@ -199,7 +199,7 @@ WebTransport üzerinden aynısı (başlık yorumuna göre yalnızca ikili format
 Link'in veya transport'un protokol adını döndürür; ikisi de yoksa "websocket".
 
 #### `Room::hello(info, error)` (özel)
-`say("hello")` çağırır. Hatada `error` ayarlar ve false döner. Aksi halde `joined_` ayarlar ve `{"info", "players"}` ile `Joined` yayar (oyuncular cevaptan, yoksa boş dizi).
+`say("hello")` çağırır; bu, yerini bir WebSocket'in alabileceği bir linkte ve WebTransport'ta `kHelloMs` (4 sn), bir WebSocket'te bir çağrının süresi kadar bekler. Hatada `error` ayarlar ve false döner. Aksi halde `joined_` ayarlar ve `{"info", "players"}` ile `Joined` yayar (oyuncular cevaptan, yoksa boş dizi).
 Burada `connection_lost`, `network_error` olur: oda duymuş olsun olmasın, bağlantı olmadan oyuncu içinde değildir.
 
 #### `Room::say(type, data)`
@@ -485,7 +485,7 @@ Klasik: `receive_classic`. Picotls: önce `plain` içinde zaten olan baytları v
 - **Ağı çağırırken asla Realtime kilidini tutma.** `loop` listeleri kilit altında kopyalar ve sonra dışarıda çağırır. Bunu koru.
 - **Dinleyiciler sonra çalışır.** `deliver`, `client_.later` ile kuyruğa alır; dinleyici oyun yoklayınca çalışır ve bu arada kaldırılan bir dinleyici hiçbir şey duymaz.
 - **Revision tekilleştirme.** Bir dinleyicinin `seen`'i, o yol için duyduğu sonuncudan yeni olmayan her değişikliği atar. `known_` başka bir şeydir: izlenen bir yolda nereye kadar hiçbir şeyin eksik olmadığı. Başka bir yol istendi diye bir yolunkini asla yükseltmeyin.
-- **Geri çekilme jitter'ı.** `failed()` yalnızca sessizlik içindir; canlı bir sunucudan gelen ret yeniden bağlanmayı tetiklemez.
+- **Geri çekilme jitter'ı.** `again()` yalnızca biten ya da sessiz kalan bir bağlantı içindir; canlı bir sunucudan gelen ret yeniden bağlanmayı tetiklemez.
 - **Room yıkımı.** `end()` yolu yalnızca `shutdown` eder; `close` yıkıcıda olur ve yıkıcı yolun iş parçacığında çalışmamalıdır.
 - **Cevap yuvaları.** İkili `say` içinde `replies_` yuvası göndermeden önce oluşturulur ve sonra silinir; oda biterse bekleyen çağrılar uyanır ve `connection_lost`, hiç gitmedilerse `network_error` verir.
 - **Sync için yalnızca ikili.** `spawn` JSON odalarını `sync_needs_binary` ile reddeder; `move` her zaman ikili paket oluşturur.
@@ -505,7 +505,7 @@ Klasik: `receive_classic`. Picotls: önce `plain` içinde zaten olan baytları v
 
 1. **Yeni bir oda olayı ekle.** `rooms.hpp` içindeki `RoomEvent`'e bir değer ekle (numaraları sabit tut; C API'yi geçerler). Olay adını `rooms.cpp` içindeki `Room::event` içinde işle ve `emit` çağır. Sonra `capi.cpp` ve diğer SDK'ların enum listelerinde eşle (bu bölümün dışında).
 2. **Yeni bir ikili paket türü ekle.** Sabiti `wire.hpp` içine ekle, `wire::Writer` ile yaz ve `post` ile gönder veya `Room::bytes` içinde yeni bir `else if (kind == ...)` dalı olarak oku. `try/catch wire::Broken` yapısını koru.
-3. **Realtime zamanlamasını değiştir.** `realtime.cpp` üstündeki `kPing`, `kUdpPing`, `kFirstRetryMs`, `kLastRetryMs` değerlerini düzenle. Geri çekilme `Realtime::failed` içindedir.
+3. **Realtime zamanlamasını değiştir.** `realtime.cpp` üstündeki `kPing`, `kUdpPing`, `kFirstRetryMs`, `kLastRetryMs`, `kSteady` değerlerini düzenle. Geri çekilme `Realtime::again` içindedir.
 4. **Cihazda yeni bir şey sakla.** `Client` içinden `storage_.get("name")` / `storage_.set("name", json)` çağır (`home`, `session`, `content` nasıl kullanılıyor bak); `storage.cpp` içinde değiştirilecek bir şey yok.
 5. **Kök sertifika ekle.** PEM'i `third_party/cacert.pem` içine ekle; `CMakeLists.txt` `roots.cpp` dosyasını yeniden üretir. Yalnızca tek bir oyun için `Config::Config` içinde ayrıştırılan `ca_pem` seçeneğini kullan.
 6. **`Timeline`'ın neyi harmanladığını değiştir.** Oluştururken farklı bir `count` ver ve `sample` içindeki `angles` bit maskesini kullan; `Room::adopt` ve `Room::sample` düzeni on sayıya sabitler, bu yüzden değiştirmek ikisini ve `Room::bytes` içindeki paket ayrıştırmayı (`kSync`) düzenlemek demektir.

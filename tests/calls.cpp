@@ -24,6 +24,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <string>
 #include <thread>
 #include <vector>
@@ -145,6 +146,141 @@ namespace
         return "HTTP/1.1 " + std::to_string(status) + " Test\r\n" + headers + "Content-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body;
     }
 
+    // What a server hands out for a TCP or UDP link, always the same one
+    std::string session_of(int tcp_port, int udp_port)
+    {
+        return json{{"sessionId", "21212121212121212121212121212121"},
+                    {"key", "4242424242424242424242424242424242424242424242424242424242424242"},
+                    {"encryption", "chacha20_poly1305"},
+                    {"tcpPort", tcp_port},
+                    {"udpPort", udp_port}}
+            .dump();
+    }
+
+    // The other side of a UDP link: what the function gives is the body of the answer, nothing when the packet never came
+    class Packets
+    {
+    public:
+        using Hear = std::function<std::optional<json>(const json &call, std::size_t size)>;
+
+        explicit Packets(Hear hear) : hear_(std::move(hear)), socket_(socket(AF_INET, SOCK_DGRAM, 0))
+        {
+            sockaddr_in address{};
+            socklen_t size = sizeof(address);
+
+            address.sin_family = AF_INET;
+            address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+
+            if (bind(socket_, reinterpret_cast<sockaddr *>(&address), sizeof(address)) != 0 || getsockname(socket_, reinterpret_cast<sockaddr *>(&address), &size) != 0)
+            {
+                std::puts("FAILED a socket of UDP for the test");
+                std::exit(1);
+            }
+
+            port_ = ntohs(address.sin_port);
+            thread_ = std::thread([this] { read(); });
+        }
+
+        ~Packets()
+        {
+            quit_ = true;
+            thread_.join();
+            close(socket_);
+        }
+
+        Packets(const Packets &) = delete;
+        Packets &operator=(const Packets &) = delete;
+
+        int port() const
+        {
+            return port_;
+        }
+
+        // How many clients asked whether anybody is there, by their ports
+        std::size_t clients()
+        {
+            std::lock_guard lock(mutex_);
+
+            return clients_.size();
+        }
+
+    private:
+        void read()
+        {
+            const std::string id(16, '\x21');
+            const std::string key(32, '\x42');
+            ansekai::link::Sealer from_client("chacha20_poly1305", key);
+            ansekai::link::Sealer to_client("chacha20_poly1305", key);
+            uint64_t counter = 0;
+
+            while (!quit_)
+            {
+                pollfd entry{socket_, POLLIN, 0};
+                char buffer[2048];
+                sockaddr_in from{};
+                socklen_t length = sizeof(from);
+
+                if (::poll(&entry, 1, 50) <= 0)
+                {
+                    continue;
+                }
+
+                auto got = recvfrom(socket_, buffer, sizeof(buffer), 0, reinterpret_cast<sockaddr *>(&from), &length);
+                std::string packet(buffer, got > 0 ? static_cast<std::size_t>(got) : 0);
+                std::string message;
+
+                {
+                    std::lock_guard lock(mutex_);
+
+                    clients_.insert(from.sin_port);
+                }
+
+                if (packet.size() < 46 || !from_client.open(std::string(4, '\0') + packet.substr(17, 8), packet.substr(0, 25), packet.substr(25, packet.size() - 41), packet.substr(packet.size() - 16), message))
+                {
+                    continue;
+                }
+
+                json call = json::parse(message.substr(5));
+
+                // What a new link asks is a list and no call
+                if (!call.is_object())
+                {
+                    call = {{"method", "question"}};
+                }
+
+                auto body = hear_(call, packet.size());
+
+                if (!body)
+                {
+                    continue;
+                }
+
+                std::string header = '\1' + id;
+
+                counter++;
+
+                for (int shift = 56; shift >= 0; shift -= 8)
+                {
+                    header += static_cast<char>((counter >> shift) & 0xFF);
+                }
+
+                std::string sealed;
+
+                to_client.seal(std::string("\1\0\0\0", 4) + header.substr(17), header, '\2' + message.substr(1, 4) + json{{"status", 200}, {"body", *body}}.dump(), sealed);
+                sealed = header + sealed;
+                sendto(socket_, sealed.data(), sealed.size(), 0, reinterpret_cast<sockaddr *>(&from), length);
+            }
+        }
+
+        Hear hear_;
+        int socket_;
+        int port_ = 0;
+        std::set<unsigned short> clients_;
+        std::mutex mutex_;
+        std::atomic<bool> quit_{false};
+        std::thread thread_;
+    };
+
     // Over HTTP: a server that takes a request and closes without an answer
     bool over_http()
     {
@@ -257,6 +393,11 @@ namespace
             if (frame.empty() || frame[0] == '\x88')
             {
                 return nullptr;
+            }
+
+            if (frame[0] == '\x89')
+            {
+                connection.write(test::server_frame(0xA, frame.substr(1)));
             }
 
             if (frame[0] == '\x81')
@@ -750,99 +891,40 @@ namespace
     // The realtime module over UDP, where a change may get lost: a server that keeps one to itself and tells of it only when it is asked what was missed
     bool lost_change()
     {
-        const std::string id(16, '\x21');
-        const std::string key(32, '\x42');
-        int udp = socket(AF_INET, SOCK_DGRAM, 0);
-        sockaddr_in address{};
-        socklen_t size = sizeof(address);
-
-        address.sin_family = AF_INET;
-        address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-
-        if (bind(udp, reinterpret_cast<sockaddr *>(&address), sizeof(address)) != 0 || getsockname(udp, reinterpret_cast<sockaddr *>(&address), &size) != 0)
-        {
-            return check(false, "a socket of UDP for the test");
-        }
-
-        std::atomic<bool> quit{false};
         std::atomic<int64_t> revision{4};
         std::atomic<int64_t> asked_since{-1};
-        std::thread packets([&] {
-            ansekai::link::Sealer from_client("chacha20_poly1305", key);
-            ansekai::link::Sealer to_client("chacha20_poly1305", key);
-            uint64_t counter = 0;
+        Packets packets([&](const json &call, std::size_t) -> std::optional<json> {
+            std::string method = call["method"];
 
-            while (!quit)
+            // a/x changed at 5, nobody was told
+            json node = {{"path", "a/x"}, {"value", revision.load()}, {"version", revision.load()}};
+
+            if (method == "realtime.subscribe")
             {
-                pollfd entry{udp, POLLIN, 0};
-                char buffer[2048];
-                sockaddr_in from{};
-                socklen_t length = sizeof(from);
+                bool here = call["params"]["path"] == "a";
 
-                if (::poll(&entry, 1, 50) <= 0)
-                {
-                    continue;
-                }
-
-                auto got = recvfrom(udp, buffer, sizeof(buffer), 0, reinterpret_cast<sockaddr *>(&from), &length);
-                std::string packet(buffer, got > 0 ? static_cast<std::size_t>(got) : 0);
-                std::string message;
-
-                if (packet.size() < 46 || !from_client.open(std::string(4, '\0') + packet.substr(17, 8), packet.substr(0, 25), packet.substr(25, packet.size() - 41), packet.substr(packet.size() - 16), message))
-                {
-                    continue;
-                }
-
-                json call = json::parse(message.substr(5));
-                std::string method = call["method"];
-                json body = json::object();
-
-                // a/x changed at 5, nobody was told
-                json node = {{"path", "a/x"}, {"value", revision.load()}, {"version", revision.load()}};
-
-                if (method == "realtime.subscribe")
-                {
-                    bool here = call["params"]["path"] == "a";
-
-                    body = {{"entries", here ? json::array({node}) : json::array()}, {"next", nullptr}, {"revision", revision.load()}};
-                }
-                else if (method == "realtime.ping")
-                {
-                    body = {{"revision", revision.load()}};
-                }
-                else if (method == "realtime.sync")
-                {
-                    asked_since = call["params"]["since"].get<int64_t>();
-                    body = {{"revision", revision.load()}, {"reset", false}, {"changes", json::array({{{"path", "a/x"}, {"value", 5}, {"deleted", false}, {"revision", 5}}})}};
-                }
-
-                std::string header = '\1' + id;
-
-                counter++;
-
-                for (int shift = 56; shift >= 0; shift -= 8)
-                {
-                    header += static_cast<char>((counter >> shift) & 0xFF);
-                }
-
-                std::string sealed;
-
-                to_client.seal(std::string("\1\0\0\0", 4) + header.substr(17), header, '\2' + message.substr(1, 4) + json{{"status", 200}, {"body", body}}.dump(), sealed);
-                sealed = header + sealed;
-                sendto(udp, sealed.data(), sealed.size(), 0, reinterpret_cast<sockaddr *>(&from), length);
+                return json{{"entries", here ? json::array({node}) : json::array()}, {"next", nullptr}, {"revision", revision.load()}};
             }
+
+            if (method == "realtime.ping")
+            {
+                return json{{"revision", revision.load()}};
+            }
+
+            if (method == "realtime.sync")
+            {
+                asked_since = call["params"]["since"].get<int64_t>();
+                return json{{"revision", revision.load()}, {"reset", false}, {"changes", json::array({{{"path", "a/x"}, {"value", 5}, {"deleted", false}, {"revision", 5}}})}};
+            }
+
+            return json::object();
         });
         Server server([&](Connection &connection) {
             for (std::string request = connection.request(); !request.empty(); request = connection.request())
             {
                 std::string path = path_of(request);
 
-                connection.write(path == "/api/link/session" ? answer(json{{"sessionId", "21212121212121212121212121212121"},
-                                                                           {"key", "4242424242424242424242424242424242424242424242424242424242424242"},
-                                                                           {"encryption", "chacha20_poly1305"},
-                                                                           {"tcpPort", 1},
-                                                                           {"udpPort", ntohs(address.sin_port)}}
-                                                                          .dump())
+                connection.write(path == "/api/link/session" ? answer(session_of(1, packets.port()))
                                                              : answer("{}", path == "/api/network/home" ? "" : "X-Ansekai-Protocol: udp\r\n"));
             }
         });
@@ -879,19 +961,859 @@ namespace
             ok = ok && check(has(first, {4, 5}, 9000) && has(again, {4, 5}, 1000), "a change that got lost comes although another path was asked for after it") && check(asked_since == 4, "from where the first path stood");
         }
 
-        quit = true;
-        packets.join();
-        close(udp);
         return ok;
+    }
+
+    // A network that swallows UDP, or only what is big, in front of a module that asks for it: every write arrives once and none waits its whole time
+    bool swallowed(std::size_t most, const std::string &what)
+    {
+        Counter came;
+        std::atomic<int> sessions{0};
+        Packets packets([&](const json &call, std::size_t size) -> std::optional<json> {
+            if (size > most)
+            {
+                return std::nullopt;
+            }
+
+            came.add(call["method"].get<std::string>());
+            return json::object();
+        });
+        Server server([&](Connection &connection) {
+            for (std::string request = connection.request(); !request.empty(); request = connection.request())
+            {
+                std::string path = path_of(request);
+
+                if (request.find("Upgrade: websocket") != std::string::npos)
+                {
+                    connection.write(test::upgrade(request));
+
+                    for (json message = heard(connection); !message.is_null(); message = heard(connection))
+                    {
+                        came.add(message["method"].get<std::string>());
+                        reply(connection, message, {{"protocol", "udp"}});
+                    }
+
+                    return;
+                }
+
+                if (path == "/api/link/session")
+                {
+                    sessions++;
+                    connection.write(answer(session_of(1, packets.port())));
+                    continue;
+                }
+
+                came.add(method_of(path));
+                connection.write(answer("{}", path == "/api/network/home" ? "" : "X-Ansekai-Protocol: udp\r\n"));
+            }
+        });
+        Client client(options(server.port(), 5000));
+        bool ok = true;
+        int64_t slowest = 0;
+
+        for (int index = 1; index <= 6; index++)
+        {
+            auto began = Clock::now();
+            std::string added = ask(client, "data.increment", {{"key", "coins"}, {"by", 1}, {"note", std::string(900, 'x')}});
+
+            slowest = std::max(slowest, since(began));
+            ok = check(added == "ok", "write " + std::to_string(index) + " on a network that swallows " + what + ", got " + added) && ok;
+            std::this_thread::sleep_for(milliseconds(500));
+        }
+
+        return check(came.of("data.increment") == 6, "every write arrives once, " + std::to_string(came.of("data.increment")) + " came of 6") &&
+               check(slowest < 1000, "a write goes another way at once, the slowest took " + std::to_string(slowest) + " ms") &&
+               check(sessions == 1, "a road that failed rests, it was tried " + std::to_string(sessions) + " times") &&
+               check(client.protocol_of("data") == "websocket", "a WebSocket stands in, it is " + client.protocol_of("data")) && ok;
+    }
+
+    bool swallowed_udp()
+    {
+        return swallowed(0, "UDP") && swallowed(700, "big packets of UDP");
+    }
+
+    // A module that takes nothing but UDP, or a WebSocket where that is blocked: its first calls wait shortly for the road, all of them for the same one
+    bool strict_module()
+    {
+        Counter came;
+        std::atomic<int> sessions{0};
+        Packets packets([](const json &, std::size_t) { return std::optional<json>(); });
+        Server server([&](Connection &connection) {
+            for (std::string request = connection.request(); !request.empty(); request = connection.request())
+            {
+                std::string path = path_of(request);
+
+                if (request.find("Upgrade: websocket") != std::string::npos)
+                {
+                    connection.write(test::upgrade(request));
+
+                    for (json message = heard(connection); !message.is_null(); message = heard(connection))
+                    {
+                        came.add(message["method"].get<std::string>());
+                        reply(connection, message, {{"protocol", "udp"}});
+                    }
+
+                    return;
+                }
+
+                sessions += path == "/api/link/session";
+                connection.write(path == "/api/link/session"   ? answer(session_of(1, packets.port()))
+                                 : path == "/api/network/home" ? answer("{}")
+                                                               : answer(R"({"error":"wrong_connection"})", "X-Ansekai-Protocol: udp\r\nX-Ansekai-Browser: websocket\r\n", 403));
+            }
+        });
+        Client client(options(server.port(), 8000));
+        auto began = Clock::now();
+        auto first = call(client, "data.increment");
+        auto second = call(client, "data.increment");
+        std::string one = wait(client, first);
+        std::string two = wait(client, second);
+
+        return check(one == "ok" && two == "ok" && came.of("data.increment") == 2, "both calls take the road that stands in, got " + one + " and " + two) &&
+               check(since(began) < 4000, "they wait shortly for it, it took " + std::to_string(since(began)) + " ms") && check(sessions == 1, "one road was tried");
+    }
+
+    // A module that takes UDP and nothing this client could use in its place: a call that got lost there doesn't close it out until the rest of UDP is over
+    bool only_udp()
+    {
+        Counter came;
+        std::atomic<bool> deaf{false};
+        Packets packets([&](const json &call, std::size_t) -> std::optional<json> {
+            if (deaf)
+            {
+                return std::nullopt;
+            }
+
+            came.add(call["method"].get<std::string>());
+            return json::object();
+        });
+        Server server([&](Connection &connection) {
+            for (std::string request = connection.request(); !request.empty(); request = connection.request())
+            {
+                std::string path = path_of(request);
+
+                connection.write(path == "/api/link/session"       ? answer(session_of(1, packets.port()))
+                                 : path == "/api/network/home"     ? answer("{}")
+                                 : path == "/api/link/webtransport" ? answer(R"({"webtransport":null})")
+                                                                   : answer(R"({"error":"wrong_connection"})", "X-Ansekai-Protocol: udp\r\nX-Ansekai-Browser: webtransport\r\n", 403));
+            }
+        });
+        Client client(options(server.port(), 1500));
+        std::string first = ask(client, "data.increment");
+
+        deaf = true;
+
+        std::string lost = ask(client, "data.increment");
+
+        deaf = false;
+
+        std::string next = ask(client, "data.increment");
+
+        return check(first == "ok" && lost == "timeout", "a call on UDP works and one that is swallowed says so, got " + first + " and " + lost) &&
+               check(next == "ok" && came.of("data.increment") == 2, "the call after it takes UDP again, got " + next);
+    }
+
+    // A slow way to the server: the key took a second, so the first answer may take longer than on a quick one
+    bool slow_network()
+    {
+        std::atomic<int64_t> first{0};
+        auto start = Clock::now();
+        Packets packets([&](const json &, std::size_t) -> std::optional<json> {
+            int64_t none = 0;
+
+            first.compare_exchange_strong(none, since(start));
+            std::this_thread::sleep_until(start + milliseconds(first + 2300));
+            return json::object();
+        });
+        Server server([&](Connection &connection) {
+            for (std::string request = connection.request(); !request.empty(); request = connection.request())
+            {
+                std::string path = path_of(request);
+
+                if (path == "/api/link/session")
+                {
+                    std::this_thread::sleep_for(milliseconds(1000));
+                }
+
+                connection.write(path == "/api/link/session" ? answer(session_of(1, packets.port())) : answer("{}", path == "/api/network/home" ? "" : "X-Ansekai-Protocol: udp\r\n"));
+            }
+        });
+        Client client(options(server.port(), 10000));
+
+        ask(client, "data.get");
+        return check(until([&] { return client.protocol_of("data") == "udp"; }, 6000), "a slow network gets its UDP, it is " + client.protocol_of("data"));
+    }
+
+    // Three modules ask for a UDP that is swallowed, all at once: the threads that wait for its first answer leave one for the calls of the game
+    bool free_thread()
+    {
+        Packets packets([](const json &, std::size_t) { return std::optional<json>(); });
+        Server server([&](Connection &connection) {
+            for (std::string request = connection.request(); !request.empty(); request = connection.request())
+            {
+                std::string path = path_of(request);
+
+                connection.write(path == "/api/link/session" ? answer(session_of(1, packets.port())) : answer("{}", path == "/api/network/home" ? "" : "X-Ansekai-Protocol: udp\r\nX-Ansekai-Browser: webtransport\r\n"));
+            }
+        });
+        Client client(options(server.port(), 10000));
+        std::vector<std::shared_ptr<Asked>> first;
+
+        for (const std::string method : {"data.get", "cache.get", "realtime.get"})
+        {
+            first.push_back(call(client, method));
+        }
+
+        for (auto &asked : first)
+        {
+            wait(client, asked);
+        }
+
+        std::this_thread::sleep_for(milliseconds(100));
+
+        auto began = Clock::now();
+        std::string next = ask(client, "data.increment");
+
+        return check(next == "ok" && since(began) < 700, "a call goes on while roads open, it took " + std::to_string(since(began)) + " ms and got " + next);
+    }
+
+    // The game leaves while a road waits for its first answer, the thread that draws doesn't wait for it
+    bool left_while_opening()
+    {
+        bool ok = true;
+
+        // Also while calls wait for a road because their module takes nothing else
+        for (const auto &[wish, strict] : std::vector<std::pair<std::string, bool>>{{"udp", false}, {"websocket", false}, {"udp", true}})
+        {
+            Packets packets([](const json &, std::size_t) { return std::optional<json>(); });
+            std::atomic<bool> quit{false};
+            Server server([&](Connection &connection) {
+                for (std::string request = connection.request(); !request.empty(); request = connection.request())
+                {
+                    std::string path = path_of(request);
+
+                    if (request.find("Upgrade: websocket") != std::string::npos)
+                    {
+                        connection.write(test::upgrade(request));
+                        until([&] { return quit.load(); }, 20000);
+                        return;
+                    }
+
+                    connection.write(path == "/api/link/session"   ? answer(session_of(1, packets.port()))
+                                     : path == "/api/network/home" ? answer("{}")
+                                     : strict                      ? answer(R"({"error":"wrong_connection"})", "X-Ansekai-Protocol: " + wish + "\r\n", 403)
+                                                                   : answer("{}", "X-Ansekai-Protocol: " + wish + "\r\n"));
+                }
+            });
+            auto client = std::make_unique<Client>(options(server.port(), 10000));
+
+            client->realtime().subscribe("a", [](const ansekai::Change &) {});
+            call(*client, "data.increment");
+            call(*client, "data.increment");
+            std::this_thread::sleep_for(milliseconds(400));
+
+            auto began = Clock::now();
+
+            client.reset();
+            ok = check(since(began) < 700, "a client leaves at once while its " + wish + " opens, it took " + std::to_string(since(began)) + " ms") && ok;
+            quit = true;
+        }
+
+        return ok;
+    }
+
+    // A proxy that opens the WebSocket of a file and swallows it: the server isn't heard, so the file goes over HTTP and arrives once
+    bool swallowed_upload()
+    {
+        Counter http;
+        std::atomic<bool> quit{false};
+        Server server([&](Connection &connection) {
+            for (std::string request = connection.request(); !request.empty(); request = connection.request())
+            {
+                std::string path = path_of(request);
+
+                if (request.find("Upgrade: websocket") != std::string::npos)
+                {
+                    connection.write(test::upgrade(request));
+                    until([&] { return quit.load(); }, 20000);
+                    return;
+                }
+
+                http.add(method_of(path));
+                connection.write(answer(path == "/api/players/guest"               ? R"({"token":"t","player":{"id":"p"}})"
+                                        : path.starts_with("/api/storage/upload") ? R"({"file":{"id":"h"}})"
+                                                                                  : "{}",
+                                        path.starts_with("/api/storage") ? "X-Ansekai-Files: websocket\r\n" : ""));
+            }
+        });
+        Client client(options(server.port(), 6000));
+
+        wait(client, call(client, "auth.guest", json::object(), ansekai::Session::Start));
+        ask(client, "storage.list");
+
+        auto began = Clock::now();
+        std::string first = wait(client, upload(client, 100000));
+        int64_t took = since(began);
+
+        began = Clock::now();
+
+        std::string second = wait(client, upload(client, 100000));
+
+        quit = true;
+        return check(first == "ok" && second == "ok" && http.of("storage.upload") == 2, "both files arrive once, got " + first + " and " + second) &&
+               check(took < 4000, "the first one goes another way soon, it took " + std::to_string(took) + " ms") &&
+               check(since(began) < 1000, "the second one doesn't try it again, it took " + std::to_string(since(began)) + " ms");
+    }
+
+    // A room of UDP on a network that swallows it: the WebSocket takes its place with a ticket of its own, and the game only hears that it joined
+    bool swallowed_room()
+    {
+        Counter http;
+        Packets packets([](const json &, std::size_t) { return std::optional<json>(); });
+        std::atomic<bool> quit{false};
+        Server server([&](Connection &connection) {
+            for (std::string request = connection.request(); !request.empty(); request = connection.request())
+            {
+                std::string path = path_of(request);
+
+                if (request.find("Upgrade: websocket") != std::string::npos)
+                {
+                    connection.write(test::upgrade(request));
+
+                    json hello = heard(connection);
+
+                    connection.write(test::server_frame(0x1, json{{"id", hello["id"]}, {"reply", {{"status", 200}, {"body", {{"players", json::array({"p"})}}}}}}.dump()));
+                    until([&] { return quit.load(); }, 20000);
+                    return;
+                }
+
+                http.add(method_of(path));
+                connection.write(answer(path == "/api/players/guest" ? R"({"token":"t","player":{"id":"p"}})"
+                                        : path == "/api/rooms/join"  ? R"({"ticket":"x","url":"","room":{"id":"r","connection":{"mode":"udp","keyExchange":"tls","encryption":"chacha20_poly1305"}}})"
+                                        : path == "/api/rooms/link"  ? session_of(1, packets.port())
+                                                                     : "{}"));
+            }
+        });
+        Client client(options(server.port(), 10000));
+        std::vector<ansekai::RoomEvent> events;
+
+        wait(client, call(client, "auth.guest", json::object(), ansekai::Session::Start));
+
+        bool ok = true;
+
+        // The second join knows already that nobody is heard over UDP here
+        for (int64_t most : {6000, 700})
+        {
+            auto began = Clock::now();
+
+            events.clear();
+            client.join("r", false, [&events](uint64_t, ansekai::RoomEvent event, const std::string &, const std::string &) { events.push_back(event); });
+            until([&] {
+                client.poll();
+                return !events.empty();
+            });
+            ok = check(events.size() == 1 && events[0] == ansekai::RoomEvent::Joined, "the room is joined and nothing else is heard") &&
+                 check(since(began) < most, "the join takes the WebSocket soon, it took " + std::to_string(since(began)) + " ms") && ok;
+        }
+
+        quit = true;
+        return check(http.of("rooms.join") == 3 && http.of("rooms.link") == 1, "every connection has a ticket of its own, " + std::to_string(http.of("rooms.join")) + " joins and " + std::to_string(http.of("rooms.link")) + " links") && ok;
+    }
+
+    // Every way a connection of the realtime module can end: the client waits longer each time, whatever worked before the end
+    bool realtime_waits()
+    {
+        bool ok = true;
+
+        for (const std::string end : {"at once", "after the ping", "after a subscription"})
+        {
+            std::atomic<int> opened{0};
+            Counter http;
+            Server server(sockets(http, [&](Connection &connection) {
+                opened++;
+
+                for (json message = end == "at once" ? json() : heard(connection); !message.is_null(); message = heard(connection))
+                {
+                    connection.write(test::server_frame(0x1, json{{"id", message["id"]}, {"reply", {{"status", 200}, {"body", {{"revision", 1}, {"entries", json::array()}, {"next", nullptr}}}}}}.dump()));
+
+                    if (end == "after the ping" || message["method"] == "realtime.subscribe")
+                    {
+                        return;
+                    }
+                }
+            }));
+            Client client(options(server.port()));
+
+            client.realtime().subscribe("a", [](const ansekai::Change &) {});
+            client.realtime().subscribe("b", [](const ansekai::Change &) {});
+            std::this_thread::sleep_for(milliseconds(5000));
+            ok = check(opened >= 2 && opened <= 6, "a connection that ends " + end + " is asked again with longer waits, it opened " + std::to_string(opened) + " times in 5 seconds") && ok;
+        }
+
+        return ok;
+    }
+
+    // What a server with a WebSocket of its own talk says over HTTP, given by the path
+    Server::Talk by_path(std::function<std::string(const std::string &path)> says, std::function<void(Connection &)> talk)
+    {
+        return [says = std::move(says), talk = std::move(talk)](Connection &connection) {
+            for (std::string request = connection.request(); !request.empty(); request = connection.request())
+            {
+                if (request.find("Upgrade: websocket") != std::string::npos)
+                {
+                    connection.write(test::upgrade(request));
+                    talk(connection);
+                    return;
+                }
+
+                std::string path = path_of(request);
+
+                connection.write(path == "/api/network/home"    ? answer("{}")
+                                 : path == "/api/players/guest" ? answer(R"({"token":"t","player":{"id":"p"}})")
+                                                                : says(request.find("\"module\":\"") == std::string::npos ? path : path + " " + request.substr(request.find("\"module\":\"") + 10)));
+            }
+        };
+    }
+
+    const std::string kRefused = R"({"error":"wrong_connection"})";
+
+    // A WebSocket that opens and says nothing until the test ends
+    std::function<void(Connection &)> silence(std::atomic<bool> &quit)
+    {
+        return [&quit](Connection &) { until([&quit] { return quit.load(); }, 30000); };
+    }
+
+    // A server ends its WebSocket with a write in the queue of the client, and the module takes nothing else: HTTP refuses the write, so it goes on the next
+    // WebSocket, once
+    bool strict_queue()
+    {
+        Counter came;
+        std::atomic<bool> filling{false};
+        std::atomic<bool> ending{false};
+        std::atomic<bool> quit{false};
+        std::atomic<bool> first{true};
+        Server server(by_path([](const std::string &) { return answer(kRefused, "X-Ansekai-Protocol: websocket\r\n", 403); },
+                              [&](Connection &connection) {
+                                  bool deaf = first.exchange(false);
+
+                                  for (json message = heard(connection); !message.is_null(); message = heard(connection))
+                                  {
+                                      came.add(message["method"].get<std::string>());
+                                      reply(connection, message);
+
+                                      if (deaf)
+                                      {
+                                          // The first bytes of what comes next, then nothing more is read
+                                          connection.read(std::size_t{2});
+                                          filling = true;
+                                          until([&] { return ending.load(); }, 20000);
+                                          connection.finish();
+                                          until([&] { return quit.load(); }, 20000);
+                                          return;
+                                      }
+                                  }
+                              }));
+        Client client(options(server.port(), 8000));
+        std::string opened = ask(client, "data.increment");
+
+        // Far more than the system takes for a connection nobody reads
+        auto big = call(client, "data.set", {{"value", std::string(16000000, 'x')}});
+
+        until([&] { return filling.load(); }, 20000);
+
+        auto small = call(client, "data.increment");
+
+        std::this_thread::sleep_for(milliseconds(300));
+        ending = true;
+
+        std::string added = wait(client, small);
+
+        wait(client, big);
+        quit = true;
+
+        return check(opened == "ok" && added == "ok" && came.of("data.increment") == 2,
+                     "a write that never left goes on the next WebSocket, got " + added + ", " + std::to_string(came.of("data.increment")) + " came of 2");
+    }
+
+    // Many calls at once to a module that has no way through this network: one road is tried for all of them, they end together and in their time,
+    // and the calls of another module don't wait with them
+    bool no_way()
+    {
+        bool ok = true;
+
+        for (int timeout_ms : {10000, 2500})
+        {
+            Packets packets([](const json &, std::size_t) { return std::optional<json>(); });
+            std::atomic<bool> quit{false};
+            std::atomic<int> sessions{0};
+            std::atomic<int> opened{0};
+            Server server(by_path(
+                [&](const std::string &path) {
+                    sessions += path.starts_with("/api/link/session");
+                    return path.starts_with("/api/link/session") ? answer(session_of(1, packets.port()))
+                           : path.starts_with("/api/cache")      ? answer("{}")
+                                                                 : answer(kRefused, "X-Ansekai-Protocol: udp\r\nX-Ansekai-Browser: websocket\r\n", 403);
+                },
+                [&](Connection &connection) {
+                    opened++;
+                    silence(quit)(connection);
+                }));
+            Client client(options(server.port(), timeout_ms));
+            auto began = Clock::now();
+            std::vector<std::shared_ptr<Asked>> asked;
+
+            for (int index = 0; index < 6; index++)
+            {
+                asked.push_back(call(client, "data.increment"));
+            }
+
+            std::this_thread::sleep_for(milliseconds(200));
+
+            auto other = Clock::now();
+            std::string cache = ask(client, "cache.get");
+            int64_t beside = since(other);
+            std::string all;
+
+            for (const auto &one : asked)
+            {
+                all += wait(client, one) + " ";
+            }
+
+            int64_t took = since(began);
+
+            quit = true;
+            ok = check(cache == "ok" && beside < 700, "a call of another module goes on, it took " + std::to_string(beside) + " ms") &&
+                 check(took < std::min(timeout_ms + 400, 6000), "six calls without a way end in their time, they took " + std::to_string(took) + " ms of " + std::to_string(timeout_ms)) &&
+                 check(all == "wrong_connection wrong_connection wrong_connection wrong_connection wrong_connection wrong_connection ", "they say what the module said, got " + all) &&
+                 check(sessions == 1 && opened <= 1, "one road is tried for all of them, " + std::to_string(sessions) + " links and " + std::to_string(opened) + " WebSockets") && ok;
+        }
+
+        return ok;
+    }
+
+    // An answer that refuses one module says nothing about the network: the others get the connection it can't have, over UDP and over a WebSocket
+    bool one_refused()
+    {
+        bool ok = true;
+
+        for (const std::string wish : {"udp", "websocket"})
+        {
+            Packets packets([](const json &, std::size_t) { return std::optional<json>(json::object()); });
+            std::string wishes = "X-Ansekai-Protocol: " + wish + "\r\nX-Ansekai-Browser: websocket\r\n";
+            Server server([&](Connection &connection) {
+                for (std::string request = connection.request(); !request.empty(); request = connection.request())
+                {
+                    std::string path = path_of(request);
+                    bool data = request.find("\"module\":\"data\"") != std::string::npos || path.ends_with("module=data");
+
+                    // Over its limits, or with a key exchange this client has none for
+                    if (data)
+                    {
+                        connection.write(answer(R"({"error":"rate_limited","retryAfter":1})", "", 429));
+                        continue;
+                    }
+
+                    if (request.find("Upgrade: websocket") != std::string::npos)
+                    {
+                        connection.write(test::upgrade(request));
+
+                        for (json message = heard(connection); !message.is_null(); message = heard(connection))
+                        {
+                            reply(connection, message, {{"protocol", wish}});
+                        }
+
+                        return;
+                    }
+
+                    connection.write(path == "/api/link/session" ? answer(session_of(1, packets.port())) : answer("{}", path == "/api/network/home" ? "" : wishes));
+                }
+            });
+            Client client(options(server.port(), 5000));
+
+            ask(client, "data.get");
+            std::this_thread::sleep_for(milliseconds(400));
+            ask(client, "cache.get");
+            ok = check(until([&] { return client.protocol_of("cache") == wish; }, 3000), "cache gets the " + wish + " that data was refused, it is on " + client.protocol_of("cache")) && ok;
+        }
+
+        return ok;
+    }
+
+    // A file is there once its answer came, the game hears it before storage moves to the connection it asks for
+    bool heard_at_once()
+    {
+        Packets packets([](const json &, std::size_t) { return std::optional<json>(); });
+        std::atomic<bool> quit{false};
+        Server server(by_path(
+            [&](const std::string &path) {
+                return path.starts_with("/api/link/session")   ? answer(session_of(1, packets.port()))
+                       : path.starts_with("/api/storage/upload") ? answer(R"({"file":{"id":"h"}})", "X-Ansekai-Protocol: udp\r\nX-Ansekai-Browser: websocket\r\nX-Ansekai-Files: http\r\n")
+                                                                 : answer("{}", "X-Ansekai-Protocol: udp\r\nX-Ansekai-Browser: websocket\r\nX-Ansekai-Files: http\r\n");
+            },
+            silence(quit)));
+        bool ok = true;
+
+        for (bool up : {true, false})
+        {
+            Client client(options(server.port(), 10000));
+
+            wait(client, call(client, "auth.guest", json::object(), ansekai::Session::Start));
+
+            auto began = Clock::now();
+            auto asked = std::make_shared<Asked>();
+
+            if (up)
+            {
+                asked = upload(client, 1000);
+            }
+            else
+            {
+                client.download("f", 0, 0, "", [asked](const Result &result) { asked->answer = result; });
+            }
+
+            std::string got = wait(client, asked);
+
+            ok = check(got == "ok" && since(began) < 700, std::string(up ? "an upload" : "a download") + " is heard at once, got " + got + " after " + std::to_string(since(began)) + " ms") && ok;
+        }
+
+        quit = true;
+        return ok;
+    }
+
+    // A download where the WebSocket of a file opens and is swallowed: HTTP takes it soon, and the next one at once
+    bool swallowed_download()
+    {
+        std::atomic<bool> quit{false};
+        std::atomic<int> opened{0};
+        Server server(by_path([](const std::string &path) { return answer(path.starts_with("/api/storage/file") ? "bytes" : "{}", "X-Ansekai-Files: websocket\r\n"); },
+                              [&](Connection &connection) {
+                                  opened++;
+                                  silence(quit)(connection);
+                              }));
+        Client client(options(server.port(), 8000));
+        bool ok = true;
+
+        ask(client, "storage.list");
+
+        for (int64_t most : {3500, 700})
+        {
+            auto asked = std::make_shared<Asked>();
+            auto began = Clock::now();
+
+            client.download("f", 0, 0, "", [asked](const Result &result) { asked->answer = result; });
+
+            std::string got = wait(client, asked);
+
+            ok = check(got == "ok" && asked->answer->body == "bytes" && since(began) < most, "a download goes another way, got " + got + " after " + std::to_string(since(began)) + " ms") && ok;
+        }
+
+        quit = true;
+        return check(opened == 1, "a WebSocket nobody answers on rests, " + std::to_string(opened) + " opened") && ok;
+    }
+
+    // A game with one thread for its calls: a road that opens beside them holds none up
+    bool one_thread()
+    {
+        Packets packets([](const json &, std::size_t) { return std::optional<json>(); });
+        std::atomic<bool> quit{false};
+        Server server(by_path([&](const std::string &path) { return path.starts_with("/api/link/session") ? answer(session_of(1, packets.port())) : answer("{}", "X-Ansekai-Protocol: udp\r\n"); }, silence(quit)));
+        Options given = options(server.port(), 10000);
+
+        given.threads = 1;
+
+        Client client(given);
+        int64_t slowest = 0;
+
+        for (int index = 0; index < 5; index++)
+        {
+            auto began = Clock::now();
+
+            ask(client, "data.increment");
+            slowest = std::max(slowest, since(began));
+            std::this_thread::sleep_for(milliseconds(100));
+        }
+
+        quit = true;
+        return check(slowest < 700, "a call goes on with one thread, the slowest took " + std::to_string(slowest) + " ms");
+    }
+
+    // The question on a new road is no call: it counts for no module and is as big as a packet over UDP
+    bool free_question()
+    {
+        std::vector<std::string> came;
+        std::mutex mutex;
+        Packets packets([&](const json &call, std::size_t size) {
+            std::lock_guard lock(mutex);
+
+            came.push_back(call["method"].get<std::string>() + " " + std::to_string(size));
+            return std::optional<json>(json::object());
+        });
+        Server server(by_path([&](const std::string &path) { return path.starts_with("/api/link/session") ? answer(session_of(1, packets.port())) : answer("{}", "X-Ansekai-Protocol: udp\r\n"); },
+                              [](Connection &) {}));
+        Client client(options(server.port()));
+
+        ask(client, "data.get");
+
+        bool moved = until([&] { return client.protocol_of("data") == "udp"; }, 3000);
+
+        ask(client, "data.get");
+
+        std::lock_guard lock(mutex);
+
+        return check(moved && came.size() >= 2 && came.front() == "question 1400" && came.back().starts_with("data.get "), "a link asks with a list, got " + (came.empty() ? "nothing" : came.front()));
+    }
+
+    // WebTransport that nobody answers on rests like the others and is tried again after that, a server that was away for a moment doesn't turn it off
+    bool webtransport_again()
+    {
+        test::Certificate certificate = test::make_certificate(true);
+        Packets quic([](const json &, std::size_t) { return std::optional<json>(); });
+        Server server(by_path(
+                          [&](const std::string &path) {
+                              return path.starts_with("/api/link/webtransport") ? answer(json{{"webtransport", {{"port", quic.port()}, {"certificateHash", nullptr}}}}.dump()) : answer("{}", "X-Ansekai-Protocol: webtransport\r\n");
+                          },
+                          [](Connection &connection) {
+                              for (json message = heard(connection); !message.is_null(); message = heard(connection))
+                              {
+                                  reply(connection, message, {{"protocol", "webtransport"}});
+                              }
+                          }),
+                      &certificate);
+        Options given = options(server.port(), 1000);
+
+        given.url = "https://localhost:" + std::to_string(server.port());
+        given.ca_pem = certificate.ca;
+        given.rest_ms = 2500;
+
+        Client client(given);
+
+        ask(client, "data.get");
+
+        bool stands = until([&] { return client.protocol_of("data") == "websocket"; }, 5000);
+        std::size_t before = quic.clients();
+
+        std::this_thread::sleep_for(milliseconds(2700));
+        ask(client, "data.get");
+
+        bool again = until([&] { return quic.clients() > before; }, 3000);
+
+        return check(stands && before == 1, "the WebSocket stands in, it is " + client.protocol_of("data") + " after " + std::to_string(before) + " tries") &&
+               check(again, "WebTransport is tried again after its rest") && check(client.protocol_of("data") == "websocket", "the WebSocket stays meanwhile");
+    }
+
+    // Realtime where UDP is swallowed for a while: it hears over a WebSocket and goes back to UDP once that may be tried again
+    bool realtime_returns()
+    {
+        std::atomic<bool> deaf{true};
+        std::atomic<int> pings{0};
+        auto body = json{{"revision", 1}, {"entries", json::array()}, {"next", nullptr}};
+        Packets packets([&](const json &call, std::size_t) {
+            pings += call["method"] == "realtime.ping";
+            return deaf ? std::nullopt : std::optional<json>(body);
+        });
+        Server server(by_path([&](const std::string &path) { return path.starts_with("/api/link/session") ? answer(session_of(1, packets.port())) : answer("{}", "X-Ansekai-Protocol: udp\r\n"); },
+                              [&](Connection &connection) {
+                                  for (json message = heard(connection); !message.is_null(); message = heard(connection))
+                                  {
+                                      connection.write(test::server_frame(0x1, json{{"id", message["id"]}, {"reply", {{"status", 200}, {"body", body}, {"protocol", "udp"}, {"browser", {"websocket"}}}}}.dump()));
+                                  }
+                              }));
+        Options given = options(server.port(), 5000);
+
+        given.rest_ms = 1500;
+
+        Client client(given);
+
+        ask(client, "realtime.get");
+        client.realtime().subscribe("a", [](const ansekai::Change &) {});
+
+        bool stands = until([&] { return client.protocol_of("realtime") == "websocket"; }, 6000);
+
+        deaf = false;
+        std::this_thread::sleep_for(milliseconds(1700));
+        client.realtime().subscribe("b", [](const ansekai::Change &) {});
+
+        bool returned = until([&] { return client.protocol_of("realtime") == "udp"; }, 6000);
+
+        pings = 0;
+
+        // A router forgets a quiet UDP soon, the ping of the WebSocket would come far too late
+        return check(stands, "a WebSocket stands in for the UDP of realtime") && check(returned, "realtime goes back to UDP, it is on " + client.protocol_of("realtime")) &&
+               check(until([&] { return pings > 0; }, 6500), "it is pinged as often as UDP needs");
+    }
+
+    // A network that lets the first packets of every UDP link through and no more: each time a write gets lost there UDP rests twice as long, and shortly again
+    // after one that worked for long
+    bool dying_udp()
+    {
+        std::atomic<bool> dying{true};
+        std::atomic<int> links{0};
+        Packets packets([&](const json &call, std::size_t) { return dying && call["method"] != "question" ? std::nullopt : std::optional<json>(json::object()); });
+        Server server(by_path(
+            [&](const std::string &path) {
+                links += path.starts_with("/api/link/session");
+                return path.starts_with("/api/link/session") ? answer(session_of(1, packets.port())) : answer("{}", "X-Ansekai-Protocol: udp\r\nX-Ansekai-Browser: websocket\r\n");
+            },
+            [](Connection &connection) {
+                for (json message = heard(connection); !message.is_null(); message = heard(connection))
+                {
+                    reply(connection, message, {{"protocol", "udp"}, {"browser", {"websocket"}}});
+                }
+            }));
+        Options given = options(server.port(), 400);
+
+        given.rest_ms = 500;
+
+        Client client(given);
+        auto play = [&](int for_ms) {
+            int lost = 0;
+
+            // Three at once, what they lose together is one road that fell silent
+            for (auto end = Clock::now() + milliseconds(for_ms); Clock::now() < end; std::this_thread::sleep_for(milliseconds(50)))
+            {
+                auto first = call(client, "data.increment");
+                auto second = call(client, "data.increment");
+                auto third = call(client, "data.increment");
+
+                lost += (wait(client, first) != "ok") + (wait(client, second) != "ok") + (wait(client, third) != "ok");
+            }
+
+            return lost;
+        };
+        int lost = play(9000);
+        int tried = links;
+
+        // It works for more than five rests and dies again
+        dying = false;
+
+        bool back = until([&] {
+            ask(client, "data.increment");
+            std::this_thread::sleep_for(milliseconds(50));
+            return client.protocol_of("data") == "udp";
+        });
+
+        play(3000);
+        dying = true;
+        play(500);
+        links = 0;
+        play(2500);
+
+        return check(tried >= 3 && tried <= 5 && lost <= 15, "UDP that dies again and again is tried less and less, " + std::to_string(tried) + " times in 9 seconds and " + std::to_string(lost) + " writes lost") &&
+               check(back, "it is used again once it works") && check(links >= 1, "after one that worked for long the rest is short again");
     }
 } // namespace
 
 int main()
 {
     const std::vector<std::pair<const char *, bool (*)()>> tests = {
-        {"over_http", over_http}, {"over_road", over_road},     {"taken_over", taken_over}, {"uploads", uploads},           {"destroyed_inside", destroyed_inside},
-        {"cancelled", cancelled}, {"silent_room", silent_room}, {"ends", ends},             {"late_sign_in", late_sign_in}, {"lost_change", lost_change},
-        {"lost_line", lost_line},
+        {"over_http", over_http}, {"over_road", over_road}, {"taken_over", taken_over}, {"uploads", uploads}, {"destroyed_inside", destroyed_inside},
+        {"cancelled", cancelled}, {"silent_room", silent_room}, {"ends", ends}, {"late_sign_in", late_sign_in}, {"lost_change", lost_change},
+        {"lost_line", lost_line}, {"swallowed_udp", swallowed_udp}, {"strict_module", strict_module}, {"only_udp", only_udp},
+        {"slow_network", slow_network}, {"left_while_opening", left_while_opening}, {"free_thread", free_thread},
+        {"swallowed_upload", swallowed_upload}, {"swallowed_room", swallowed_room}, {"realtime_waits", realtime_waits},
+        {"strict_queue", strict_queue}, {"no_way", no_way}, {"one_refused", one_refused}, {"heard_at_once", heard_at_once},
+        {"swallowed_download", swallowed_download}, {"one_thread", one_thread}, {"free_question", free_question},
+        {"webtransport_again", webtransport_again}, {"realtime_returns", realtime_returns}, {"dying_udp", dying_udp},
     };
     const char *only = std::getenv("ONLY");
     bool ok = true;

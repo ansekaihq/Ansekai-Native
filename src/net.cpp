@@ -587,7 +587,7 @@ std::optional<uint64_t> Outbox::add(const std::string &message)
 {
     std::string sealed;
 
-    if (seal_ && !seal_(message, sealed))
+    if (dropped_ || (seal_ && !seal_(message, sealed)))
     {
         return std::nullopt;
     }
@@ -606,6 +606,11 @@ std::optional<uint64_t> Outbox::add(const std::string &message)
 
 void Outbox::offer(std::string message)
 {
+    if (dropped_)
+    {
+        return;
+    }
+
     if (!waiting())
     {
         moved_ = Clock::now();
@@ -646,6 +651,7 @@ bool Outbox::flush(Socket &socket)
         }
 
         gone_ += static_cast<std::size_t>(written);
+        left_ += static_cast<uint64_t>(written);
         moved_ = Clock::now();
 
         if (gone_ == bytes_.size() || gone_ >= kTidyBytes)
@@ -677,7 +683,20 @@ bool Outbox::waiting() const
 
 bool Outbox::left(uint64_t end) const
 {
-    return added_ - (bytes_.size() - gone_) >= end;
+    return left_ >= end;
+}
+
+void Outbox::drop()
+{
+    dropped_ = true;
+    bytes_.clear();
+    gone_ = 0;
+    offered_.clear();
+}
+
+bool Outbox::dropped() const
+{
+    return dropped_;
 }
 
 bool Outbox::stuck(int ms) const

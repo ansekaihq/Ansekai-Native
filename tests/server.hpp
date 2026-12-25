@@ -32,6 +32,11 @@ namespace test
         // Send bytes as they are
         virtual void write(const std::string &bytes) = 0;
 
+        // Say that nothing more comes and go on reading, only without TLS
+        virtual void finish()
+        {
+        }
+
         // Wait for the next bytes, empty when the client is gone or said nothing for some seconds
         virtual std::string read() = 0;
 

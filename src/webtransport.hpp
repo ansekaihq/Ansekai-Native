@@ -45,7 +45,7 @@ namespace ansekai::wt
         bool alive() const override;
 
         // A call of the modules like on the WebSocket, its reply is {"status", "body", "protocol", "lane"}
-        std::optional<nlohmann::json> call(const std::string &method, const nlohmann::json &params, const std::string &token, std::string &error) override;
+        std::optional<nlohmann::json> call(const std::string &method, const nlohmann::json &params, const std::string &token, std::string &error, int wait_ms = 0) override;
 
         // Send any JSON message with an id of its own and wait for the reply that names it
         // 0 waits the usual time
@@ -60,8 +60,8 @@ namespace ansekai::wt
         // A packet on the stream, it arrives in order, end is where it stops in everything the stream carries
         bool send(const std::string &packet, uint64_t *end = nullptr);
 
-        // Did everything up to an end leave at least once
-        bool left(uint64_t end);
+        // Take back a packet of a session that is over, false when it left whole and the server may have it. One that was taken back never leaves
+        bool withdraw(uint64_t end);
 
         // A packet that may get lost, one too big for a datagram takes the stream. While the network takes nothing only the newest of them wait
         bool send_datagram(const std::string &packet);
@@ -102,6 +102,7 @@ namespace ansekai::wt
         std::mutex waiting_mutex_;
         std::condition_variable answered_;
         std::map<uint64_t, std::optional<nlohmann::json>> replies_;
+        uint64_t heard_questions_ = 0; // Answers to questions so far, one answer is enough for everyone who asked before it
         uint64_t next_id_ = 1;
     };
 } // namespace ansekai::wt

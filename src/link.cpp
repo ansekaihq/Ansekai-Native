@@ -32,6 +32,7 @@ constexpr std::size_t kMaxIncoming = 1 << 20; // What the server sends is never 
 constexpr uint64_t kWindow = 64;              // How far behind the newest packet one that comes late still counts
 constexpr int kResendMs = 250;
 constexpr int kListenMs = 200;
+constexpr int kOpenMs = 3000; // A network that takes no connection in this time blocks it, a WebSocket stands in
 constexpr std::chrono::minutes kStale(4); // The server forgets a quiet session after five minutes
 
 namespace
@@ -265,7 +266,8 @@ Link::~Link()
 
 bool Link::open(const std::string &host, std::string &error)
 {
-    bool opened = udp_ ? datagram_.connect(host, session_.udp_port, timeout_ms_, error, stop_) : tcp_.connect(host, session_.tcp_port, timeout_ms_, error);
+    int wait = std::min(timeout_ms_, kOpenMs);
+    bool opened = udp_ ? datagram_.connect(host, session_.udp_port, wait, error, stop_) : tcp_.connect(host, session_.tcp_port, wait, error);
 
     alive_ = opened;
     return opened;
@@ -298,16 +300,23 @@ bool Link::stale() const
     return Road::stale() || used_.since() > kStale;
 }
 
-// Any answer will do, the server has one for a call it doesn't know
+// A list is no call, the server says so and that is an answer
+// Over UDP the question is as big as a packet gets: a network that only lets small ones through would take a small one and lose the calls
 bool Link::answers(int wait_ms)
 {
+    std::string question = "[]";
     std::string error;
 
-    return request(json{{"method", "ping"}, {"params", json::object()}}.dump(), error, wait_ms).has_value();
+    if (udp_)
+    {
+        question = R"([")" + std::string(kMaxDatagram - kHeaderSize - kMessageHead - kTagSize - 4, '.') + R"("])";
+    }
+
+    return request(question, error, wait_ms).has_value();
 }
 
 // A call is the same JSON as on a WebSocket, its answer is what HTTP would say
-std::optional<json> Link::call(const std::string &method, const json &params, const std::string &token, std::string &error)
+std::optional<json> Link::call(const std::string &method, const json &params, const std::string &token, std::string &error, int wait_ms)
 {
     json message = {{"method", method}, {"params", params.is_object() ? params : json::object()}};
 
@@ -316,7 +325,7 @@ std::optional<json> Link::call(const std::string &method, const json &params, co
         message["token"] = token;
     }
 
-    auto body = request(message.dump(), error);
+    auto body = request(message.dump(), error, wait_ms);
 
     if (!body)
     {
@@ -415,7 +424,8 @@ std::optional<std::string> Link::request(const std::string &body, std::string &e
         replies_[id] = std::nullopt;
     }
 
-    auto deadline = Clock::now() + std::chrono::milliseconds(wait_ms > 0 ? wait_ms : timeout_ms_);
+    auto wait = std::chrono::milliseconds(wait_ms > 0 ? std::min(wait_ms, timeout_ms_) : timeout_ms_);
+    auto deadline = Clock::now() + wait;
     uint64_t end = 0;
     bool sent = write(seal(id, body), &end);
     std::unique_lock lock(waiting_mutex_);
@@ -444,7 +454,7 @@ std::optional<std::string> Link::request(const std::string &body, std::string &e
     {
         // A road that heard nothing at all meanwhile is gone: a NAT that forgot it, a server that forgot the session
         error = "timeout";
-        silent_ = silent_ || quiet() >= std::chrono::milliseconds(wait_ms > 0 ? wait_ms : timeout_ms_);
+        silent_ = silent_ || quiet() >= wait;
     }
     else if (!reply)
     {
@@ -456,6 +466,12 @@ std::optional<std::string> Link::request(const std::string &body, std::string &e
             std::lock_guard writing(write_mutex_);
 
             left = end != 0 && outbox_.left(end);
+
+            // It is told that it never left, so it never does
+            if (end != 0 && !left)
+            {
+                outbox_.drop();
+            }
         }
 
         error = left ? "connection_lost" : "network_error";
@@ -571,7 +587,7 @@ void Link::read()
             std::lock_guard lock(write_mutex_);
 
             // A network that takes nothing for as long as a call may wait is gone, what came before is still read
-            broke = !outbox_.flush(tcp_) || outbox_.stuck(timeout_ms_);
+            broke = !outbox_.flush(tcp_) || outbox_.stuck(timeout_ms_) || outbox_.dropped();
         }
 
         if (ready == 0)
@@ -611,6 +627,14 @@ void Link::read()
             hear(buffer.substr(4, size));
             buffer.erase(0, 4 + size);
         }
+    }
+
+    // What still waits stays here: a call that hears it never left goes another way, the old one must not follow it
+    if (!stopping_)
+    {
+        std::lock_guard lock(write_mutex_);
+
+        outbox_.drop();
     }
 
     bool was = alive_.exchange(false);

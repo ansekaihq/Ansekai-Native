@@ -40,7 +40,7 @@ işçi: run -> locate (GET /api/network/home, bir kez) -> send
    cevap yok: yalnızca hiç bütünüyle gitmediyse ya da kTwice içindeyse yeniden, yoksa connection_lost ya da timeout
    follow: ipucu başlıkları (x-ansekai-protocol, -lane, -browser, -files) -> şerit sonra açılır
    after: oturum değişimi (login, logout, expired) -> Storage + Realtime
-   finish -> finished_ kuyruğu
+   finish -> finished_ kuyruğu, sonra modülün istediği yol için istek (own_wish ya da bir açıcı iş parçacığı)
 oyun: ansekai_poll -> cb(user, result)
 ```
 
@@ -52,13 +52,13 @@ kem::generate -> açık anahtarla HTTPS çağrısı (/api/link/session veya /api
  -> link::session_of -> Link(udp, session) -> open -> listen -> call / request
 ```
 
-Odaya girmek: `rooms.join` (bilet) -> soketi aç (link, WebTransport veya WebSocket; WebTransport 4 sn bekler, sonra yedeğe düşer) -> `Room::attach` -> `hello` -> olaylar ve durum `emit`e -> `client_.later` -> oyunun poll'u.
+Odaya girmek: `rooms.join` (bilet) -> soketi aç (link, WebTransport veya WebSocket; 4 sn'de kimsenin duyulmadığı yerde WebSocket yeni bir biletle yerini alır, dinlenen onun arkasına geçer) -> `Room::attach` -> `hello` -> olaylar ve durum `emit`e -> `client_.later` -> oyunun poll'u.
 
 Realtime: `subscribe` bir iş parçacığı başlatır; `connect`, her yol için `watch`, 20 sn'de bir ping (UDP'de 5 sn), push'lar `Realtime::push` ile gelir, `deliver` revision ile tekrarları eler.
 
 ## Durum ve nerede durur
 
-- Bellek: `Client` alanları (jobs_, finished_, şeritler, oturum, home, `webtransport_blocked_`), `Realtime` (her birinin duyduklarıyla dinleyiciler, yol başına `known_`), `Room` (replies_, durum, nesne başına `Timeline`, saat farkı), bağlantı havuzları. Client'lar arasında paylaşılan bir şey yok.
+- Bellek: `Client` alanları (jobs_, finished_, şeritler, oturum, home, `failed_`), `Realtime` (her birinin duyduklarıyla dinleyiciler, yol başına `known_`), `Room` (replies_, durum, nesne başına `Timeline`, saat farkı), bağlantı havuzları. Client'lar arasında paylaşılan bir şey yok.
 - Dosyalar: `Storage`, `home` (ait olduğu adresle), `session`, `content` ve `hybrid` (X25519MLKEM768 üzerinde anlaşmış sunucular) anahtarlı tek küçük JSON dosyası tutar. Her `set`te baştan yazılır: rastgele adlı ve 0600 modlu (Windows dışı) yeni bir dosya eskisinin yerini alır. İndirmeler devam için `path.part` ve `path.part.etag` bırakır.
 - Veritabanı: yok. Tüm veri sunucudadır. TLS biletleri `tls::Config` içinde bellekte durur.
 
@@ -80,8 +80,11 @@ Realtime: `subscribe` bir iş parçacığı başlatır; `connect`, her yol için
 - Cevapsız bir çağrı: `network_error` hiç bütünüyle gitmedi, hiçbir sunucu çalıştırmadı. `connection_lost` ve `timeout` çalışmış olabilir. Kendiliğinden yalnızca ilk tür ve hiçbir şey değiştirmeyen çağrılar (`client.cpp` içindeki `kTwice`) yeniden gider, son baytı gitmiş bir yükleme asla.
 - 40 sn sessiz kalan bir yola, yazmadan önce yaşam belirtisi sorulur; o kadar sessiz kalan bir HTTP bağlantısına hiç yazma verilmez.
 - Home: verilen adrese her başlangıçta (home biliniyorsa en çok 3 sn beklenir) ve home cevap vermeyince yeniden sorulur, 10 sn'de en çok bir kez. Cevap gelmedikçe bilinen home kalır. Şu anki home'un 421'i onu değiştirir. 503 `busy` rastgele beklemeyle 3 kez denenir.
-- Başarısız TCP/UDP linki 60 sn denenmez (`kLinkRetry`); client tarayıcı kiplerine düşer. Başarısız WebTransport client'ın ömrü boyunca kapalı kalır.
-- Realtime 1 sn'den 30 sn'ye kadar geri çekilme ve rastgelelikle yeniden bağlanır, sonra `realtime.sync` ile kaçırdıklarını yakalar.
+- Yeni bir yol, sunucu üzerinde bir kez cevap vermeden çağrı taşımaz (`Client::answered`, `first_wait`: 2 sn, açılışı yavaş olduysa 5 sn'ye kadar). O zamana kadar çağrılar HTTP'den ya da yerine geçen yoldan gider.
+- Açılmayan ya da bir çağrının altında sessiz kalan yol 60 sn dinlenir (`Options::rest_ms`), protokolüyle yazılır: ağ hiçbir şey geçirmediyse `failed_` içine (bütün modüller ve odalar için), sunucu onu bir modüle vermediyse ya da bir modülün çağrısında sessiz kaldıysa `Lane::failed` içine. Sırayı `ways_of` verir: önce istenen, sonra tarayıcı kipleri ya da WebSocket. Dinlenen en sona gider ve ancak başka hiçbiri açılmazsa denenir. WebTransport istisna değildir, bir dakikası dolunca yeniden denenir. Açıldıktan kısa süre sonra tekrar tekrar sessiz kalan bir yol her seferinde iki kat uzun dinlenir, en çok 15 dakika.
+- Modülünün bu bağlantıda reddettiği bir çağrı, hepsi için tek bir yol açılana ya da `timeout_ms`i dolana kadar kuyruğun yanında bekler. İşçilerden biri diğer çağrılar için boş kalır, yoksa yolu bir açıcı iş parçacığı (`kOpeners`) açar.
+- Realtime 1 sn'den 30 sn'ye kadar geri çekilme ve rastgelelikle yeniden bağlanır, sonra `realtime.sync` ile kaçırdıklarını yakalar. Bağlantı nasıl biterse bitsin sayılır, bekleme ancak bir aboneliği 10 sn taşımış bir bağlantıdan sonra baştan başlar (`kSteady`).
+- `network_error` duyan bir çağrı asla gitmez: kopan ya da bırakılan yol kuyruğunu atar (`Outbox::drop`), kapanışı ondan hiçbir şey göndermez.
 - UDP isteği 250 ms'de bir yeniden gönderilir; hiçbir şeyin duyulmadığı bir zaman aşımı linki bitirir ve yeni link açılır. Başka bir yoldaki aynı sessizlik yeni çağrıları ondan uzaklaştırır.
 - TLS 1.3 reddedilirse: kapat, TLS 1.2 (Mbed TLS) ile yeniden bağlan; hibrit ile bilinen bir sunucuda ise bağlantı `tls_error` ile biter.
 - Yanlış biçimli bir cevap ya da paket: çağrı `server_error` ile biter, itilen bir mesaj atlanır, `Realtime`'ın turu yeniden başlar. Hiçbir istisna SDK'nın bir iş parçacığından ya da bir C fonksiyonundan dışarı çıkmaz.

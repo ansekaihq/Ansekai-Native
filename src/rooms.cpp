@@ -20,6 +20,7 @@ using json = nlohmann::json;
  */
 constexpr double kClockSmoothing = 0.2; // How much one ping of the room moves the clock
 constexpr double kMaxTime = 1e12;       // Seconds, no clock of a room is this far
+constexpr int kHelloMs = 4000;          // How long a link or WebTransport has for the answer to the hello, the WebSocket stands in after that
 
 namespace
 {
@@ -201,6 +202,9 @@ ansekai::Result Room::say(const std::string &type, const json &data)
     json reply;
     std::string error;
 
+    // Nothing was heard on it before the hello: a network that blocks it costs the player this long and not the time of a whole call
+    int wait = type == "hello" && !socket ? kHelloMs : 0;
+
     // A link answers a call itself: the reply packet in the binary format, the answer of HTTP in JSON
     if (link)
     {
@@ -211,11 +215,11 @@ ansekai::Result Room::say(const std::string &type, const json &data)
             wire::Writer writer;
 
             writer.byte(wire::kCall).varint(0).text(type).value(data);
-            answer = link->request(writer.bytes(), error);
+            answer = link->request(writer.bytes(), error, wait);
         }
         else
         {
-            answer = link->request(json{{"method", type}, {"params", data.is_null() ? json::object() : json{{"data", data}}}}.dump(), error);
+            answer = link->request(json{{"method", type}, {"params", data.is_null() ? json::object() : json{{"data", data}}}}.dump(), error, wait);
         }
 
         if (!answer)
@@ -274,7 +278,7 @@ ansekai::Result Room::say(const std::string &type, const json &data)
         uint64_t end = 0;
         bool sent = transport ? transport->send(writer.bytes(), &end) : socket->send(writer.bytes(), true, &end);
         std::unique_lock lock(mutex_);
-        bool heard = sent && answered_.wait_for(lock, std::chrono::milliseconds(client_.timeout_ms()), [this, id] { return replies_[id].has_value() || ended_; });
+        bool heard = sent && answered_.wait_for(lock, std::chrono::milliseconds(wait > 0 ? std::min(wait, client_.timeout_ms()) : client_.timeout_ms()), [this, id] { return replies_[id].has_value() || ended_; });
         auto packet = std::move(replies_[id]);
 
         replies_.erase(id);
@@ -282,9 +286,15 @@ ansekai::Result Room::say(const std::string &type, const json &data)
 
         if (!packet)
         {
-            bool left = end != 0 && (transport ? transport->left(end) : socket->left(end));
+            if (sent && !heard)
+            {
+                result.error = "timeout";
+                return result;
+            }
 
-            result.error = sent && !heard ? "timeout" : left ? "connection_lost" : "network_error";
+            bool left = end != 0 && !(transport ? transport->withdraw(end) : socket->withdraw(end));
+
+            result.error = left ? "connection_lost" : "network_error";
             return result;
         }
 

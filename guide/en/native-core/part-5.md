@@ -202,9 +202,9 @@ Sends one message without waiting for any answer, text or binary. Returns false 
 
 The same for what the next one makes old, like inputs, moves and pongs: while the network takes nothing only the newest 32 wait.
 
-#### `Socket::left(end)`
+#### `Socket::withdraw(end)`
 
-Did everything up to that place leave.
+Takes a message back that ends at that place. False when it left whole, the server may have it. Otherwise the whole queue is dropped and nothing more leaves on this socket, so the message can go another way.
 
 #### `Socket::answers(wait_ms)`
 
@@ -225,7 +225,7 @@ Builds one masked frame: first byte `0x80 | opcode` (always a final frame; this 
 
 #### `Socket::read()`
 
-The reader thread. Loop while not stopping and not broken: `socket_.ready(kListenMs)` waits for data without holding the lock (so other threads can still write), and for room to write too while the outbox has something. Then, under `io_`, it sends on what waits; a network that takes nothing for a whole `timeout_ms_` counts as gone, what came before is still read. It reads everything available in 16 KB chunks (TLS may hold more than the socket shows, so it loops until `net::kTimeout`; any other non-positive result means the connection broke) and notes that the server was heard. The first round reads without waiting, since frames may have come together with the answer to the upgrade. Then `hear()`; false means break. A quiet game needs nothing for the pings of the server: this thread answers them. On leaving, if the stop was requested by us, it just returns. Otherwise: `alive_ = false`, `fail_waiting()`, and the `lost_` callback.
+The reader thread. Loop while not stopping and not broken: `socket_.ready(kListenMs)` waits for data without holding the lock (so other threads can still write), and for room to write too while the outbox has something. Then, under `io_`, it sends on what waits; a network that takes nothing for a whole `timeout_ms_` counts as gone, what came before is still read. It reads everything available in 16 KB chunks (TLS may hold more than the socket shows, so it loops until `net::kTimeout`; any other non-positive result means the connection broke) and notes that the server was heard. The first round reads without waiting, since frames may have come together with the answer to the upgrade. Then `hear()`; false means break. A quiet game needs nothing for the pings of the server: this thread answers them. On leaving, if the stop was requested by us, it just returns. Otherwise: the outbox is dropped, so what is told that it never left stays here, then `alive_ = false`, `fail_waiting()`, and the `lost_` callback.
 
 #### `Socket::hear()`
 Calls `frames()`. An exception from a message or its callback drops that message and goes on with the frames behind it. Only the reader thread uses it: a socket of a file calls `frames()` itself, there a lost message would be a hole in the file, so the exception ends the call.
@@ -268,12 +268,12 @@ Overrides `Road::file`. Calls the static `send_file` with this socket's TLS conf
 Makes a fresh `Socket`, opens `/api/socket/file`, runs `move_file`, closes it, returns the reply (`nullopt` plus `error` on failure). It can be used without an existing call socket. Called from `client.cpp` (upload and download, among the tries for a road).
 Its waits end with the `stop` of the move. A socket that couldn't open gives `network_error`, the bytes of the file never left.
 
-#### `Socket::move_file(move, error)`
+#### `Socket::move_file(move, answer_ms, error)`
 
 All on the caller's thread; no reader thread. `FileMove` (from `road.hpp`) has `head` (JSON text with method `upload` or `download`, key, token, size...), `body` (a `http::Source` to read for upload), `sink` (gets download bytes; false means write failure), `progress` (false stops with `aborted`).
 
 1. Installs `texts_` (parses the answer head into `reply`, reads `length`) and `bytes_` (counts `got`, calls `sink`, then `progress`; sets `broke` and `error` to `write_failed` or `aborted`).
-2. Writes the head as a text frame. Failure is `network_error`.
+2. Sends a ping and waits up to `answer_ms` for its pong, `no_answer` without one. The head of a download goes along with the ping, it changes nothing and costs no round trip more. The head of an upload waits for the pong: one that a network swallows may be a file already and couldn't go another way. Failure is `network_error`.
 3. If there is a body, loops: reads up to 16 KiB from the source, writes a binary frame, reports progress, then `pump(0)` to see whether the server already answered. The loop stops when the reply arrives early (a refusal, like a file too big, so the rest stays home) or when `pump(0)` says the server closed. `read_failed` if the source returns 0 or less.
 4. Then waits for the answer and download bytes: loops while no reply or `got < length`, using `pump(200)`. The deadline is "silence" based: it renews whenever bytes arrive. Failure gives `timeout` or `network_error`.
 5. Returns the reply head, or `nullopt` when `broke`.
@@ -295,7 +295,7 @@ Declares `ansekai::wt::Transport`, a `Road` over HTTP/3 and QUIC. Comment at the
 Not copyable. Aliases `Push`, `Lost`, `Bytes` like the WebSocket (for `Bytes` the packet starts with a byte from 0x80). Public: constructor, destructor, `open(host, port, target, error)`, `listen`, `protocol`, `alive`, `call`, `request`, `carries_files`, `file`, `send`, `send_datagram`, `close`, `shutdown`, `group`, `resumed`, and `struct State` (forward-declared, defined in the `.cpp`, so QUIC headers stay out of this header).
 
 Private: `read`, `deliver`, `take`, `lose`, `tls_`, `timeout_ms_`, `state_` (unique_ptr<State>), `alive_`, `stopping_`, `reader_`, `listen_mutex_` (guards the callbacks and `listening_`), `listening_`, `push_`, `lost_`, `bytes_`, and the same `waiting_mutex_` / `answered_` / `replies_` / `next_id_` as the WebSocket.
-Also `answers(wait_ms)`, `left(end)` and `stop_`, the `Stop` that ends the wait of an open.
+Also `answers(wait_ms)`, `withdraw(end)` and `stop_`, the `Stop` that ends the wait of an open.
 
 ### `src/webtransport.cpp` — the QUIC and HTTP/3 client
 
@@ -413,9 +413,9 @@ Stores callbacks, sets `listening_`, then calls `deliver()` so packets that arri
 
 Same as the WebSocket: `call` builds the message, `request` takes an id, `send(message.dump())`, waits for the reply (`wait_ms`, 0 is the usual time), with `timeout`, `connection_lost` or `network_error` on failure. A timeout during which not one packet came makes the road `stale`.
 
-#### `Transport::answers(wait_ms)`, `Transport::left(end)`
+#### `Transport::answers(wait_ms)`, `Transport::withdraw(end)`
 
-`answers` sends a call `ping` that no module has, any answer will do. `left` says whether the bytes up to a place in the stream were handed to QUIC at least once.
+`answers` sends `[]`, a list is no call and any answer will do. The answer names no call (`"id": null`), so answers are counted (`heard_questions_`) like the pongs of a WebSocket: threads that ask at the same moment all hear it. `withdraw` is false when the bytes up to a place in the stream were handed to QUIC at least once; otherwise the session fails and writes nothing more, so the call can go another way.
 
 #### `Transport::send(packet)`
 

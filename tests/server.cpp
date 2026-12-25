@@ -134,6 +134,11 @@ namespace
             send(socket, bytes.data(), bytes.size(), kSendFlags);
         }
 
+        void finish() override
+        {
+            shutdown(socket, SHUT_WR);
+        }
+
         std::string read() override
         {
             unsigned char chunk[16384];

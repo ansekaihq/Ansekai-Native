@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+- Fixed: a new connection carries no call before the server answered on it once. On a network that lets a UDP port, a TCP port, WebTransport or a WebSocket open and swallows what goes on it, no write is lost there anymore and none waits its whole time: the calls go over HTTP meanwhile and the next connection the module takes stands in. The same counts for a session of files, a file on a WebSocket of its own and the hello of a room, which has 4 seconds before the WebSocket takes its place. The first answer has 2 seconds, up to 5 where the way to the server is slow. The question costs one round trip and no limit, every server since 1.14 answers it before it counts anything.
+- Fixed: a connection that didn't open or fell silent under a call rests for a minute, whichever it is. One the network blocks rests for every module and for rooms, one the server refused to a module rests for that module alone. It is tried before that only when nothing else can carry the call. One that falls silent again and again soon after it opened rests twice as long each time, up to a quarter of an hour.
+- Changed: WebTransport that failed once is tried again after its minute too, it was off for the life of the client even when only the server was away for a moment.
+- Fixed: calls to a module that refuses HTTP and has no way through the network end together and within `timeout_ms`. They wait for one connection beside the queue, so calls of other modules go on meanwhile, with `threads = 1` too.
+- Fixed: a write that never left on the connection of such a module goes on the next one, it ended with `wrong_connection`.
+- Fixed: realtime waits longer after every connection that ends, however it ended, and starts with a short wait again only after one that worked for 10 seconds. A proxy that opened and closed every connection was asked without a pause.
+- Fixed: a call that was told `network_error` never leaves on the connection it was given to, also not while that one closes.
+- Fixed: a download where the WebSocket of files is swallowed goes over HTTP after 2 seconds and the next ones at once, each waited its whole time.
+- Realtime goes back to the TCP, UDP or WebTransport its module asks for once that may be tried again, it stayed on the WebSocket that stood in. It pings as often as that one needs from then on.
+
 ## 1.4.1
 
 - Security: the home of a game is kept with the address it belongs to and is asked for again at every start, so a wrong one doesn't stay. While that address can't be reached the kept home is used, after 3 seconds at most. A home that an older version kept is asked for once more.

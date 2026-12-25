@@ -184,7 +184,7 @@ void Socket::listen(Push push, Lost lost, Bytes bytes)
 /**
  * Send a call and wait for its reply
  */
-std::optional<json> Socket::call(const std::string &method, const json &params, const std::string &token, std::string &error)
+std::optional<json> Socket::call(const std::string &method, const json &params, const std::string &token, std::string &error, int wait_ms)
 {
     json message = {{"method", method}, {"params", params.is_object() ? params : json::object()}};
 
@@ -193,13 +193,13 @@ std::optional<json> Socket::call(const std::string &method, const json &params, 
         message["token"] = token;
     }
 
-    return request(std::move(message), error);
+    return request(std::move(message), error, wait_ms);
 }
 
 /**
  * Send a message and wait for the reply that names it
  */
-std::optional<json> Socket::request(json message, std::string &error)
+std::optional<json> Socket::request(json message, std::string &error, int wait_ms)
 {
     uint64_t id;
 
@@ -216,7 +216,7 @@ std::optional<json> Socket::request(json message, std::string &error)
 
     if (!alive_ || !write(kText, message.dump(), &end))
     {
-        error = end != 0 && left(end) ? "connection_lost" : "network_error";
+        error = end != 0 && !withdraw(end) ? "connection_lost" : "network_error";
 
         std::lock_guard lock(waiting_mutex_);
 
@@ -224,8 +224,9 @@ std::optional<json> Socket::request(json message, std::string &error)
         return std::nullopt;
     }
 
+    auto wait = std::chrono::milliseconds(wait_ms > 0 ? std::min(wait_ms, timeout_ms_) : timeout_ms_);
     std::unique_lock lock(waiting_mutex_);
-    bool heard = answered_.wait_for(lock, std::chrono::milliseconds(timeout_ms_), [this, id] { return replies_[id].has_value() || !alive_; });
+    bool heard = answered_.wait_for(lock, wait, [this, id] { return replies_[id].has_value() || !alive_; });
     auto reply = std::move(replies_[id]);
 
     replies_.erase(id);
@@ -233,22 +234,28 @@ std::optional<json> Socket::request(json message, std::string &error)
 
     if (!reply && heard)
     {
-        error = left(end) ? "connection_lost" : "network_error";
+        error = withdraw(end) ? "network_error" : "connection_lost";
     }
     else if (!reply)
     {
         error = "timeout";
-        silent_ = silent_ || quiet().count() >= timeout_ms_;
+        silent_ = silent_ || quiet() >= wait;
     }
 
     return reply;
 }
 
-bool Socket::left(uint64_t end)
+bool Socket::withdraw(uint64_t end)
 {
     std::lock_guard lock(io_);
 
-    return outbox_.left(end);
+    if (outbox_.left(end))
+    {
+        return false;
+    }
+
+    outbox_.drop();
+    return true;
 }
 
 // A ping of WebSocket, the server answers it by itself
@@ -324,8 +331,8 @@ void Socket::close()
 
     outbox_.finish(socket_);
 
-    // The end of TLS follows what left already, a network that takes nothing doesn't get it
-    if (session_ && !outbox_.waiting())
+    // The end of TLS follows what left already, a network that takes nothing doesn't get it and a connection that ended in the middle of a message neither
+    if (session_ && !outbox_.waiting() && !outbox_.dropped())
     {
         std::string last = session_->goodbye();
 
@@ -441,7 +448,7 @@ void Socket::read()
             std::lock_guard lock(io_);
 
             // A network that takes nothing for as long as a call may wait is gone, what came before is still read
-            bool cut = !outbox_.flush(socket_) || outbox_.stuck(timeout_ms_);
+            bool cut = !outbox_.flush(socket_) || outbox_.stuck(timeout_ms_) || outbox_.dropped();
 
             if (ready == 0 && !cut)
             {
@@ -475,6 +482,13 @@ void Socket::read()
     if (stopping_)
     {
         return;
+    }
+
+    // What still waits stays here: a call that hears it never left goes another way, the old one must not follow it
+    {
+        std::lock_guard lock(io_);
+
+        outbox_.drop();
     }
 
     alive_ = false;

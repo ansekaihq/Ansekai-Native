@@ -60,7 +60,7 @@ Bir okuma veya yazmanın bayt sayısı dışındaki sonuçları: `-1` zaman aş�
 
 `Quiet` bir şeyin en son ne zaman duyulduğunu söyler. İki saate bakar: hiç sıçramayan saat, uyuyan bazı cihazlarda durur, duvar saati ise işler; uzun olan sayılır.
 
-`Outbox` bir bağlantıda gitmeyi bekleyendir, böylece bir gönderme geldiği iş parçacığını tutmaz. `add(message)` gitmesi gereken içindir ve mesajın bu bağlantının gönderdiği her şeyin içinde nerede bittiğini döndürür, `left(end)` sonradan oraya kadar olanın çıkıp çıkmadığını söyler. `offer(message)` bir sonrakinin eskittiği şeyler içindir, bir karenin girdisi gibi: yalnızca en yeni 32'si bekler. `flush(socket)` ağın şimdi aldığını verir, `stuck(ms)` ağ o kadar süredir hiçbir şey almadıysa true'dur, `finish(socket)` kapanan bir bağlantıya gitmesi gerekenler için en çok yarım saniye verir. `seal_with` araya TLS koyar; eklenen mesaj hemen, sunulan ise ancak gidebileceği zaman mühürlenir. Sahibi onu bir kilitle korur.
+`Outbox` bir bağlantıda gitmeyi bekleyendir, böylece bir gönderme geldiği iş parçacığını tutmaz. `add(message)` gitmesi gereken içindir ve mesajın bu bağlantının gönderdiği her şeyin içinde nerede bittiğini döndürür, `left(end)` sonradan oraya kadar olanın çıkıp çıkmadığını söyler. `offer(message)` bir sonrakinin eskittiği şeyler içindir, bir karenin girdisi gibi: yalnızca en yeni 32'si bekler. `flush(socket)` ağın şimdi aldığını verir, `stuck(ms)` ağ o kadar süredir hiçbir şey almadıysa true'dur, `finish(socket)` kapanan bir bağlantıya gitmesi gerekenler için en çok yarım saniye verir. `drop()` bekleyen her şeyi unutur ve başka bir şey almaz, `dropped()` bunu söyler: hiç gitmediği söylenen bir çağrı başka yoldan gider, eski bağlantı onu sonradan göndermemelidir. `seal_with` araya TLS koyar; eklenen mesaj hemen, sunulan ise ancak gidebileceği zaman mühürlenir. Sahibi onu bir kilitle korur.
 
 #### `class Socket`
 Bir TCP bağlantısı. Tutamaç bir `std::intptr_t`'dir (Windows'ta `SOCKET`, başka yerde dosya tanıtıcısı); `-1` kapalı demektir. Kopyalanamaz. Asla bloklamaz: her beklemenin bir sonu vardır ve bir `Stop` onu erken bitirir. Metotlar: `connect`, `stop_with`, `send`, `send_some`, `receive`, `ready`, `room`, `close`, `open`. Her biri `net.cpp` altında anlatılır.
@@ -119,7 +119,7 @@ Aynısı, yalnızca yazacak yer için.
 #### `Stop::within`, `Stop::passed`, `Quiet::heard`, `Quiet::since`
 Yukarıdaki iki küçük sınıfın kodu. İkisi de yalnızca atomiklere dokunur.
 
-#### `Outbox::add`, `offer`, `flush`, `finish`, `left`, `stuck`
+#### `Outbox::add`, `offer`, `flush`, `finish`, `left`, `drop`, `dropped`, `stuck`
 Yukarıdaki sınıfa bakın. `flush`, sunulan en eski mesajı ancak yolda başka bir şey yokken mühürler; ondan önce daha yeni biri eskinin yerini hâlâ alabilir.
 
 #### `loopback(host)`
@@ -329,7 +329,7 @@ UDP `Datagram`'ı `udp_port`'a ya da TCP `Socket`'i `tcp_port`'a bağlar (`timeo
 4 dakikadan uzun süredir hiçbir şey gönderilip alınmadıysa ya da bir çağrı bütün süresini beklerken hiçbir şey duyulmadıysa (`Road::stale`) true. `Client::road_of` böyle bir road'u yeni bir çağrıya vermez.
 
 #### `Link::answers(wait_ms)`
-Sunucudan bir yaşam belirtisi ister: hiçbir modülde olmayan bir `ping` çağrısı. Her cevap yeter, bir ret de.
+Sunucudan bir listeyle, `[]` ile yaşam belirtisi ister. Bu bir çağrı değildir, sunucu bunu bir modüle bakmadan önce söyler, yani hiçbir sınıra sayılmaz ve her cevap yeter. UDP üzerinde soru bir datagramın olabileceği kadar büyüktür, yalnızca küçükleri geçiren bir ağ küçük bir soruya cevap verir ve çağrıları kaybederdi.
 
 #### `Link::call(method, params, token, error)`
 JSON `{"method","params"}`'ı yapar (params bir nesne değilse `{}` ile değiştirilir) ve boş değilse `"token"` ekler, `request` ile gönderir ve cevabı ayrıştırır. Cevap, HTTP'nin söyleyeceği şeydir (`{"status","body",...}` gibi bir nesne). JSON nesnesi değilse `server_error`. Diğer yollarla aynı şekil.

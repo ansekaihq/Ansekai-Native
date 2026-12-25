@@ -103,12 +103,12 @@ namespace ansekai::link
 
         std::string protocol() const override;
         bool alive() const override;
-        std::optional<nlohmann::json> call(const std::string &method, const nlohmann::json &params, const std::string &token, std::string &error) override;
+        std::optional<nlohmann::json> call(const std::string &method, const nlohmann::json &params, const std::string &token, std::string &error, int wait_ms = 0) override;
         bool fits(std::size_t size) const override;
         bool answers(int wait_ms) override;
         void close() override;
 
-        // Send any body and wait for the body of its answer, UDP sends it again until the answer comes, 0 waits the usual time
+        // Send any body and wait for the body of its answer, UDP sends it again until the answer comes, 0 waits the usual time and nothing waits longer than that
         std::optional<std::string> request(const std::string &body, std::string &error, int wait_ms = 0);
 
         // Send a body the next one makes old, without waiting for anything: UDP may lose it, on TCP only the newest wait while the network takes nothing

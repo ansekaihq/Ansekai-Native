@@ -202,9 +202,9 @@ Hiç cevap beklemeden bir mesaj gönderir, metin ya da ikili. Canlı değilse ya
 
 Bir sonrakinin eskittiği şeyler için aynısı, girdiler, hareketler ve pong'lar gibi: ağ hiçbir şey almazken yalnızca en yeni 32'si bekler.
 
-#### `Socket::left(end)`
+#### `Socket::withdraw(end)`
 
-O yere kadar olan her şey çıktı mı.
+O yerde biten bir mesajı geri alır. Mesaj bütünüyle gittiyse false, sunucuda olabilir. Değilse bütün kuyruk atılır ve bu sokette artık hiçbir şey gitmez, böylece mesaj başka yoldan gidebilir.
 
 #### `Socket::answers(wait_ms)`
 
@@ -225,7 +225,7 @@ Tek bir maskeli çerçeve kurar: ilk bayt `0x80 | opcode` (her zaman son çerçe
 
 #### `Socket::read()`
 
-Okuyucu iş parçacığı. Durmadığı ve kopmadığı sürece döner: `socket_.ready(kListenMs)` kilidi tutmadan veri bekler (böylece diğerleri yazabilir), outbox'ta bir şey varken yazacak yeri de. Sonra `io_` altında bekleyeni göndermeyi sürdürür; bütün bir `timeout_ms_` boyunca hiçbir şey almayan ağ gitmiş sayılır, ondan önce gelen yine okunur. Var olan her şeyi 16 KB'lık parçalarla okur (TLS soketin gösterdiğinden fazlasını tutabilir, bu yüzden `net::kTimeout`'a kadar döner; başka pozitif olmayan her sonuç bağlantının koptuğu anlamına gelir) ve sunucunun duyulduğunu not eder. İlk tur beklemeden okur, çünkü çerçeveler yükseltme cevabıyla birlikte gelmiş olabilir. Sonra `hear()`; false kopma demektir. Sessiz bir oyunun sunucunun ping'leri için bir şey yapması gerekmez: bu iş parçacığı cevaplar. Çıkarken, durmayı biz istediysek yalnızca döner. Değilse: `alive_ = false`, `fail_waiting()` ve `lost_` callback'i.
+Okuyucu iş parçacığı. Durmadığı ve kopmadığı sürece döner: `socket_.ready(kListenMs)` kilidi tutmadan veri bekler (böylece diğerleri yazabilir), outbox'ta bir şey varken yazacak yeri de. Sonra `io_` altında bekleyeni göndermeyi sürdürür; bütün bir `timeout_ms_` boyunca hiçbir şey almayan ağ gitmiş sayılır, ondan önce gelen yine okunur. Var olan her şeyi 16 KB'lık parçalarla okur (TLS soketin gösterdiğinden fazlasını tutabilir, bu yüzden `net::kTimeout`'a kadar döner; başka pozitif olmayan her sonuç bağlantının koptuğu anlamına gelir) ve sunucunun duyulduğunu not eder. İlk tur beklemeden okur, çünkü çerçeveler yükseltme cevabıyla birlikte gelmiş olabilir. Sonra `hear()`; false kopma demektir. Sessiz bir oyunun sunucunun ping'leri için bir şey yapması gerekmez: bu iş parçacığı cevaplar. Çıkarken, durmayı biz istediysek yalnızca döner. Değilse: outbox atılır, böylece hiç gitmediği söylenen burada kalır, sonra `alive_ = false`, `fail_waiting()` ve `lost_` callback'i.
 
 #### `Socket::hear()`
 `frames()`'i çağırır. Bir mesajdan ya da geri çağrısından gelen istisna o mesajı düşürür ve arkasındaki çerçevelerle devam eder. Onu yalnızca okuyucu iş parçacığı kullanır: bir dosyanın soketi `frames()`'i kendisi çağırır, orada kaybolan bir mesaj dosyada bir delik olurdu, bu yüzden istisna çağrıyı bitirir.
@@ -268,12 +268,12 @@ True döndürür. `Road` taban sınıfı, dosyaların bunu kullanıp kullanamaya
 Yepyeni bir `Socket` yapar, `/api/socket/file` adresini açar, `move_file` çalıştırır, kapatır, yanıtı döndürür (başarısızlıkta `nullopt` artı `error`). Mevcut bir çağrı soketi olmadan kullanılabilir. `client.cpp` içinden çağrılır (yükleme ve indirme, bir yol için yapılan denemeler arasında).
 Beklemeleri hareketin `stop`'uyla biter. Açılamayan bir soket `network_error` verir, dosyanın baytları hiç gitmemiştir.
 
-#### `Socket::move_file(move, error)`
+#### `Socket::move_file(move, answer_ms, error)`
 
 Hepsi çağıranın iş parçacığında; okuyucu iş parçacığı yok. `FileMove` (`road.hpp` içinden) şunlara sahiptir: `head` (metodu `upload` ya da `download` olan, key, token, size... içeren JSON metni), `body` (yükleme için okunacak bir `http::Source`), `sink` (indirme baytlarını alır; false yazma hatası demektir), `progress` (false, `aborted` ile durdurur).
 
 1. `texts_` (yanıt başlığını `reply` içine ayrıştırır, `length` okur) ve `bytes_` (`got`'u sayar, `sink` çağırır, sonra `progress`; `broke` ve `error`'u `write_failed` ya da `aborted` yapar) kurulur.
-2. Başlık bir metin çerçevesi olarak yazılır. Başarısızlık `network_error`'dır.
+2. Bir ping gönderilir ve pong'u en çok `answer_ms` beklenir, gelmezse `no_answer`. Bir indirmenin başlığı ping'le birlikte gider, hiçbir şeyi değiştirmez ve fazladan bir gidiş dönüşe mal olmaz. Bir yüklemenin başlığı pong'u bekler: ağın yuttuğu bir yükleme zaten bir dosya olmuş olabilir ve başka yoldan gidemezdi. Başarısızlık `network_error`'dır.
 3. Bir gövde varsa döngü: kaynaktan 16 KiB'a kadar okur, bir ikili çerçeve yazar, ilerlemeyi bildirir, sonra sunucunun zaten yanıt verip vermediğine bakmak için `pump(0)`. Döngü, yanıt erken geldiğinde (dosya çok büyük gibi bir ret; böylece kalanı evde kalır) ya da `pump(0)` sunucunun kapattığını söylediğinde durur. Kaynak 0 ya da daha azını döndürürse `read_failed`.
 4. Sonra yanıtı ve indirme baytlarını bekler: yanıt yokken ya da `got < length` iken `pump(200)` kullanarak döner. Son süre (deadline) "sessizliğe" dayanır: bayt geldikçe yenilenir. Başarısızlık `timeout` ya da `network_error` verir.
 5. Yanıt başlığını döndürür, `broke` ise `nullopt`.
@@ -295,7 +295,7 @@ HTTP/3 ve QUIC üzerinde bir `Road` olan `ansekai::wt::Transport`'u bildirir. En
 Kopyalanamaz. `Push`, `Lost`, `Bytes` takma adları WebSocket'tekiyle aynıdır (`Bytes` için paket 0x80'den bir baytla başlar). Genel: kurucu, yıkıcı, `open(host, port, target, error)`, `listen`, `protocol`, `alive`, `call`, `request`, `carries_files`, `file`, `send`, `send_datagram`, `close`, `shutdown`, `group`, `resumed` ve `struct State` (ileri bildirim, `.cpp` içinde tanımlı; böylece QUIC başlıkları bu başlığın dışında kalır).
 
 Özel: `read`, `deliver`, `take`, `lose`, `tls_`, `timeout_ms_`, `state_` (unique_ptr<State>), `alive_`, `stopping_`, `reader_`, `listen_mutex_` (geri çağrıları ve `listening_`'i korur), `listening_`, `push_`, `lost_`, `bytes_` ve WebSocket'tekiyle aynı `waiting_mutex_` / `answered_` / `replies_` / `next_id_`.
-Ayrıca `answers(wait_ms)`, `left(end)` ve bir açılışın beklemesini bitiren `stop_`.
+Ayrıca `answers(wait_ms)`, `withdraw(end)` ve bir açılışın beklemesini bitiren `stop_`.
 
 ### `src/webtransport.cpp` — QUIC ve HTTP/3 istemcisi
 
@@ -413,9 +413,9 @@ Geri çağrıları saklar, `listening_` ayarlar, sonra `deliver()` çağırır, 
 
 WebSocket ile aynı: `call` mesajı kurar, `request` bir id alır, `send(message.dump())`, cevabı bekler (`wait_ms`, 0 olağan süredir), başarısızlıkta `timeout`, `connection_lost` ya da `network_error`. Tek bir paketin bile gelmediği bir zaman aşımı road'u `stale` yapar.
 
-#### `Transport::answers(wait_ms)`, `Transport::left(end)`
+#### `Transport::answers(wait_ms)`, `Transport::withdraw(end)`
 
-`answers` hiçbir modülde olmayan bir `ping` çağrısı gönderir, her cevap yeter. `left`, akışta bir yere kadar olan baytların en az bir kez QUIC'e verilip verilmediğini söyler.
+`answers` `[]` gönderir, bir liste çağrı değildir ve her cevap yeter. Cevap bir çağrının adını vermez (`"id": null`), bu yüzden cevaplar bir WebSocket'in pong'ları gibi sayılır (`heard_questions_`): aynı anda soran iş parçacıklarının hepsi onu duyar. `withdraw`, akışta bir yere kadar olan baytlar en az bir kez QUIC'e verildiyse false'tur; değilse oturum biter ve başka bir şey yazmaz, böylece çağrı başka yoldan gidebilir.
 
 #### `Transport::send(packet)`
 

@@ -118,6 +118,11 @@ namespace ansekai::net
         // Did everything up to this place leave
         bool left(uint64_t end) const;
 
+        // The connection is over: what didn't leave by now never does, so its caller may send it another way. It takes nothing more
+        void drop();
+
+        bool dropped() const;
+
         // Something waits and the network took nothing for this long
         bool stuck(int ms) const;
 
@@ -126,6 +131,8 @@ namespace ansekai::net
         std::string bytes_; // On their way, the first gone_ of them left already
         std::size_t gone_ = 0;
         uint64_t added_ = 0; // Bytes of the wire since the start
+        uint64_t left_ = 0;  // And how many of them the network took
+        bool dropped_ = false;
         std::deque<std::string> offered_;
         std::chrono::steady_clock::time_point moved_; // When the network last took something, or when something began to wait
     };

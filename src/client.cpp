@@ -34,7 +34,6 @@ using json = nlohmann::json;
  */
 constexpr int kMaxThreads = 16;
 
-constexpr std::chrono::seconds kLinkRetry(60); // A TCP or UDP that failed is tried again after this, the road standing in works meanwhile
 constexpr int kBusyTries = 3; // A full server is asked again this many times before its busy reaches the game
 constexpr int kKnownHomeWaitMs = 3000; // How long a start waits for the address the game was given when the device knows a home
 constexpr std::chrono::seconds kHomeRest(10); // A home that is down doesn't send every call to ask for it
@@ -43,10 +42,21 @@ constexpr int kPingWaitMs = 3000;             // A server that needs longer is n
 constexpr std::chrono::seconds kRested(40);   // A road quiet for longer is asked for a sign of life before a call that can't go twice
 constexpr int kAnswerMs = 3000;               // How long that sign may take
 constexpr int kLastCallMs = 3000;             // A call on its way when the client ends has this long, the thread that destroys it is the one the game draws on
+constexpr int kMostRests = 15;                 // A connection that falls silent again and again rests this many times as long as one that did once, not longer
+constexpr int kWorkedRests = 5;                // One that worked for this many rests before it fell silent counts as the first one
+constexpr std::size_t kOpeners = 2;            // Roads that open at once
+constexpr std::chrono::seconds kVain(1);       // A call refused right after no road opened takes that as its answer, it would only try the same again
+constexpr int kLeastCallMs = 2000;             // A call with less time than this left isn't sent anymore, nobody could say whether it ran
 constexpr std::chrono::milliseconds kLook(50); // How often a wait looks whether it should stop
 
 namespace
 {
+    // Did nothing at all come back, any other error is a word of the server or of this client
+    bool unheard(const std::string &error)
+    {
+        return error == "network_error" || error == "timeout" || error == "connection_lost" || error == "no_answer";
+    }
+
     struct Route
     {
         const char *verb;
@@ -344,6 +354,8 @@ Client::~Client()
 
         stopping_ = true;
         jobs_.clear();
+        parked_.clear();
+        wishes_.clear();
     }
 
     // Waits in line, files and rooms end now, then the sockets close, so nothing waits for its timeout
@@ -396,8 +408,15 @@ Client::~Client()
     }
 
     wake_.notify_all();
+    opened_.notify_all();
+    opener_wake_.notify_all();
 
     for (auto &thread : threads_)
+    {
+        thread.join();
+    }
+
+    for (auto &thread : openers_)
     {
         thread.join();
     }
@@ -657,39 +676,55 @@ int Client::timeout_ms() const
 }
 
 // The realtime module keeps a road open while it hears: the one it asks for, or a WebSocket when that is HTTP
-Result Client::live_call(http::Pool &pool, const std::string &method, const json &params)
+// Only a call that may open one does, after a road ended that is the one that waited its time
+Result Client::live_call(http::Pool &pool, const std::string &method, const json &params, bool open)
 {
-    std::shared_ptr<Road> road;
     std::string wanted;
-    auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms());
 
-    while (!stop_.passed())
     {
-        road = road_of("realtime");
+        std::lock_guard lock(lanes_mutex_);
 
-        {
-            std::lock_guard lock(lanes_mutex_);
-            auto &lane = lanes_["realtime"];
-
-            lane.held = true;
-            wanted = lane.wanted == "tcp" || lane.wanted == "udp" || lane.wanted == "webtransport" ? lane.wanted : "websocket";
-
-            // Another thread moves the road right now, it is soon there
-            if (road || !lane.opening || std::chrono::steady_clock::now() > deadline)
-            {
-                break;
-            }
-        }
-
-        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        lanes_["realtime"].held = true;
     }
 
-    if (!road && !(road = open_lane(pool, "realtime", wanted)))
+    auto road = road_of("realtime");
+
+    if (!road)
+    {
+        settle("realtime");
+        road = road_of("realtime");
+    }
+
+    {
+        std::lock_guard lock(lanes_mutex_);
+        auto &lane = lanes_["realtime"];
+
+        wanted = lane.wanted == "tcp" || lane.wanted == "udp" || lane.wanted == "webtransport" ? lane.wanted : "websocket";
+    }
+
+    if (!road && (!open || !(road = open_lane(pool, "realtime", wanted, "", false))))
     {
         return failed("network_error");
     }
 
-    return over_road(*road, method, params, token());
+    Result result = over_road(*road, method, params, token());
+
+    waited_in_vain("realtime", *road, result);
+
+    // What stood in gives its place back once the road the module asks for may be tried again
+    if (result.status != 0)
+    {
+        std::string move;
+
+        follow("realtime", result.protocol, result.browser, move);
+
+        if (!move.empty())
+        {
+            wish(move, result.protocol);
+        }
+    }
+
+    return result;
 }
 
 void Client::release_live()
@@ -720,23 +755,75 @@ void Client::work()
     while (true)
     {
         Job job;
+        std::vector<Parked> late;
 
         {
             std::unique_lock lock(jobs_mutex_);
 
-            wake_.wait(lock, [this] { return stopping_ || !jobs_.empty(); });
+            // A call that waits for a road hears an answer when its time is over, however long the road takes
+            for (late = late_calls(); !stopping_ && jobs_.empty() && late.empty(); late = late_calls())
+            {
+                auto next = std::ranges::min_element(parked_, {}, [](const Parked &parked) { return parked.job.until; });
+
+                idle_++;
+
+                if (next == parked_.end())
+                {
+                    wake_.wait(lock);
+                }
+                else
+                {
+                    // Its own copy, the list may move while this thread sleeps
+                    auto until = next->job.until;
+
+                    wake_.wait_until(lock, until);
+                }
+
+                idle_--;
+            }
 
             if (stopping_)
             {
                 return;
             }
 
-            job = std::move(jobs_.front());
-            jobs_.pop_front();
+            if (late.empty())
+            {
+                job = std::move(jobs_.front());
+                jobs_.pop_front();
+            }
+        }
+
+        if (!late.empty())
+        {
+            for (auto &parked : late)
+            {
+                give_up(std::move(parked));
+            }
+
+            continue;
+        }
+
+        if (!job.tried.opened)
+        {
+            job.until = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms());
         }
 
         std::string move;
-        Result result = guarded([&] { return job.task ? job.task(pool) : run(pool, job, move); });
+        Refusal refusal;
+        Result result = guarded([&] { return job.task ? job.task(pool) : run(pool, job, move, refusal); });
+
+        if (!refusal.lane.empty())
+        {
+            park(std::move(job), std::move(refusal));
+
+            if (auto wanted = own_wish())
+            {
+                fulfill(pool, *wanted);
+            }
+
+            continue;
+        }
 
         heard_files(result);
 
@@ -754,21 +841,286 @@ void Client::work()
                 wanted = lanes_[move].wanted;
             }
 
-            guarded([&] {
-                open_lane(pool, move, wanted);
-                return Result{};
-            });
+            {
+                std::lock_guard lock(jobs_mutex_);
+
+                want({move, wanted, "", false});
+            }
+
+            if (auto own = own_wish())
+            {
+                fulfill(pool, *own);
+            }
         }
     }
 }
 
-Result Client::run(http::Pool &pool, const Job &job, std::string &move)
+// The calls that wait for a road and whose time is over. With jobs_mutex_ held
+std::vector<Client::Parked> Client::late_calls()
 {
-    std::string key = lane_key(job.method, job.params);
+    std::vector<Parked> late;
+    auto now = std::chrono::steady_clock::now();
+
+    for (auto parked = parked_.begin(); parked != parked_.end();)
+    {
+        if (parked->job.until > now)
+        {
+            parked++;
+            continue;
+        }
+
+        late.push_back(std::move(*parked));
+        parked = parked_.erase(parked);
+    }
+
+    return late;
+}
+
+// No road opened for a call, the game hears what it would have heard without the wait
+void Client::give_up(Parked parked)
+{
+    after(parked.job, parked.refusal.result);
+    finish(parked.job, std::move(parked.refusal.result));
+}
+
+// A call its module refused waits for a road that is taken, all calls of the module for the same one, and the threads go on with others
+void Client::park(Job job, Refusal refusal)
+{
+    Parked parked{std::move(job), std::move(refusal)};
+
+    {
+        std::lock_guard lock(jobs_mutex_);
+
+        if (stopping_)
+        {
+            return;
+        }
+
+        auto vain = vain_.find(parked.refusal.lane);
+        bool hopeless = vain != vain_.end() && std::chrono::steady_clock::now() - vain->second < kVain;
+
+        if (!hopeless && !cancelled_.contains(parked.job.id) && want({parked.refusal.lane, parked.refusal.protocol, parked.refusal.road, false}))
+        {
+            parked_.push_back(std::move(parked));
+
+            // Another thread may sleep without knowing when this one ends
+            wake_.notify_one();
+            return;
+        }
+    }
+
+    give_up(std::move(parked));
+}
+
+// The next calls of a module take the road it asks for once it is open
+void Client::wish(const std::string &lane, const std::string &protocol)
+{
+    std::lock_guard lock(jobs_mutex_);
+
+    if (want({lane, protocol, "", false}))
+    {
+        hand_over();
+    }
+}
+
+// Ask for a road, one that is wanted already is wanted once. With jobs_mutex_ held
+bool Client::want(Wish wish)
+{
+    if (stopping_)
+    {
+        return false;
+    }
+
+    if (std::ranges::find(wishes_, wish.lane, &Wish::lane) != wishes_.end())
+    {
+        return true;
+    }
+
+    wishes_.push_back(std::move(wish));
+    return true;
+}
+
+// Let a thread beside the ones of the calls open what is wanted, false when there is none. With jobs_mutex_ held
+bool Client::hand_over()
+{
+    if (openers_.size() < std::min(kOpeners, wishes_.size()))
+    {
+        try
+        {
+            openers_.emplace_back([this] { open_roads(); });
+        }
+        catch (const std::system_error &)
+        {
+            // A device without room for one more thread opens it on the ones it has
+            if (openers_.empty())
+            {
+                return false;
+            }
+        }
+    }
+
+    opener_wake_.notify_one();
+    return true;
+}
+
+// What a thread of the calls opens itself: its connection to the server is there already, a new thread would need one of its own first
+// Not when it is the last one that is free, the next call would wait for it
+std::optional<Client::Wish> Client::own_wish()
+{
+    std::lock_guard lock(jobs_mutex_);
+    auto next = std::ranges::find(wishes_, false, &Wish::running);
+
+    // One that was woken for a call that waits is on its way to it and not free
+    bool last = idle_ <= static_cast<int>(jobs_.size());
+
+    if (stopping_ || next == wishes_.end() || (last && hand_over()))
+    {
+        return std::nullopt;
+    }
+
+    next->running = true;
+    return *next;
+}
+
+// Open the road somebody wants, the calls that waited for it go on
+void Client::fulfill(http::Pool &pool, const Wish &wanted)
+{
+    guarded([&] {
+        // The realtime module opens its own when it starts to hear
+        if (!open_lane(pool, wanted.lane, wanted.protocol, wanted.refused))
+        {
+            settle(wanted.lane);
+        }
+
+        return Result{};
+    });
+
+    opened(wanted.lane);
+}
+
+// One thread that opens roads until the client stops
+void Client::open_roads()
+{
+    http::Pool pool(tls_, timeout_ms(), &stop_);
+
+    while (true)
+    {
+        Wish wanted;
+
+        {
+            std::unique_lock lock(jobs_mutex_);
+            auto waiting = [this] { return std::ranges::find(wishes_, false, &Wish::running); };
+
+            opener_wake_.wait(lock, [&] { return stopping_ || waiting() != wishes_.end(); });
+
+            if (stopping_)
+            {
+                return;
+            }
+
+            auto next = waiting();
+
+            next->running = true;
+            wanted = *next;
+        }
+
+        fulfill(pool, wanted);
+    }
+}
+
+// A road opened or none did: the calls that waited for it go on, in the order they came
+void Client::opened(const std::string &lane)
+{
+    std::vector<Parked> waited;
+
+    {
+        std::lock_guard lock(jobs_mutex_);
+
+        std::erase_if(wishes_, [&lane](const Wish &wish) { return wish.lane == lane; });
+
+        for (auto parked = parked_.begin(); parked != parked_.end();)
+        {
+            if (parked->refusal.lane != lane)
+            {
+                parked++;
+                continue;
+            }
+
+            waited.push_back(std::move(*parked));
+            parked = parked_.erase(parked);
+        }
+    }
+
+    std::vector<Parked> vain;
+    std::vector<Job> ready;
+
+    for (auto &parked : waited)
+    {
+        if (!takes(parked.refusal) || left_of(parked.job.until) < std::min(kLeastCallMs, timeout_ms() / 4))
+        {
+            vain.push_back(std::move(parked));
+            continue;
+        }
+
+        parked.job.tried.opened = true;
+        parked.job.lane = lane;
+        ready.push_back(std::move(parked.job));
+    }
+
+    {
+        std::lock_guard lock(jobs_mutex_);
+
+        if (stopping_)
+        {
+            return;
+        }
+
+        if (!vain.empty())
+        {
+            vain_[lane] = std::chrono::steady_clock::now();
+        }
+
+        jobs_.insert(jobs_.begin(), std::make_move_iterator(ready.begin()), std::make_move_iterator(ready.end()));
+    }
+
+    opened_.notify_all();
+    wake_.notify_all();
+
+    for (auto &parked : vain)
+    {
+        give_up(std::move(parked));
+    }
+}
+
+// Is there a road now that a module lets a call in on
+bool Client::takes(const Refusal &refusal)
+{
+    std::lock_guard lock(lanes_mutex_);
+    auto lane = lanes_.find(refusal.lane);
+    auto road = lane == lanes_.end() ? nullptr : lane->second.road;
+
+    return road && road->alive() && !road->stale() && road->protocol() != refusal.road && std::ranges::find(refusal.accepted, road->protocol()) != refusal.accepted.end();
+}
+
+int Client::left_of(std::chrono::steady_clock::time_point until) const
+{
+    auto left = std::chrono::duration_cast<std::chrono::milliseconds>(until - std::chrono::steady_clock::now()).count();
+
+    return static_cast<int>(std::clamp<int64_t>(left, 0, timeout_ms()));
+}
+
+Result Client::run(http::Pool &pool, const Job &job, std::string &move, Refusal &refusal)
+{
+    std::string key = job.lane.empty() ? lane_key(job.method, job.params) : job.lane;
 
     locate(pool);
 
-    Result result = send(pool, key, job.method, job.params, job.token);
+    Result result = send(pool, key, job.method, job.params, job.token, job.until, job.tried, &refusal);
+
+    if (!refusal.lane.empty())
+    {
+        return result;
+    }
 
     // A function of a plugin with its own settings keeps to the road the server named for it
     if (job.method == "plugins.call" && result.status != 0 && job.params.is_object())
@@ -795,8 +1147,10 @@ Result Client::run(http::Pool &pool, const Job &job, std::string &move)
     return result;
 }
 
-// A call takes the open road of its module when there is one, HTTP otherwise
-Result Client::send(http::Pool &pool, const std::string &key, const std::string &method, const json &params, const std::string &token, bool again)
+// A call takes the open road of its module when there is one, HTTP otherwise. Everything up to until is its time, a road that opens for it included
+// With a refusal to fill, a call that needs another road comes back at once and its caller lets it wait
+Result Client::send(http::Pool &pool, const std::string &key, const std::string &method, const json &params, const std::string &token,
+                    std::chrono::steady_clock::time_point until, Tried tried, Refusal *refusal)
 {
     bool twice = kTwice.contains(method);
     auto road = road_of(key);
@@ -814,12 +1168,18 @@ Result Client::send(http::Pool &pool, const std::string &key, const std::string 
         road = nullptr;
     }
 
-    Result result = road ? over_road(*road, method, params, token) : over_http(pool, method, params, token);
+    Result result = road ? over_road(*road, method, params, token, tried.opened ? std::max(left_of(until), 1) : 0) : over_http(pool, method, params, token);
+
+    if (road)
+    {
+        waited_in_vain(key, *road, result);
+    }
 
     // The road broke under the call, over HTTP it goes once more: when it never left whole, or when it changes nothing
-    if (road && result.status == 0 && !again && (!road->alive() || road->stale()) && (result.error == "network_error" || twice))
+    if (road && result.status == 0 && !tried.http && (result.error == "network_error" || (twice && (!road->alive() || road->stale()))))
     {
-        return send(pool, key, method, params, token, true);
+        tried.http = true;
+        return send(pool, key, method, params, token, until, tried, refusal);
     }
 
     // Nothing was changed, so nothing is unsure
@@ -828,29 +1188,59 @@ Result Client::send(http::Pool &pool, const std::string &key, const std::string 
         result.error = "network_error";
     }
 
+    if (result.error != "wrong_connection" || (result.protocol != "websocket" && result.protocol != "webtransport" && result.protocol != "tcp" && result.protocol != "udp"))
+    {
+        return result;
+    }
+
     // A module that only takes its own connection refused this one, the same call goes once more on the right one
     // A road that stands in for TCP or UDP counts when the module named it, the server lets it in too
-    if (result.error == "wrong_connection" && !again &&
-        (result.protocol == "websocket" || result.protocol == "webtransport" || result.protocol == "tcp" || result.protocol == "udp"))
+    Refusal refused{result.lane.empty() ? key : result.lane, result.protocol, result.browser, road ? road->protocol() : "", result};
+
+    refused.accepted.push_back(result.protocol);
+
+    // Its road broke before it left and the module takes no HTTP: no server ran it, that is what the game has to know
+    if (tried.http)
     {
-        std::string target = result.lane.empty() ? key : result.lane;
+        refused.result = failed("network_error");
+    }
 
-        if (!result.browser.empty())
+    if (tried.opened)
+    {
+        return refused.result;
+    }
+
+    if (!result.browser.empty())
+    {
+        std::lock_guard lock(lanes_mutex_);
+
+        lanes_[refused.lane].browser = result.browser;
+    }
+
+    if (refusal)
+    {
+        *refusal = std::move(refused);
+        return refusal->result;
+    }
+
+    // Inside a task there is nothing to come back to, it waits here
+    {
+        std::unique_lock lock(jobs_mutex_);
+
+        if (want({refused.lane, refused.protocol, refused.road, false}))
         {
-            std::lock_guard lock(lanes_mutex_);
-
-            lanes_[target].browser = result.browser;
-        }
-
-        auto opened = open_lane(pool, target, result.protocol);
-
-        if (opened && (opened->protocol() == result.protocol || std::ranges::find(result.browser, opened->protocol()) != result.browser.end()))
-        {
-            return send(pool, target, method, params, token, true);
+            hand_over();
+            opened_.wait_until(lock, until, [&] { return stopping_ || std::ranges::find(wishes_, refused.lane, &Wish::lane) == wishes_.end(); });
         }
     }
 
-    return result;
+    if (!takes(refused) || left_of(until) < std::min(kLeastCallMs, timeout_ms() / 4))
+    {
+        return refused.result;
+    }
+
+    tried.opened = true;
+    return send(pool, refused.lane, method, params, token, until, tried);
 }
 
 Result Client::over_http(http::Pool &pool, const std::string &method, const json &params, const std::string &token)
@@ -989,10 +1379,10 @@ void Client::rest(double seconds, const net::Stop *stop)
 }
 
 // The reply on a road is the same answer as over HTTP, with the wishes of the module inside it
-Result Client::over_road(Road &road, const std::string &method, const json &params, const std::string &token)
+Result Client::over_road(Road &road, const std::string &method, const json &params, const std::string &token, int wait_ms)
 {
     std::string error;
-    auto reply = road.call(method, params, token, error);
+    auto reply = road.call(method, params, token, error, wait_ms);
 
     if (!reply)
     {
@@ -1085,6 +1475,27 @@ void Client::drop(const std::string &key, const std::shared_ptr<Road> &road)
     }
 }
 
+// Wait while another thread opens the road of a module
+void Client::settle(const std::string &key)
+{
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms());
+
+    while (!stop_.passed() && std::chrono::steady_clock::now() < deadline)
+    {
+        {
+            std::lock_guard lock(lanes_mutex_);
+            auto lane = lanes_.find(key);
+
+            if (lane == lanes_.end() || !lane->second.opening)
+            {
+                return;
+            }
+        }
+
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+}
+
 // No new call takes this road, the ones on it still get their answers: whoever holds it last closes it, at once when nobody does
 void Client::retire(std::shared_ptr<Road> road)
 {
@@ -1095,6 +1506,27 @@ void Client::retire(std::shared_ptr<Road> road)
         std::erase_if(retired_, [](const auto &retired) { return retired.expired(); });
         retired_.push_back(road);
     }
+}
+
+// The first answer on a road that just opened. The client that ends ends this wait too, like it ends the roads in use
+bool Client::answered(const std::shared_ptr<Road> &road, int wait_ms)
+{
+    {
+        std::lock_guard lock(lanes_mutex_);
+
+        if (stopping_)
+        {
+            return false;
+        }
+
+        retired_.push_back(road);
+    }
+
+    bool heard = road->answers(wait_ms);
+    std::lock_guard lock(lanes_mutex_);
+
+    std::erase_if(retired_, [&road](const auto &waiting) { return waiting.lock() == road; });
+    return heard;
 }
 
 // The road of the realtime module ended by itself, one that another took over from says nothing about the one in use
@@ -1114,11 +1546,14 @@ void Client::road_lost(const Road *road)
 }
 
 // A key over TLS for a TCP or UDP link, then the link itself to the same host
+// answer_ms says how long its first answer may take, 0 when the server gave no answer here either and -1 when it said no or this client can't speak it
 // With ML-KEM the public key of a fresh pair goes along, a server that wants one the client didn't know about says which, once
-std::shared_ptr<ansekai::link::Link> Client::open_link(http::Pool &pool, const http::Url &url, const std::string &path, json body, bool udp, std::string &exchange, std::string &error)
+std::shared_ptr<ansekai::link::Link> Client::open_link(http::Pool &pool, const http::Url &url, const std::string &path, json body, bool udp, std::string &exchange, std::string &error, int &answer_ms)
 {
     std::optional<kem::Pair> pair;
     json answer;
+
+    answer_ms = -1;
 
     for (int attempt = 0; attempt < 2; attempt++)
     {
@@ -1137,7 +1572,10 @@ std::shared_ptr<ansekai::link::Link> Client::open_link(http::Pool &pool, const h
 
         request.twice = true; // A session nobody uses is forgotten
 
+        auto began = std::chrono::steady_clock::now();
         auto response = pool.send(url, request, error);
+
+        answer_ms = !response || response->status >= 500 ? 0 : response->status >= 400 ? -1 : first_wait(began, timeout_ms());
 
         answer = response ? read_json(response->body) : json();
 
@@ -1168,6 +1606,7 @@ std::shared_ptr<ansekai::link::Link> Client::open_link(http::Pool &pool, const h
         if (!derived)
         {
             error = "key_exchange_failed";
+            answer_ms = -1;
             return nullptr;
         }
 
@@ -1178,6 +1617,7 @@ std::shared_ptr<ansekai::link::Link> Client::open_link(http::Pool &pool, const h
 
     if (!session)
     {
+        answer_ms = -1;
         return nullptr;
     }
 
@@ -1186,7 +1626,7 @@ std::shared_ptr<ansekai::link::Link> Client::open_link(http::Pool &pool, const h
     return link->open(url.host, error) ? link : nullptr;
 }
 
-// Where a server takes WebTransport, asked once for each server
+// Where a server takes WebTransport, 0 for one that has none. Asked until it said so once
 int Client::webtransport_port(http::Pool &pool, const http::Url &url)
 {
     {
@@ -1201,7 +1641,7 @@ int Client::webtransport_port(http::Pool &pool, const http::Url &url)
     std::string error;
     auto response = pool.send(url, http::Request{"GET", "/api/link/webtransport", {{"X-Ansekai-Key", options_.game_key}, {"X-Ansekai-SDK", sdk_name()}}, ""}, error);
 
-    if (!response)
+    if (!response || response->status != 200)
     {
         return 0;
     }
@@ -1213,28 +1653,190 @@ int Client::webtransport_port(http::Pool &pool, const http::Url &url)
     return port;
 }
 
-// A session over QUIC, a network that lets none through moves this client to the WebSocket for good like a browser without WebTransport
-std::shared_ptr<ansekai::wt::Transport> Client::open_webtransport(const http::Url &url, int port, const std::string &target)
+// Until when something that fails now rests, what stands in works meanwhile
+std::chrono::steady_clock::time_point Client::rested(int times) const
 {
-    auto transport = std::make_shared<wt::Transport>(tls_, timeout_ms(), &stop_);
-    std::string error;
-
-    if (transport->open(url.host, port, target, error))
-    {
-        return transport;
-    }
-
-    if (error == "timeout" || error == "network_error")
-    {
-        webtransport_blocked_ = true;
-    }
-
-    return nullptr;
+    return std::chrono::steady_clock::now() + std::chrono::milliseconds(options_.rest_ms) * times;
 }
 
-// Open the road a module asks for at the home of the game: TCP or UDP with a key over TLS, a WebSocket otherwise or when those fail
-std::shared_ptr<ansekai::Road> Client::open_lane(http::Pool &pool, const std::string &key, const std::string &protocol)
+// Does a connection rest for a module: it failed lately, on this network or under a call of the module. With lanes_mutex_ held
+bool Client::resting(const std::string &key, const std::string &mode)
 {
+    auto rests = [&mode](const auto &failed) {
+        auto found = failed.find(mode);
+
+        return found != failed.end() && std::chrono::steady_clock::now() < found->second;
+    };
+
+    return rests(failed_) || rests(lanes_[key].failed);
+}
+
+// A call had its whole time on a road and nothing at all was heard there. The next road like it may open and fall silent again, so that kind rests for the module
+// and no more calls than one a while get lost on it. One that was quiet for long before the call was forgotten, like after a sleep of the device, a new one is fine
+// A network that lets a few packets through and then none does it every time, so the rest gets twice as long until one worked for long
+void Client::waited_in_vain(const std::string &key, Road &road, const Result &result)
+{
+    if (result.error != "timeout" || !road.silent() || road.quiet() >= kRested + std::chrono::milliseconds(timeout_ms()) || !road.count_silence())
+    {
+        return;
+    }
+
+    std::lock_guard lock(lanes_mutex_);
+    auto &lane = lanes_[key];
+    int &silences = lane.silences[road.protocol()];
+
+    silences = road.worked() >= std::chrono::milliseconds(options_.rest_ms) * kWorkedRests ? 1 : std::min(silences + 1, 5);
+    lane.failed[road.protocol()] = rested(std::min(1 << (silences - 1), kMostRests));
+}
+
+// What can carry a module that asks for a protocol, in the order it is tried. With lanes_mutex_ held
+// What stands in when TCP or UDP can't open is what the module named for browsers, in its order: a module that only takes those still lets them in
+// WebTransport has the WebSocket behind it, and a server that named nothing gets the WebSocket every module has
+std::vector<std::string> Client::ways_of(const std::string &key, const std::string &protocol)
+{
+    std::vector<std::string> ways = {protocol};
+    const auto &named = lanes_[key].browser;
+
+    if ((protocol == "tcp" || protocol == "udp") && !named.empty())
+    {
+        ways.insert(ways.end(), named.begin(), named.end());
+    }
+    else if (protocol != "websocket")
+    {
+        ways.emplace_back("websocket");
+    }
+
+    return ways;
+}
+
+// The name a connection to a server rests under: what the home doesn't let through is blocked everywhere, a room on another server may have a port of its own that is
+std::string Client::way_to(const std::string &mode, const http::Url &server)
+{
+    std::lock_guard lock(state_);
+
+    return server.host == home_.host ? mode : mode + " " + server.host;
+}
+
+// Open one connection for a module, there once the server answered on it: a network that swallows its packets, or a proxy that opens it, would swallow the call too
+// there says that the server answered a moment ago
+std::shared_ptr<ansekai::Road> Client::open_way(http::Pool &pool, const http::Url &url, const std::string &key, const std::string &mode, bool there, Failure &failure)
+{
+    bool live = key == "realtime";
+    std::string error;
+
+    if (mode == "tcp" || mode == "udp")
+    {
+        std::string exchange;
+
+        {
+            std::lock_guard lock(lanes_mutex_);
+
+            exchange = lanes_[key].exchange;
+        }
+
+        int wait = 0;
+        auto link = open_link(pool, url, "/api/link/session", {{"module", key}}, mode == "udp", exchange, error, wait);
+
+        {
+            std::lock_guard lock(lanes_mutex_);
+
+            lanes_[key].exchange = exchange;
+        }
+
+        // The key came over HTTP, only what happens after it is about the link
+        failure = wait == 0 ? Failure::Away : wait < 0 ? Failure::Module : Failure::Network;
+
+        if (!link)
+        {
+            return nullptr;
+        }
+
+        link->listen(
+            [this, live](const std::string &body) {
+                if (live && !body.empty() && static_cast<unsigned char>(body[0]) < 0x80)
+                {
+                    realtime_->push(body);
+                }
+            },
+            [this, live, self = link.get()] {
+                if (live)
+                {
+                    road_lost(self);
+                }
+            });
+
+        return answered(link, wait) ? link : nullptr;
+    }
+
+    auto began = std::chrono::steady_clock::now();
+    auto push = [this, live](const std::string &text) {
+        if (live)
+        {
+            realtime_->push(text);
+        }
+    };
+
+    // The key of the game goes in the address, a browser can add no header to these
+    std::string query = "?key=" + encode(options_.game_key) + "&module=" + encode(key);
+
+    if (mode == "webtransport")
+    {
+        // It needs TLS
+        int port = url.secure ? webtransport_port(pool, url) : 0;
+        auto transport = std::make_shared<wt::Transport>(tls_, timeout_ms(), &stop_);
+
+        began = std::chrono::steady_clock::now();
+        failure = Failure::Module;
+
+        if (port <= 0)
+        {
+            return nullptr;
+        }
+
+        if (!transport->open(url.host, port, "/api/webtransport" + query, error))
+        {
+            failure = !unheard(error) ? Failure::Module : there ? Failure::Network : Failure::Away;
+            return nullptr;
+        }
+
+        failure = Failure::Network;
+        transport->listen(push, [this, live, self = transport.get()] {
+            if (live)
+            {
+                road_lost(self);
+            }
+        });
+
+        return answered(transport, first_wait(began, timeout_ms())) ? transport : nullptr;
+    }
+
+    auto socket = std::make_shared<ws::Socket>(tls_, timeout_ms(), &stop_);
+
+    if (!socket->open(url, "/api/socket" + query, error))
+    {
+        failure = !unheard(error) ? Failure::Module : there ? Failure::Network : Failure::Away;
+        return nullptr;
+    }
+
+    failure = Failure::Network;
+    socket->listen(push, [this, live, self = socket.get()] {
+        if (live)
+        {
+            road_lost(self);
+        }
+    });
+
+    return answered(socket, first_wait(began, timeout_ms())) ? socket : nullptr;
+}
+
+// Open the road a module asks for at the home of the game, or what stands in for it: TCP or UDP with a key over TLS, WebTransport, a WebSocket
+// What failed lately goes last, it is asked again only when nothing else opens. A connection the module refused isn't taken for it
+// there says that the server answered a moment ago
+std::shared_ptr<ansekai::Road> Client::open_lane(http::Pool &pool, const std::string &key, const std::string &protocol, const std::string &refused, bool there)
+{
+    std::shared_ptr<Road> standing; // What the calls use meanwhile, it stays when nothing better opens
+    std::vector<std::string> ways;
+
     {
         std::lock_guard lock(lanes_mutex_);
         auto &lane = lanes_[key];
@@ -1244,11 +1846,16 @@ std::shared_ptr<ansekai::Road> Client::open_lane(http::Pool &pool, const std::st
             return nullptr;
         }
 
-        if (lane.road && lane.road->alive() && lane.road->protocol() == protocol)
+        standing = lane.road && lane.road->alive() && !lane.road->stale() ? lane.road : nullptr;
+
+        if (standing && standing->protocol() == protocol)
         {
-            return lane.road;
+            return standing;
         }
 
+        ways = ways_of(key, protocol);
+        std::erase(ways, refused);
+        std::ranges::stable_partition(ways, [&](const std::string &mode) { return !resting(key, mode); });
         lane.opening = true;
     }
 
@@ -1269,127 +1876,41 @@ std::shared_ptr<ansekai::Road> Client::open_lane(http::Pool &pool, const std::st
         url = home_;
     }
 
-    bool live = key == "realtime";
     std::shared_ptr<Road> road;
-    std::string error;
 
-    if (protocol == "tcp" || protocol == "udp")
+    for (const std::string &mode : ways)
     {
-        std::string exchange;
-
+        // The road that stands in already goes on
+        if (standing && standing->protocol() == mode)
         {
-            std::lock_guard lock(lanes_mutex_);
-
-            exchange = lanes_[key].exchange;
+            return standing;
         }
 
-        auto link = open_link(pool, url, "/api/link/session", {{"module", key}}, protocol == "udp", exchange, error);
+        Failure failure = Failure::Away;
 
-        {
-            std::lock_guard lock(lanes_mutex_);
+        road = open_way(pool, url, key, mode, there, failure);
 
-            lanes_[key].exchange = exchange;
-
-            if (!link)
-            {
-                lanes_[key].link_failed = std::chrono::steady_clock::now();
-            }
-        }
-
-        if (link)
-        {
-            link->listen(
-                [this, live](const std::string &body) {
-                    if (live && !body.empty() && static_cast<unsigned char>(body[0]) < 0x80)
-                    {
-                        realtime_->push(body);
-                    }
-                },
-                [this, live, self = link.get()] {
-                    if (live)
-                    {
-                        road_lost(self);
-                    }
-                });
-            road = link;
-        }
-    }
-
-    // What stands in when TCP or UDP can't open is what the module named for browsers, in its order: a module that only takes those still lets them in
-    // WebTransport has the WebSocket behind it, and a server that named nothing gets the WebSocket every module has
-    std::vector<std::string> fallbacks = {"websocket"};
-
-    if (protocol == "webtransport")
-    {
-        fallbacks = {"webtransport", "websocket"};
-    }
-    else if (protocol == "tcp" || protocol == "udp")
-    {
-        std::lock_guard lock(lanes_mutex_);
-
-        if (!lanes_[key].browser.empty())
-        {
-            fallbacks = lanes_[key].browser;
-        }
-    }
-
-    for (const std::string &mode : fallbacks)
-    {
-        if (road)
+        if (road || stop_.passed())
         {
             break;
         }
 
-        // WebTransport needs TLS, the key of the game goes in the address like on the WebSocket
-        if (mode != "webtransport" || !url.secure || webtransport_blocked_)
+        std::lock_guard lock(lanes_mutex_);
+
+        // What the network swallows it swallows for every module, what the server refused to this one the others may have
+        if (failure == Failure::Network)
         {
-            continue;
+            failed_[mode] = rested();
         }
-
-        int port = webtransport_port(pool, url);
-        auto transport = port > 0 ? open_webtransport(url, port, "/api/webtransport?key=" + encode(options_.game_key) + "&module=" + encode(key)) : nullptr;
-
-        if (transport)
+        else if (failure == Failure::Module || there)
         {
-            transport->listen(
-                [this, live](const std::string &text) {
-                    if (live)
-                    {
-                        realtime_->push(text);
-                    }
-                },
-                [this, live, self = transport.get()] {
-                    if (live)
-                    {
-                        road_lost(self);
-                    }
-                });
-            road = transport;
+            lanes_[key].failed[mode] = rested();
         }
     }
 
-    // A network that blocks UDP, a cipher this client can't speak or a server without TLS: the WebSocket, when the module takes it
-    if (!road && std::ranges::find(fallbacks, "websocket") != fallbacks.end())
+    if (!road)
     {
-        auto socket = std::make_shared<ws::Socket>(tls_, timeout_ms(), &stop_);
-
-        if (socket->open(url, "/api/socket?key=" + encode(options_.game_key) + "&module=" + encode(key), error))
-        {
-            socket->listen(
-                [this, live](const std::string &text) {
-                    if (live)
-                    {
-                        realtime_->push(text);
-                    }
-                },
-                [this, live, self = socket.get()] {
-                    if (live)
-                    {
-                        road_lost(self);
-                    }
-                });
-            road = socket;
-        }
+        return nullptr;
     }
 
     std::shared_ptr<Road> old;
@@ -1397,10 +1918,9 @@ std::shared_ptr<ansekai::Road> Client::open_lane(http::Pool &pool, const std::st
     {
         std::lock_guard lock(lanes_mutex_);
 
-        if (road)
-        {
-            old = std::exchange(lanes_[key].road, road);
-        }
+        old = std::exchange(lanes_[key].road, road);
+        failed_.erase(road->protocol());
+        lanes_[key].failed.erase(road->protocol());
     }
 
     if (old)
@@ -1408,7 +1928,7 @@ std::shared_ptr<ansekai::Road> Client::open_lane(http::Pool &pool, const std::st
         retire(std::move(old));
 
         // The server sends the changes to the old road, it is told every path again
-        if (live)
+        if (key == "realtime")
         {
             realtime_->moved();
         }
@@ -1432,30 +1952,35 @@ void Client::follow(const std::string &key, const std::string &protocol, const s
         lanes_[key].browser = browser;
     }
 
-    // Where QUIC never got through the WebSocket stands in for WebTransport, like it does in a browser that lacks it
-    std::string reachable = protocol == "webtransport" && webtransport_blocked_ ? "websocket" : protocol;
     std::shared_ptr<Road> closing;
 
     {
         std::lock_guard lock(lanes_mutex_);
         auto &lane = lanes_[key];
-        bool there = lane.road && lane.road->alive() && lane.road->protocol() == reachable;
+        std::string here = lane.road && lane.road->alive() ? lane.road->protocol() : "http";
 
-        // A TCP or UDP that just failed isn't tried on every call, a network that blocks it would make each one wait for the timeout
-        bool resting = (reachable == "tcp" || reachable == "udp") && lane.road && lane.road->alive() &&
-                       std::chrono::steady_clock::now() - lane.link_failed < kLinkRetry;
+        lane.wanted = protocol;
 
-        there = there || resting;
-
-        lane.wanted = reachable;
-
-        if (reachable != "http" && !there && !lane.opening)
+        // What failed lately isn't tried after every call: the road that stands in stays, and HTTP where all of them rest
+        if (protocol != "http" && !lane.opening)
         {
-            move = key;
+            for (const std::string &mode : ways_of(key, protocol))
+            {
+                if (mode == here)
+                {
+                    break;
+                }
+
+                if (!resting(key, mode))
+                {
+                    move = key;
+                    break;
+                }
+            }
         }
 
         // HTTP can't hear changes, a road that hears keeps what it has
-        if (reachable == "http" && lane.road && !lane.held)
+        if (protocol == "http" && lane.road && !lane.held)
         {
             closing = std::move(lane.road);
         }
@@ -1825,7 +2350,7 @@ uint64_t Client::upload(std::shared_ptr<http::Source> source, json options, Done
 
             Result result = exchange(pool, std::move(request), token);
 
-            hint(pool, "storage", result);
+            hint("storage", result);
             return result;
         },
         std::move(done));
@@ -1858,7 +2383,7 @@ uint64_t Client::download(const std::string &id, uint64_t offset, uint64_t lengt
             {
                 // The etag of the file now, on the road storage takes like every call of it
                 json params = {{"id", id}};
-                Result info = send(pool, lane_key("storage.info", params), "storage.info", params, token());
+                Result info = send(pool, lane_key("storage.info", params), "storage.info", params, token(), std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms()), Tried{});
                 json answer = read_json(info.body);
 
                 if (!info.error.empty() || !field_of(answer, "file").is_object())
@@ -1968,7 +2493,7 @@ uint64_t Client::download(const std::string &id, uint64_t offset, uint64_t lengt
                 if (!taken)
                 {
                     result = exchange(pool, std::move(request), token());
-                    hint(pool, "storage", result);
+                    hint("storage", result);
                 }
             }
 
@@ -2025,11 +2550,15 @@ Result Client::over_road(http::Pool &pool, const json &head, http::Source *body,
 {
     auto lane = road_of("storage");
     std::string road;
+    bool quic = false;    // May a session of WebTransport be opened for it
+    bool sockets = false; // And a WebSocket
 
     {
         std::lock_guard lock(lanes_mutex_);
 
-        road = file_road_;
+        road = files_muted_ && std::chrono::steady_clock::now() < *files_muted_ ? "http" : file_road_;
+        quic = !resting("storage", "webtransport");
+        sockets = !resting("storage", "websocket");
     }
 
     if (road.empty())
@@ -2048,14 +2577,26 @@ Result Client::over_road(http::Pool &pool, const json &head, http::Source *body,
     FileMove move{head.dump(), body, request.sink, request.progress, request.stop};
     std::vector<std::function<std::optional<json>(std::string &)>> tries;
 
+    // A session that was quiet for long may be gone without a word, a file isn't given to one that doesn't answer
+    auto on_session = [&](const std::shared_ptr<Road> &session, std::string &error) -> std::optional<json> {
+        if (session->quiet() > kRested && !session->answers(std::min(timeout_ms(), kAnswerMs)))
+        {
+            session->shutdown();
+            error = "network_error";
+            return std::nullopt;
+        }
+
+        return session->file(move, error);
+    };
+
     // WebTransport takes a stream of the session of storage, or a session of its own when storage is on another connection
     if (road == "webtransport" && url.secure)
     {
         if (lane && lane->protocol() == "webtransport")
         {
-            tries.emplace_back([&](std::string &error) { return lane->file(move, error); });
+            tries.emplace_back([&](std::string &error) { return on_session(lane, error); });
         }
-        else if (!webtransport_blocked_)
+        else if (quic)
         {
             tries.emplace_back([&](std::string &error) -> std::optional<json> {
                 auto session = file_session(pool);
@@ -2066,12 +2607,12 @@ Result Client::over_road(http::Pool &pool, const json &head, http::Source *body,
                     return std::nullopt;
                 }
 
-                return session->file(move, error);
+                return on_session(session, error);
             });
         }
     }
 
-    if (road == "webtransport" || road == "websocket")
+    if ((road == "webtransport" || road == "websocket") && sockets)
     {
         tries.emplace_back([&](std::string &error) { return ws::Socket::send_file(tls_, timeout_ms(), url, move, error); });
     }
@@ -2081,12 +2622,27 @@ Result Client::over_road(http::Pool &pool, const json &head, http::Source *body,
     for (auto &attempt : tries)
     {
         std::string error;
+        auto began = std::chrono::steady_clock::now();
         auto reply = attempt(error);
 
         // A road that broke gives the file to the next one from its first byte, what the game stopped or couldn't read stays stopped
         // An upload that left whole may be a file already, a second one would make another
         if (!reply)
         {
+            // A WebSocket nobody answered on rests like the ones of the modules, and what fell silent under a file gets no other one for a while
+            if (error == "no_answer")
+            {
+                std::lock_guard lock(lanes_mutex_);
+
+                failed_["websocket"] = rested();
+            }
+            else if (error == "timeout" || (error == "network_error" && std::chrono::steady_clock::now() - began >= std::chrono::milliseconds(timeout_ms())))
+            {
+                std::lock_guard lock(lanes_mutex_);
+
+                files_muted_ = rested();
+            }
+
             if (error == "aborted" || error == "read_failed" || error == "write_failed" || (body && (error == "connection_lost" || error == "timeout")))
             {
                 taken = true;
@@ -2134,14 +2690,24 @@ std::shared_ptr<ansekai::Road> Client::file_session(http::Pool &pool)
     }
 
     int port = webtransport_port(pool, url);
-    auto transport = port > 0 ? open_webtransport(url, port, "/api/webtransport?key=" + encode(options_.game_key) + "&module=storage") : nullptr;
+    auto began = std::chrono::steady_clock::now();
+    auto transport = std::make_shared<wt::Transport>(tls_, timeout_ms(), &stop_);
+    std::string error;
+    bool open = port > 0 && transport->open(url.host, port, "/api/webtransport?key=" + encode(options_.game_key) + "&module=storage", error);
 
-    if (!transport)
+    if (open)
     {
-        return nullptr;
+        transport->listen([](const std::string &) {}, [] {});
     }
 
-    transport->listen([](const std::string &) {}, [] {});
+    // An upload that a network swallows may be a file already and can't go another way, so the server is heard first
+    if (!open || !answered(transport, first_wait(began, timeout_ms())))
+    {
+        std::lock_guard lock(lanes_mutex_);
+
+        (open || unheard(error) ? failed_ : lanes_["storage"].failed)["webtransport"] = rested();
+        return nullptr;
+    }
 
     std::shared_ptr<Road> old;
 
@@ -2167,7 +2733,7 @@ void Client::heard_files(const Result &result)
 }
 
 // The bytes went over HTTP, the answer still says where the module wants them, the next file goes there
-void Client::hint(http::Pool &pool, const std::string &key, const Result &result)
+void Client::hint(const std::string &key, const Result &result)
 {
     std::string move;
 
@@ -2185,7 +2751,7 @@ void Client::hint(http::Pool &pool, const std::string &key, const Result &result
             wanted = lanes_[move].wanted;
         }
 
-        open_lane(pool, move, wanted);
+        wish(move, wanted);
     }
 }
 
@@ -2221,11 +2787,17 @@ void Client::cancel(uint64_t request)
     {
         std::lock_guard lock(jobs_mutex_);
         auto queued = std::ranges::find_if(jobs_, [request](const Job &job) { return job.id == request; });
+        auto parked = std::ranges::find_if(parked_, [request](const Parked &parked) { return parked.job.id == request; });
 
         if (queued != jobs_.end())
         {
             waiting = std::move(*queued);
             jobs_.erase(queued);
+        }
+        else if (parked != parked_.end())
+        {
+            waiting = std::move(parked->job);
+            parked_.erase(parked);
         }
         else if (active_.contains(request))
         {
@@ -2595,57 +3167,80 @@ uint64_t Client::join(const std::string &room_id, bool binary, RoomListener list
                 return false;
             };
 
-            // A template that asks for TCP or UDP gets it with any key exchange and cipher of the server
-            if ((mode == "tcp" || mode == "udp") && kem::supported(exchange) && link::supported(text_of(connection, "encryption")))
-            {
-                auto link = open_link(pool, target, "/api/rooms/link", {{"ticket", text_of(entry, "ticket")}}, mode == "udp", exchange, error);
+            // A template that asks for TCP or UDP gets it with any key exchange and cipher of the server, WebTransport carries the binary format
+            // Every room has a WebSocket, it stands in where the network blocks the others. What it blocked lately goes behind the WebSocket
+            bool link = (mode == "tcp" || mode == "udp") && kem::supported(exchange) && link::supported(text_of(connection, "encryption"));
+            bool quic = mode == "webtransport" && binary && target.secure && port_of(field_of(entry, "webtransport"), "port") > 0;
+            std::string way = way_to(mode, target);
+            std::vector<std::string> ways = {"websocket"};
 
-                if (link && attempt([&](Room &trying) { return trying.attach(link, info, error); }))
+            if (link || quic)
+            {
+                std::lock_guard lock(lanes_mutex_);
+                bool rests = std::ranges::any_of(std::vector<std::string>{mode, way}, [this](const std::string &name) { return failed_.contains(name) && std::chrono::steady_clock::now() < failed_[name]; });
+
+                ways.insert(rests ? ways.end() : ways.begin(), mode);
+            }
+
+            for (std::size_t turn = 0; turn < ways.size(); turn++)
+            {
+                // A ticket opens one connection, the next one takes a new one
+                if (turn > 0)
+                {
+                    Result again = rooms_call(pool, "join", {{"room", room_id}});
+
+                    entry = read_json(again.body);
+
+                    if (!again.error.empty() || !entry.is_object())
+                    {
+                        return failed(again.error.empty() ? "server_error" : again.error);
+                    }
+                }
+
+                std::string ticket = text_of(entry, "ticket");
+                bool joined = false;
+                bool opened = false;
+
+                error.clear();
+
+                if (ways[turn] == "websocket")
+                {
+                    auto socket = std::make_shared<ws::Socket>(tls_, timeout_ms(), &stop_);
+
+                    joined = socket->open(target, "/api/socket?ticket=" + encode(ticket), error) && attempt([&](Room &trying) { return trying.attach(socket, info, error); });
+                }
+                else if (link)
+                {
+                    int wait = 0;
+                    auto road = open_link(pool, target, "/api/rooms/link", {{"ticket", ticket}}, mode == "udp", exchange, error, wait);
+
+                    opened = wait > 0;
+                    joined = road && attempt([&](Room &trying) { return trying.attach(road, info, error); });
+                }
+                else
+                {
+                    auto session = std::make_shared<wt::Transport>(tls_, timeout_ms(), &stop_);
+
+                    opened = true;
+                    joined = session->open(target.host, port_of(field_of(entry, "webtransport"), "port"), "/api/rooms/webtransport?ticket=" + encode(ticket), error) &&
+                             attempt([&](Room &trying) { return trying.attach(session, info, error); });
+                }
+
+                if (joined)
                 {
                     return Result{};
                 }
 
-                // A network that blocks it falls back to the WebSocket every room has, with a new ticket
-                Result again = rooms_call(pool, "join", {{"room", room_id}});
-
-                entry = read_json(again.body);
-
-                if (!again.error.empty() || !entry.is_object())
+                // Nobody was heard on it: the next room doesn't pay for finding that out again
+                if (opened && unheard(error) && !stop_.passed())
                 {
-                    return failed(again.error.empty() ? "server_error" : again.error);
+                    std::lock_guard lock(lanes_mutex_);
+
+                    failed_[way] = rested();
                 }
             }
 
-            int port = port_of(field_of(entry, "webtransport"), "port");
-
-            // WebTransport carries the binary format, its port comes with the join
-            if (mode == "webtransport" && binary && target.secure && !webtransport_blocked_ && port > 0)
-            {
-                auto transport = open_webtransport(target, port, "/api/rooms/webtransport?ticket=" + encode(text_of(entry, "ticket")));
-
-                if (transport && attempt([&](Room &trying) { return trying.attach(transport, info, error); }))
-                {
-                    return Result{};
-                }
-
-                Result again = rooms_call(pool, "join", {{"room", room_id}});
-
-                entry = read_json(again.body);
-
-                if (!again.error.empty() || !entry.is_object())
-                {
-                    return failed(again.error.empty() ? "server_error" : again.error);
-                }
-            }
-
-            auto socket = std::make_shared<ws::Socket>(tls_, timeout_ms(), &stop_);
-
-            if (!socket->open(target, "/api/socket?ticket=" + encode(text_of(entry, "ticket")), error) || !room->attach(socket, info, error))
-            {
-                return failed(error.empty() ? "network_error" : error);
-            }
-
-            return Result{};
+            return failed(error.empty() ? "network_error" : error);
         },
         [this, handle, listener](const Result &result) {
             // However the join went wrong the game hears it as an event of the room, unless it let the room go

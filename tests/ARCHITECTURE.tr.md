@@ -72,7 +72,7 @@ Build akışı: configure sabitlenmiş arşivleri indirir, nghttp3'ü yamalar, n
 ## Güvenlik sınırları
 
 - Güvendikleri: işaret edildiği sunucu; `ca pem` verilmezse gömülü CA kökleri; `insecure_tls` sadece yerel test sunucusu için.
-- Kontrol ettikleri: sertifika hataları (`smoke.c untrusted` `certificate_error` bekler); adresler, boyutlar, yeniden gönderilen paketler ve yanlış biçimli cevaplar (`wire.cpp`, `http.cpp`, `roads.cpp`, `client.cpp`); bir yazmanın bir kez gittiği ve client'ın zamanında bittiği (`calls.cpp`); sahte Self packet'ler reddedilir (`siv.cpp`); oyuncunun token'ını tutan oturum dosyası sadece sahibine açıktır ve asla bir bağın üzerinden yazılmaz (`storage.cpp`); anahtar değişimi grubu (`tls_group.cpp`, örneğin `X25519MLKEM768`); sunucu tarafı hile önleme düzeltmesi (`sync.c`).
+- Kontrol ettikleri: sertifika hataları (`smoke.c untrusted` `certificate_error` bekler); adresler, boyutlar, yeniden gönderilen paketler ve yanlış biçimli cevaplar (`wire.cpp`, `http.cpp`, `roads.cpp`, `client.cpp`); bir yazmanın bir kez gittiği ve client'ın zamanında bittiği, bir bağlantıyı yutan ağlarda da (`calls.cpp`); çağrısına gitmediği söylendikten sonra bir yoldan hiçbir şeyin çıkmadığı (`roads.cpp`); sahte Self packet'ler reddedilir (`siv.cpp`); oyuncunun token'ını tutan oturum dosyası sadece sahibine açıktır ve asla bir bağın üzerinden yazılmaz (`storage.cpp`); anahtar değişimi grubu (`tls_group.cpp`, örneğin `X25519MLKEM768`); sunucu tarafı hile önleme düzeltmesi (`sync.c`).
 - Örnekler JSON'u `snprintf` ile kurar, `strstr` ile okur: sadece test için, oyunlar için örnek desen değil.
 
 ## Performans sınırları

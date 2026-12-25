@@ -69,12 +69,12 @@ What a listener hears. Fields: `subscription` (the id returned by `subscribe`), 
 `std::function<void(const Change &)>`. The function a game gives to `subscribe`.
 
 #### `class Realtime`
-The Realtime Database as a game hears it, on a connection of its own. Not copyable. Members worth knowing: `thread_` (the worker), `mutex_` and `wake_` (lock and wake-up signal), `listeners_` (id to a `Heard`: its path, its listener and `seen`, the newest `Seen` revision it heard of every path, because a change can arrive twice and another listener on the same path starts with what is there now), `known_` (for each watched path the revision up to which nothing of it is missing), `fresh_` (paths the server does not yet send us), `forgotten_` (paths nobody hears now), `connected_`, `refresh_`, `next_ping_`, `retry_at_`, `retry_ms_`, `next_id_`.
+The Realtime Database as a game hears it, on a connection of its own. Not copyable. Members worth knowing: `thread_` (the worker), `mutex_` and `wake_` (lock and wake-up signal), `listeners_` (id to a `Heard`: its path, its listener and `seen`, the newest `Seen` revision it heard of every path, because a change can arrive twice and another listener on the same path starts with what is there now), `known_` (for each watched path the revision up to which nothing of it is missing), `fresh_` (paths the server does not yet send us), `forgotten_` (paths nobody hears now), `connected_`, `refresh_`, `next_ping_`, `retry_at_`, `retry_ms_`, `worked_` (when the first path of this connection was heard), `next_id_`.
 Public methods are described under `realtime.cpp` below.
 
 ### `src/realtime.cpp` — the worker thread of Realtime
 
-Constants at the top: `kPing` (20 s), `kUdpPing` (5 s), `kFirstRetryMs` (1000), `kLastRetryMs` (30000). UDP pings faster because a lost change on UDP has no other way to show up, and a router forgets a quiet UDP road.
+Constants at the top: `kPing` (20 s), `kUdpPing` (5 s), `kFirstRetryMs` (1000), `kLastRetryMs` (30000), `kSteady` (10 s). UDP pings faster because a lost change on UDP has no other way to show up, and a router forgets a quiet UDP road.
 
 #### `covers(watched, path)` (private helper)
 True when `path` is exactly the watched path or lives under it (the next character after the watched text must be `/`). The empty watched path covers everything. Example: watched `lobby` covers `lobby/a` but not `lobbyx`.
@@ -110,7 +110,7 @@ Called by `Client` when the socket ended. If connected, marks not connected and 
 #### `Realtime::signed_in_changed()`
 Called by `Client` after sign in/out (what the player may hear changed). Sets `refresh_` so every path is told to the server again. `ping` also calls it when the server says `reset`.
 #### `Realtime::moved()`
-Called by `Client` when another road took over from the one the server sent the changes to. It asks for every path again on the new one, like `signed_in_changed`.
+Called by `Client` when another road took over from the one the server sent the changes to. It asks for every path again on the new one, like `signed_in_changed`, and sets the next ping by what that one is: UDP needs one after 5 seconds, not after the 20 of a WebSocket.
 
 #### `Realtime::loop()` (thread body) and `Realtime::round(pool)`
 `loop` makes its own `http::Pool` and runs `round` until it returns false (the client stops). An exception in a round, like an answer of the wrong shape, counts as `failed()`: the next round connects again. A round: under the lock it waits until something to do (stop, forgotten paths, fresh paths or refresh when connected, or retry time when not connected). Then decides:
@@ -120,10 +120,10 @@ Called by `Client` when another road took over from the one the server sent the 
 Then, outside the lock (it never holds its lock while calling the network): release, connect, send `realtime.unsubscribe` for forgotten paths, `watch` for fresh paths, `ping` if due. Any silent failure calls `failed()`.
 
 #### `Realtime::connect(pool)`
-Sends `realtime.ping`. If silent, returns false. Otherwise sets `connected_`, resets the retry delay, sets the next ping (5 s for UDP, 20 s else, from `client_.protocol_of("realtime")`) and puts every listener path in `fresh_` so everything is told to the server again. Changes made while away show up as changes.
+Sends `realtime.ping`, the only call that may open a road. Without an answer, returns false. Otherwise sets `connected_`, forgets `worked_`, sets the next ping (5 s for UDP, 20 s else, from `client_.protocol_of("realtime")`) and puts every listener path in `fresh_` so everything is told to the server again. Changes made while away show up as changes.
 
-#### `Realtime::failed()`
-Marks not connected and sets the retry time using exponential backoff with jitter: wait `retry_ms_` times a random number between 0.5 and 1.0, then double `retry_ms_` up to 30 s. This stops all clients hitting a returning server together.
+#### `Realtime::failed()`, `Realtime::again()`
+`failed` is for a call that got no answer, `lost` for a road that said so itself; one break counts once. Both end in `again`, which marks not connected and sets the retry time using exponential backoff with jitter: wait `retry_ms_` times a random number between 0.5 and 1.0, then double `retry_ms_` up to 30 s. This stops all clients hitting a returning server together. Only a connection that carried a subscription (`worked_`, set in `watch`) for `kSteady` starts the wait over, so a proxy that opens every connection and closes it again is asked less and less.
 
 #### `Realtime::watch(pool, path)`
 Calls `realtime.subscribe` for the path. The answer has `revision` and `entries` (each `path`, `value`, `version`) and maybe `next`. It delivers each entry, and while `next` is a string it calls `realtime.list` with `after`. Then every path under `path` that a listener knew and that isn't among the entries is delivered as deleted, once (it was deleted while the client was away). `known_[path]` becomes the revision of the page, unless the game stopped the path meanwhile. Returns false only on silence. Note: the deleted change carries the page's `revision`, a listener that heard something newer drops it.
@@ -147,9 +147,9 @@ Abstract connection that stays open and carries a module's calls: WebSocket, Web
 - `protocol()` returns "websocket", "webtransport", "tcp" or "udp".
 - `alive()`.
 - `call(method, params, token, error)` sends a call and waits for the reply `{"status","body","protocol","lane"}`; returns `nullopt` and sets `error` on failure. The error says how far the call came: `network_error` never left whole, `connection_lost` left before the road ended, `timeout` heard nothing in time.
-- `answers(wait_ms)` asks the server for a sign of life with something that changes nothing.
-- `stale()` says that new calls go another way: the server may have forgotten the road, or nothing at all was heard on it while a call waited its whole time (`silent_`).
-- `quiet()` is how long ago the server was last heard (`heard_`).
+- `answers(wait_ms)` asks the server for a sign of life with something that changes nothing and counts for no limit.
+- `stale()` says that new calls go another way: the server may have forgotten the road, or nothing at all was heard on it while a call waited its whole time (`silent_`, which `silent()` gives).
+- `quiet()` is how long ago the server was last heard (`heard_`), `worked()` how long it was heard after the road opened, `count_silence()` is true for the first who finds the road silent.
 - `fits(size)` default true; TCP and UDP override it, UDP carries one packet.
 - `carries_files()` default false.
 - `file(move, error)` default sets `error = "unsupported"` and returns `nullopt`. A road that carries files returns `{"status","headers","body","length"}`. For an upload `network_error` means that its bytes never went out whole.
@@ -199,7 +199,7 @@ Same over WebTransport (binary format only, per the header comment).
 Returns the link's or transport's protocol name, "websocket" if neither.
 
 #### `Room::hello(info, error)` (private)
-Calls `say("hello")`. On error sets `error` and returns false. Otherwise sets `joined_` and emits `Joined` with `{"info", "players"}` (players from the reply, or an empty array).
+Calls `say("hello")`, which waits `kHelloMs` (4 s) on a link and on WebTransport, where a WebSocket can take their place, and the time of a call on a WebSocket. On error sets `error` and returns false. Otherwise sets `joined_` and emits `Joined` with `{"info", "players"}` (players from the reply, or an empty array).
 A `connection_lost` becomes `network_error` here: whether the room heard it or not, the player isn't in it without the connection.
 
 #### `Room::say(type, data)`
@@ -485,7 +485,7 @@ Classic: `receive_classic`. Picotls: first gives bytes already in `plain`; else 
 - **Never hold the Realtime lock while calling the network.** `loop` copies lists under the lock and calls out after. Keep that.
 - **Listeners run later.** `deliver` queues through `client_.later`; the listener runs when the game polls, and a listener removed meanwhile hears nothing.
 - **Revision dedupe.** The `seen` of a listener drops any change that isn't newer than the last one it heard for that path. `known_` is something else: up to where nothing of a watched path is missing. Never raise it for a path because another path was asked for.
-- **Backoff jitter.** `failed()` is only for silence; a refusal from a live server does not trigger a reconnect.
+- **Backoff jitter.** `again()` is only for a connection that ended or kept silent; a refusal from a live server does not trigger a reconnect.
 - **Room destruction.** `end()` only `shutdown`s the road; `close` happens in the destructor, which must not run on the road's thread.
 - **Reply slots.** In the binary `say`, a slot in `replies_` is created before sending and erased after; if the room ends, waiting calls wake and give `connection_lost`, or `network_error` when they never left.
 - **Binary only for sync.** `spawn` refuses JSON rooms with `sync_needs_binary`; `move` builds binary packets always.
@@ -505,7 +505,7 @@ Classic: `receive_classic`. Picotls: first gives bytes already in `plain`; else 
 
 1. **Add a new room event.** Add a value to `RoomEvent` in `rooms.hpp` (keep numbers stable; they cross the C API). Handle the event name in `Room::event` in `rooms.cpp` and call `emit`. Then map it in `capi.cpp` and the other SDKs' enum lists (outside this part).
 2. **Add a new binary packet kind.** Add the constant in `wire.hpp`, write it with `wire::Writer` and send via `post`, or read it as a new `else if (kind == ...)` branch in `Room::bytes`. Keep the `try/catch wire::Broken`.
-3. **Change realtime timing.** Edit `kPing`, `kUdpPing`, `kFirstRetryMs`, `kLastRetryMs` at the top of `realtime.cpp`. Backoff is in `Realtime::failed`.
+3. **Change realtime timing.** Edit `kPing`, `kUdpPing`, `kFirstRetryMs`, `kLastRetryMs`, `kSteady` at the top of `realtime.cpp`. Backoff is in `Realtime::again`.
 4. **Store a new thing on the device.** Call `storage_.get("name")` / `storage_.set("name", json)` from `Client` (see how `home`, `session`, `content` are used); nothing to change in `storage.cpp`.
 5. **Add a root certificate.** Add the PEM to `third_party/cacert.pem`; `CMakeLists.txt` regenerates `roots.cpp`. For one game only use the `ca_pem` option, parsed in `Config::Config`.
 6. **Change what `Timeline` blends.** Pass a different `count` when constructing and use the `angles` bit mask in `sample`; `Room::adopt` and `Room::sample` fix the layout at ten numbers, so changing it means editing both and the packet parsing in `Room::bytes` (`kSync`).
