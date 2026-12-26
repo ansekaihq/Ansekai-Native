@@ -34,10 +34,10 @@ Tüm örnek programlar aynı kalıbı kullanır. SDK'nın oyun için kendi olay 
 
 ### `CMakeLists.txt` — SDK'yı, bağımlılıklarını, örnekleri ve testleri derler
 
-CMake 3.24+ dosyasıdır. Proje adı `ansekai_native`, sürüm 1.4.1, diller C ve C++. Yukarıdan aşağıya okunur, bu yüzden bu bölüm de sırayla ilerler.
+CMake 3.24+ dosyasıdır. Proje adı `ansekai_native`, sürüm 1.4.2, diller C ve C++. Yukarıdan aşağıya okunur, bu yüzden bu bölüm de sırayla ilerler.
 
 #### Proje ve dil ayarları
-`project(ansekai_native VERSION 1.4.1 ...)`. C++20 gereklidir, derleyici eklentileri (extensions) kapalıdır. `CMAKE_POSITION_INDEPENDENT_CODE ON`, çünkü statik parçalar çalışma zamanında bir motorun yüklediği paylaşımlı (shared) kütüphanenin içine girer. Sürüm koda `ANSEKAI_SDK_VERSION` olarak geçirilir.
+`project(ansekai_native VERSION 1.4.2 ...)`. C++20 gereklidir, derleyici eklentileri (extensions) kapalıdır. `CMAKE_POSITION_INDEPENDENT_CODE ON`, çünkü statik parçalar çalışma zamanında bir motorun yüklediği paylaşımlı (shared) kütüphanenin içine girer. Sürüm koda `ANSEKAI_SDK_VERSION` olarak geçirilir.
 
 #### `ANSEKAI_SHARED` ve `ANSEKAI_EXAMPLES` seçenekleri
 - `ANSEKAI_SHARED` (varsayılan ON): `libansekai.so` / `.dylib` / `ansekai.dll` derler. Statik kütüphane için OFF yapılır (iOS ve konsollar statik ister; iOS için CI build'i `-DANSEKAI_SHARED=OFF -DANSEKAI_EXAMPLES=OFF` verir).
@@ -457,7 +457,7 @@ Not: `argv[5]`, quic için path'tir ama tls için `twice`'tır; `quic` ile iste�
 
 | Ad | Değer | Anlamı |
 |---|---|---|
-| project version | 1.4.1 | SDK sürümü, `ANSEKAI_SDK_VERSION` olarak geçirilir |
+| project version | 1.4.2 | SDK sürümü, `ANSEKAI_SDK_VERSION` olarak geçirilir |
 | `CMAKE_CXX_STANDARD` | 20 | gerekli, eklenti yok |
 | `ANSEKAI_SHARED` | ON | paylaşımlı kütüphane; statik için OFF (iOS, konsollar) |
 | `ANSEKAI_EXAMPLES` | ON | örnekleri ve testleri derle |

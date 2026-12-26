@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.4.2
 
 - Fixed: a new connection carries no call before the server answered on it once. On a network that lets a UDP port, a TCP port, WebTransport or a WebSocket open and swallows what goes on it, no write is lost there anymore and none waits its whole time: the calls go over HTTP meanwhile and the next connection the module takes stands in. The same counts for a session of files, a file on a WebSocket of its own and the hello of a room, which has 4 seconds before the WebSocket takes its place. The first answer has 2 seconds, up to 5 where the way to the server is slow. The question costs one round trip and no limit, every server since 1.14 answers it before it counts anything.
 - Fixed: a connection that didn't open or fell silent under a call rests for a minute, whichever it is. One the network blocks rests for every module and for rooms, one the server refused to a module rests for that module alone. It is tried before that only when nothing else can carry the call. One that falls silent again and again soon after it opened rests twice as long each time, up to a quarter of an hour.
