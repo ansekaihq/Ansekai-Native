@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.5.0
+
+- Added: `ansekai_forgot_password`, `ansekai_reset_password`, `ansekai_verify_email`, `ansekai_change_email` and `ansekai_confirm_email`. The codes come from the mail account a game connects in the panel. `ansekai_confirm_email` tells the session listener `ANSEKAI_UPGRADED` with the player as it is now. Needs a server of 1.21.
+- Changed: `ansekai_me` keeps the player it gets on the device, so an email that was proven on another device shows in `ansekai_player` too.
+
 ## 1.4.2
 
 - Fixed: a new connection carries no call before the server answered on it once. On a network that lets a UDP port, a TCP port, WebTransport or a WebSocket open and swallows what goes on it, no write is lost there anymore and none waits its whole time: the calls go over HTTP meanwhile and the next connection the module takes stands in. The same counts for a session of files, a file on a WebSocket of its own and the hello of a room, which has 4 seconds before the WebSocket takes its place. The first answer has 2 seconds, up to 5 where the way to the server is slow. The question costs one round trip and no limit, every server since 1.14 answers it before it counts anything.

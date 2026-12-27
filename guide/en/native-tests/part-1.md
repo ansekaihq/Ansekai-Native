@@ -34,10 +34,10 @@ All the example programs use the same pattern. The SDK has no event loop of its 
 
 ### `CMakeLists.txt` — builds the SDK, its dependencies, the examples and the tests
 
-A CMake 3.24+ file. Project name `ansekai_native`, version 1.4.2, languages C and C++. It is read top to bottom, so this entry goes in order.
+A CMake 3.24+ file. Project name `ansekai_native`, version 1.5.0, languages C and C++. It is read top to bottom, so this entry goes in order.
 
 #### Project and language settings
-`project(ansekai_native VERSION 1.4.2 ...)`. C++20 is required with no compiler extensions. `CMAKE_POSITION_INDEPENDENT_CODE ON` because the static parts end up inside a shared library that an engine loads at run time. The version is passed to the code as `ANSEKAI_SDK_VERSION`.
+`project(ansekai_native VERSION 1.5.0 ...)`. C++20 is required with no compiler extensions. `CMAKE_POSITION_INDEPENDENT_CODE ON` because the static parts end up inside a shared library that an engine loads at run time. The version is passed to the code as `ANSEKAI_SDK_VERSION`.
 
 #### Options `ANSEKAI_SHARED` and `ANSEKAI_EXAMPLES`
 - `ANSEKAI_SHARED` (default ON): build `libansekai.so` / `.dylib` / `ansekai.dll`. Turn it OFF for a static library (iOS and consoles want static; the CI build for iOS passes `-DANSEKAI_SHARED=OFF -DANSEKAI_EXAMPLES=OFF`).
@@ -457,7 +457,7 @@ Note: `argv[5]` is the path for quic but `twice` for tls; with `quic` the option
 
 | Name | Value | Meaning |
 |---|---|---|
-| project version | 1.4.2 | SDK version, passed as `ANSEKAI_SDK_VERSION` |
+| project version | 1.5.0 | SDK version, passed as `ANSEKAI_SDK_VERSION` |
 | `CMAKE_CXX_STANDARD` | 20 | required, no extensions |
 | `ANSEKAI_SHARED` | ON | shared library; OFF for static (iOS, consoles) |
 | `ANSEKAI_EXAMPLES` | ON | build examples and tests |

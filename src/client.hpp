@@ -64,7 +64,7 @@ namespace ansekai
         SignedIn = 1,  // register, login or guest gave a session
         SignedOut = 2, // the game logged out
         Ended = 3,     // the server ended it: not_signed_in or token_expired
-        Upgraded = 4,  // the guest got an email, the player is the same one
+        Upgraded = 4,  // the guest got an email, or an email was proven or changed, the player is the same one
     };
 
     // player is the JSON of the signed in player, empty when nobody is, error says why the server ended it

@@ -70,6 +70,11 @@ namespace
         {"auth.guest", {"POST", "/api/players/guest"}},
         {"auth.google", {"POST", "/api/players/google"}},
         {"auth.upgrade", {"POST", "/api/players/upgrade"}},
+        {"auth.forgot", {"POST", "/api/players/forgot"}},
+        {"auth.reset", {"POST", "/api/players/reset"}},
+        {"auth.verify", {"POST", "/api/players/verify"}},
+        {"auth.email", {"POST", "/api/players/email"}},
+        {"auth.confirm", {"POST", "/api/players/confirm"}},
         {"auth.logout", {"POST", "/api/players/logout"}},
         {"auth.me", {"GET", "/api/players/me"}},
         {"data.get", {"POST", "/api/data/get"}},
@@ -2156,6 +2161,14 @@ void Client::after(const Job &job, Result &result)
                 session_["player"] = answer["player"];
                 storage_.set("session", session_);
                 heard = SessionChange::Upgraded;
+            }
+
+            // The server knows the player better, like an email that was proven on another device. Nothing happened here, so nobody hears of it
+            if (job.session == Session::Me && answer.is_object() && session_.is_object() && text_of(session_, "token") == job.token && answer.value("player", json()).is_object() &&
+                session_["player"] != answer["player"])
+            {
+                session_["player"] = answer["player"];
+                storage_.set("session", session_);
             }
         }
         else if ((result.error == "not_signed_in" || result.error == "token_expired") && session_.is_object() && text_of(session_, "token") == job.token)

@@ -39,7 +39,7 @@ A call is a method of a module, like `data.set`, plus a JSON object of parameter
 
 | Method | Verb | Path |
 | --- | --- | --- |
-| `auth.register`, `auth.login`, `auth.guest`, `auth.google`, `auth.upgrade`, `auth.logout` | POST | `/api/players/<register, login, guest, google, upgrade, logout>` |
+| `auth.register`, `auth.login`, `auth.guest`, `auth.google`, `auth.upgrade`, `auth.forgot`, `auth.reset`, `auth.verify`, `auth.email`, `auth.confirm`, `auth.logout` | POST | `/api/players/<register, login, guest, google, upgrade, forgot, reset, verify, email, confirm, logout>` |
 | `auth.me` | GET | `/api/players/me` |
 | `data.get`, `data.list`, `data.set`, `data.delete`, `data.increment` | POST | `/api/data/<action>` |
 | `realtime.get`, `realtime.list`, `realtime.set`, `realtime.delete`, `realtime.sync` | POST | `/api/realtime/<action>` |
@@ -64,7 +64,19 @@ Three headers can come with any answer:
 
 ### The session
 
-`google` takes `{ "idToken" }`. `register`, `login`, `guest` and `google` answer `{ "token", "player", "expiresAt" }`. `player` is `{ "id", "email", "guest" }`; `email` is null for a guest; `expiresAt` is null for a session that never ends. The SDK keeps the session on the device and sends the token with every call. `upgrade` takes `{ "email", "password" }` or `{ "idToken" }` and answers `{ "player" }`: the guest keeps its id and token. `me` answers `{ "player" }`. A call that gets `not_signed_in` or `token_expired` ends the session on the device. `logout` ends it on the device first and tells the server after, so it works offline. `me` with nobody signed in answers `{ "player": null }` without asking the server.
+`google` takes `{ "idToken" }`. `register`, `login`, `guest` and `google` answer `{ "token", "player", "expiresAt" }`. `player` is `{ "id", "email", "guest", "verified" }`; `email` is null for a guest; `verified` is true once the player proved the email; `expiresAt` is null for a session that never ends. The SDK keeps the session on the device and sends the token with every call. `upgrade` takes `{ "email", "password" }` or `{ "idToken" }` and answers `{ "player" }`: the guest keeps its id and token. `me` answers `{ "player" }`. A call that gets `not_signed_in` or `token_expired` ends the session on the device. `logout` ends it on the device first and tells the server after, so it works offline. `me` with nobody signed in answers `{ "player": null }` without asking the server.
+
+Codes by mail, for a game that connected a mail account in the panel. Without one that can send now the answer is `503` with `mail_off`. `locale` picks the language of the mail and can be left out. The letters of a code count without spaces and in any case.
+
+| Method | Takes | Answers |
+| --- | --- | --- |
+| `forgot` | `{ "email", "locale" }`, no session | `{ "ticket" }`, the same for an email nobody has |
+| `reset` | `{ "ticket", "code", "password" }`, no session | `{}`, every session of the player is over |
+| `verify` | `{ "locale" }` | `{ "ticket" }` |
+| `email` | `{ "email", "password", "locale" }` | `{ "ticket", "currentCode" }`; with `currentCode` true the address of the account got a code too |
+| `confirm` | `{ "ticket", "code", "currentCode" }`, after `verify` or `email` | `{ "player" }`, this session goes on; after a change of the email the others are over |
+
+A wrong code is `wrong_code`. After five of them, when it is too old or once it was used, a ticket is `code_expired`.
 
 ### The home of a game
 
@@ -228,7 +240,13 @@ Runs callbacks of ended calls on the calling thread. Returns how many ran. This 
 Calls any method of a module (like "data.set" with `{"key":"level","value":3}`). `params` is a JSON object or NULL. The token goes along by itself. Returns 0 when it cannot start (callback never runs).
 
 #### `ansekai_register`, `ansekai_login`, `ansekai_guest`, `ansekai_upgrade`, `ansekai_google`, `ansekai_upgrade_google`, `ansekai_logout`, `ansekai_me`
-Shortcuts for the `auth.*` methods. Register and login take email and password; guest needs the game to have guests on; upgrade gives the device's guest an email and password and keeps its id and saved data; google takes the Google ID token (the game needs Google on and the client ID in the panel); upgrade_google does the upgrade with Google; logout removes the player from the device even when the server cannot be reached; me asks who is signed in (`{"player":null}` when nobody).
+Shortcuts for the `auth.*` methods. Register and login take email and password; guest needs the game to have guests on; upgrade gives the device's guest an email and password and keeps its id and saved data; google takes the Google ID token (the game needs Google on and the client ID in the panel); upgrade_google does the upgrade with Google; logout removes the player from the device even when the server cannot be reached; me asks who is signed in (`{"player":null}` when nobody) and keeps the player it gets on the device, so an email that was proven on another device shows in `ansekai_player` too.
+
+#### `ansekai_forgot_password`, `ansekai_reset_password`
+For a player who forgot the password, no session is needed. The first takes the email and a language and its body is `{"ticket"}`; the answer is the same for an email nobody has. The second takes that ticket, the code of the mail and the new password. Every session of the player ends with it and nobody is signed in, so the game calls `ansekai_login` after it. `language` is one like "tr" or "en-US": a text that starts with "tr" gives a Turkish mail, NULL and everything else an English one. Errors: "mail_off" while the game has no mail account in the panel that can send, "wrong_code", "code_expired" after five wrong codes or when the ticket is too old.
+
+#### `ansekai_verify_email`, `ansekai_change_email`, `ansekai_confirm_email`
+For the signed in player. Verify mails a code to the email of the account, its body is `{"ticket"}`. Change takes the new email, the password that proves who asks and a language, its body is `{"ticket", "currentCode"}`: the new address gets a code, and with `"currentCode": true` the address the account has now got one of its own. Confirm finishes either of the two with the ticket and the code, `current_code` is the one of the old address or NULL. Its body is `{"player"}` with `verified` true, the session goes on, and the session listener hears `ANSEKAI_UPGRADED`. After a change of the email every other session of the player ends.
 
 #### `ansekai_cancel`
 Stops a call by the id it returned; its callback runs with "aborted" through `ansekai_poll`. One still waiting in line never goes out. One already on the network may have run on the server; its answer is dropped. Uploads, downloads and a wait in line stop for real.
@@ -237,7 +255,7 @@ Stops a call by the id it returned; its callback runs with "aborted" through `an
 Gets the texts and remote config the panel published. NULL or "" language is the default. The device keeps the last version, so on "unchanged" or no network the kept one returns without error. Error "no_content" while nothing is published. No player needs to be signed in.
 
 #### `ansekai_session_reason` (enum)
-`ANSEKAI_SIGNED_IN` = 1, `ANSEKAI_SIGNED_OUT` = 2, `ANSEKAI_SESSION_ENDED` = 3 (server ended it, error "not_signed_in" or "token_expired"), `ANSEKAI_UPGRADED` = 4.
+`ANSEKAI_SIGNED_IN` = 1, `ANSEKAI_SIGNED_OUT` = 2, `ANSEKAI_SESSION_ENDED` = 3 (server ended it, error "not_signed_in" or "token_expired"), `ANSEKAI_UPGRADED` = 4 (the guest got an email or Google, or the player proved or changed the email, and stays the same player).
 
 #### `ansekai_session_change` (struct) and `ansekai_session_callback`
 `reason`, `player` (JSON or NULL), `error` (only for SESSION_ENDED). The callback is `void (*)(void *user, const ansekai_session_change *)`.
@@ -367,10 +385,13 @@ Refuses NULL and a struct smaller than the offset of `storage_path` (so `size`, 
 Holds the `Client` with a copy of the shared pointer and calls `Client::poll()` inside try/catch; returns the count of callbacks run. An exception thrown by a callback of the game ends this poll with 0, the callbacks behind it run in the next one.
 
 #### `ansekai_call`
-Parses `params` with `json::parse(..., allow_exceptions = false)`. Refuses a NULL method, unparsable JSON or a JSON that is not an object. Chooses the `Session` role by method name: `auth.register`, `auth.login`, `auth.guest`, `auth.google` are `Start`; `auth.upgrade` is `Upgrade`; `auth.logout` is `End`; `auth.me` is `Me`; anything else `None`. This is why a generic call to `auth.login` still saves the session just as `ansekai_login` does. Then `start(...)`.
+Parses `params` with `json::parse(..., allow_exceptions = false)`. Refuses a NULL method, unparsable JSON or a JSON that is not an object. Chooses the `Session` role by method name: `auth.register`, `auth.login`, `auth.guest`, `auth.google` are `Start`; `auth.upgrade` and `auth.confirm` are `Upgrade`; `auth.logout` is `End`; `auth.me` is `Me`; anything else `None`. This is why a generic call to `auth.login` still saves the session just as `ansekai_login` does. Then `start(...)`.
 
 #### `ansekai_register`, `ansekai_login`, `ansekai_guest`, `ansekai_upgrade`, `ansekai_google`, `ansekai_upgrade_google`, `ansekai_logout`, `ansekai_me`
 Each calls `start` with a fixed method name, params (`account(...)` for email calls, `{"idToken": ...}` for Google, empty object for guest/logout/me) and a session role: register, login, guest and google use `Start`; both upgrades use `Upgrade` (`ansekai_upgrade_google` uses the method `auth.upgrade` with `idToken`, per the protocol); logout `End`; me `Me`. NULL email, password or token become empty strings (the server then answers with an error).
+
+#### `ansekai_forgot_password`, `ansekai_reset_password`, `ansekai_verify_email`, `ansekai_change_email`, `ansekai_confirm_email`
+Each calls `start` with its method (`auth.forgot`, `auth.reset`, `auth.verify`, `auth.email`, `auth.confirm`). The language goes as `locale`; change builds its params with `account(...)` and adds it. The first four use the role `None`, they change nothing of the session here. Confirm uses `Upgrade`: the player of the session is replaced and the session goes on, like after an upgrade. Every NULL becomes an empty string, so a NULL language is English and a NULL `current_code` says that none was asked for.
 
 #### `ansekai_on_session`
 Sets or clears the session listener. The C++ listener turns `SessionChange` into the C struct (`player` and `error` are NULL when empty) and calls the C callback. Exceptions while setting the listener are swallowed (the try/catch does not wrap the game callback itself, which runs later inside `ansekai_poll`).

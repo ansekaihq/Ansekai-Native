@@ -15,6 +15,11 @@ A call is a method of a module, like `data.set`, with a JSON object of parameter
 | `auth.guest` | POST | `/api/players/guest` |
 | `auth.google` | POST | `/api/players/google` |
 | `auth.upgrade` | POST | `/api/players/upgrade` |
+| `auth.forgot` | POST | `/api/players/forgot` |
+| `auth.reset` | POST | `/api/players/reset` |
+| `auth.verify` | POST | `/api/players/verify` |
+| `auth.email` | POST | `/api/players/email` |
+| `auth.confirm` | POST | `/api/players/confirm` |
 | `auth.logout` | POST | `/api/players/logout` |
 | `auth.me` | GET | `/api/players/me` |
 | `data.get`, `data.list`, `data.set`, `data.delete`, `data.increment` | POST | `/api/data/<action>` |
@@ -57,9 +62,21 @@ Three headers can come with any answer:
 
 ## The session
 
-`google` takes `{ "idToken" }`, the ID token Google gave the game on its platform. `register`, `login`, `guest` and `google` answer `{ "token", "player", "expiresAt" }`. `player` is `{ "id", "email", "guest" }`, `email` is null for a guest, `expiresAt` is null for a session that never ends. The SDK keeps the session on the device and sends the token with every call.
+`google` takes `{ "idToken" }`, the ID token Google gave the game on its platform. `register`, `login`, `guest` and `google` answer `{ "token", "player", "expiresAt" }`. `player` is `{ "id", "email", "guest", "verified" }`, `email` is null for a guest, `verified` is true once the player proved the email, `expiresAt` is null for a session that never ends. The SDK keeps the session on the device and sends the token with every call.
 
 `upgrade` takes `{ "email", "password" }` or `{ "idToken" }` and answers `{ "player" }`, the guest keeps its id and its token. `me` answers `{ "player" }`.
+
+Codes by mail, for a game with a mail account in the panel, else they answer `503` with `mail_off`. `locale` picks the language of the mail and can be left out. Letters of a code count without spaces and in any case:
+
+| Method | Takes | Answers |
+| --- | --- | --- |
+| `forgot` | `{ "email", "locale" }`, no session | `{ "ticket" }`, the same for an email nobody has |
+| `reset` | `{ "ticket", "code", "password" }`, no session | `{}`, every session of the player is over |
+| `verify` | `{ "locale" }` | `{ "ticket" }` |
+| `email` | `{ "email", "password", "locale" }` | `{ "ticket", "currentCode" }`, with `currentCode` the address of the account got a code too |
+| `confirm` | `{ "ticket", "code", "currentCode" }`, after `verify` or `email` | `{ "player" }`, this session goes on. After a change of the email the others are over |
+
+A wrong code is `wrong_code`. After five of them, once it was used or when its time is over a ticket is `code_expired`, an hour after it was asked for. The mail names 30 minutes, the rest is for its way.
 
 A call that gets `not_signed_in` or `token_expired` ends the session on the device. `logout` ends it on the device first and tells the server after, so signing out works without a network. `me` with nobody signed in answers `{ "player": null }` without asking the server.
 

@@ -74,7 +74,7 @@ Bir çağrının nasıl bittiği. Her `Done` callback'ine verilir.
 `std::function<void(const Result &)>`. `poll()` içinden çağrılır.
 
 #### `enum class SessionChange`
-Oturum açmış oyuncunun neden değiştiği: `SignedIn` (1: register/login/guest), `SignedOut` (2: oyun çıkış yaptı), `Ended` (3: sunucu sonlandırdı, `not_signed_in` veya `token_expired`), `Upgraded` (4: bir misafire (guest) e-posta verildi, aynı oyuncu).
+Oturum açmış oyuncunun neden değiştiği: `SignedIn` (1: register/login/guest), `SignedOut` (2: oyun çıkış yaptı), `Ended` (3: sunucu sonlandırdı, `not_signed_in` veya `token_expired`), `Upgraded` (4: bir misafir (guest) e-posta ya da Google hesabı aldı, veya oyuncu e-postasını kanıtladı ya da değiştirdi, aynı oyuncu).
 
 #### `using SessionListener`
 `void(SessionChange, const std::string &player, const std::string &error)`. `player` oyuncu JSON'u veya boştur; `error` yalnızca `Ended` için doludur.
@@ -98,7 +98,7 @@ Kopyalama silinmiştir. Herkese açık metotlar, gerçeklemeleriyle birlikte aş
 Dosya düzeyinde sabitler. Aşağıdaki tabloya bakın.
 
 #### `struct Route` ve `kRoutes`
-Metot adından HTTP fiiline (verb) ve yola giden bir tablo. Web SDK ile aynı tablodur. HTTP üzerinden yalnızca bu tablodaki metotlar gidebilir. Dikkat: `auth.me` GET'tir, geri kalan her şey POST'tur. Metotlar: auth (register, login, guest, google, upgrade, logout, me), data (get, list, set, delete, increment), realtime (get, list, set, delete, sync), `plugins.call`, storage (info, list, url, update, delete), cache (get, set, delete, increment), rooms (current, match, cancel, create, list, regions, join). Yükleme ve indirme burada yoktur: kendi yolları vardır.
+Metot adından HTTP fiiline (verb) ve yola giden bir tablo. Web SDK ile aynı tablodur. HTTP üzerinden yalnızca bu tablodaki metotlar gidebilir. Dikkat: `auth.me` GET'tir, geri kalan her şey POST'tur. Metotlar: auth (register, login, guest, google, upgrade, forgot, reset, verify, email, confirm, logout, me), data (get, list, set, delete, increment), realtime (get, list, set, delete, sync), `plugins.call`, storage (info, list, url, update, delete), cache (get, set, delete, increment), rooms (current, match, cancel, create, list, regions, join). Yükleme ve indirme burada yoktur: kendi yolları vardır.
 
 #### `kMatchPollMs` (1000), `kAssignedEvery` (2 s), `kPingRounds` (3)
 Yerel sabitler: eşleştirmenin ne sıklıkla oda aradığı, atanmış oda dinleyicisinin ne sıklıkla sorduğu, bölge başına kaç zamanlı ping yapıldığı.
@@ -288,7 +288,8 @@ Bir sunucunun adlandırdığı her adresin kuralı (home, odanın `url`'si, böl
 #### `Client::after(job, result)`
 Bir çağrıdan sonra oturum muhasebesi, `state_` altında:
 - Cevapta token ile `Start`: `{token, player, expiresAt}` saklanır, cihaza kaydedilir, `SignedIn` olayı.
-- `Upgrade`: `player` değiştirilir, `Upgraded` olayı.
+- `Upgrade` (`auth.upgrade` ve `auth.confirm`): `player` değiştirilir, cihaza kaydedilir, `Upgraded` olayı.
+- Kayıtlı olandan farklı bir oyuncuyla `Me`, örneğin e-posta başka bir cihazda kanıtlandıysa: `player` değiştirilir ve cihaza kaydedilir. Olay yoktur, burada kimse girip çıkmamıştır.
 - Hata `not_signed_in` veya `token_expired` ve işin token'ı mevcut olana eşit: oturum temizlenir, `Ended` olayı (bu arada gelen daha yeni bir oturum korunur).
 - `not_signed_in` ile `Me`: hata temizlenir ve gövde `{"player":null}` olur.
 Sonra, kilidin dışında, oturum başladıysa veya bittiyse `realtime_->signed_in_changed()` (bir `Upgrade` bunu çağırmaz) ve olay için `session_changed`. Sınır durumu: `Ended` ile biten bir `Me` çağrısı için hata önce temizlenir, bu yüzden dinleyici boş bir `error` alır.

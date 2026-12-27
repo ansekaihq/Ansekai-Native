@@ -74,7 +74,7 @@ How a call ended. Passed to every `Done` callback.
 `std::function<void(const Result &)>`. Called from `poll()`.
 
 #### `enum class SessionChange`
-Why the signed-in player changed: `SignedIn` (1: register/login/guest), `SignedOut` (2: the game logged out), `Ended` (3: the server ended it, `not_signed_in` or `token_expired`), `Upgraded` (4: a guest got an email, same player).
+Why the signed-in player changed: `SignedIn` (1: register/login/guest), `SignedOut` (2: the game logged out), `Ended` (3: the server ended it, `not_signed_in` or `token_expired`), `Upgraded` (4: a guest got an email or Google, or the player proved or changed the email, same player).
 
 #### `using SessionListener`
 `void(SessionChange, const std::string &player, const std::string &error)`. `player` is the player JSON or empty; `error` is filled only for `Ended`.
@@ -98,7 +98,7 @@ Callers: `capi.cpp` (the C API wraps every public method), `realtime.cpp` (uses 
 Constants at file level. See the table below.
 
 #### `struct Route` and `kRoutes`
-A table from method name to HTTP verb and path. It is the same table as the Web SDK. Only methods in this table can go over HTTP. Notice: `auth.me` is GET, everything else POST. Methods: auth (register, login, guest, google, upgrade, logout, me), data (get, list, set, delete, increment), realtime (get, list, set, delete, sync), `plugins.call`, storage (info, list, url, update, delete), cache (get, set, delete, increment), rooms (current, match, cancel, create, list, regions, join). Upload and download are not here: they have their own paths.
+A table from method name to HTTP verb and path. It is the same table as the Web SDK. Only methods in this table can go over HTTP. Notice: `auth.me` is GET, everything else POST. Methods: auth (register, login, guest, google, upgrade, forgot, reset, verify, email, confirm, logout, me), data (get, list, set, delete, increment), realtime (get, list, set, delete, sync), `plugins.call`, storage (info, list, url, update, delete), cache (get, set, delete, increment), rooms (current, match, cancel, create, list, regions, join). Upload and download are not here: they have their own paths.
 
 #### `kMatchPollMs` (1000), `kAssignedEvery` (2 s), `kPingRounds` (3)
 Local constants: how often matching looks for a room, how often the assigned-room listener asks, how many timed pings per region.
@@ -288,7 +288,8 @@ The rule for every address a server names (home, room `url`, region probe): `Url
 #### `Client::after(job, result)`
 Session bookkeeping after a call, under `state_`:
 - `Start` with a token in the answer: store `{token, player, expiresAt}`, save to device, event `SignedIn`.
-- `Upgrade`: replace `player`, event `Upgraded`.
+- `Upgrade` (`auth.upgrade` and `auth.confirm`): replace `player`, save to device, event `Upgraded`.
+- `Me` with a player that is another one than the saved one, for example with an email that was proven on another device: replace `player` and save to device. No event, nobody signed in or out here.
 - Error `not_signed_in` or `token_expired` and the job's token equals the current one: clear the session, event `Ended` (a newer session that came meanwhile is kept).
 - `Me` with `not_signed_in`: error is cleared and body becomes `{"player":null}`.
 Then, outside the lock, `realtime_->signed_in_changed()` if the session started or ended (an `Upgrade` does not call it) and `session_changed` for the event. Edge case: for a `Me` call that ends `Ended`, the error is cleared first, so the listener gets an empty `error`.

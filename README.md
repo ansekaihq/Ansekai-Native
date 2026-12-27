@@ -55,6 +55,22 @@ The SDK sends a call again by itself only when that can't run it twice: after `n
 
 Google sign in takes the ID token the game got from the Google SDK of its platform: `ansekai_google(client, id_token, done, NULL)`. The game must have Google on and the client ID of that platform in the panel. `ansekai_upgrade_google` gives a guest the Google account instead of an email and a password.
 
+### A forgotten password and the email
+
+These calls send a code by mail. The game connects its own mail account on the Mail page of the panel, without one that can send they end with `mail_off`.
+
+| Call | Does |
+| --- | --- |
+| `ansekai_forgot_password(client, email, language, done, user)` | Mails a code to a player who forgot the password, the body is `{"ticket"}`. The answer is the same for an email nobody has |
+| `ansekai_reset_password(client, ticket, code, password, done, user)` | Sets a new password with the ticket and the code. Every session of the player ends, sign in with the new password after it |
+| `ansekai_verify_email(client, language, done, user)` | Mails a code to the signed in player, the body is `{"ticket"}` |
+| `ansekai_change_email(client, email, password, language, done, user)` | Asks to move the account to another email, the body is `{"ticket", "currentCode"}`. With `currentCode` the old address got a code too, both are needed |
+| `ansekai_confirm_email(client, ticket, code, current_code, done, user)` | Finishes either of the two, the body is `{"player"}` with `verified` true. `current_code` is NULL when nothing asked for it. After a change of the email every other session of the player ends |
+
+`language` is one like `"tr"` or `"en-US"`, the mail is in English or Turkish. NULL is English. A wrong code is `wrong_code`. After five of them, or when the ticket is too old, it is `code_expired`. The mail says that its code works for 30 minutes. The SDK doesn't save tickets, keep the one you got until the player typed the code.
+
+`ansekai_me` asks the server who is signed in and keeps that player on the device, so an email that was proven on another device shows in `ansekai_player` too.
+
 ### When the player changes
 
 ```c
@@ -68,7 +84,7 @@ static void session_changed(void *user, const ansekai_session_change *change)
 ansekai_on_session(client, session_changed, NULL);
 ```
 
-The game hears a sign in, a logout, an upgrade of a guest and a session the server ended, through `ansekai_poll` like everything else. `change->player` is the player after the change, NULL when nobody is signed in.
+The game hears a sign in, a logout, an upgrade of a guest, an email that was proven or changed and a session the server ended, through `ansekai_poll` like everything else. `change->player` is the player after the change, NULL when nobody is signed in.
 
 ### Hearing changes
 

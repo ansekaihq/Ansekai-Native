@@ -39,7 +39,7 @@ PROTOCOL.md sürüm 1'dir. HTTP, WebSocket, WebTransport, TCP ve UDP "Self" ile 
 
 | Method | Verb | Path |
 | --- | --- | --- |
-| `auth.register`, `auth.login`, `auth.guest`, `auth.google`, `auth.upgrade`, `auth.logout` | POST | `/api/players/<register, login, guest, google, upgrade, logout>` |
+| `auth.register`, `auth.login`, `auth.guest`, `auth.google`, `auth.upgrade`, `auth.forgot`, `auth.reset`, `auth.verify`, `auth.email`, `auth.confirm`, `auth.logout` | POST | `/api/players/<register, login, guest, google, upgrade, forgot, reset, verify, email, confirm, logout>` |
 | `auth.me` | GET | `/api/players/me` |
 | `data.get`, `data.list`, `data.set`, `data.delete`, `data.increment` | POST | `/api/data/<action>` |
 | `realtime.get`, `realtime.list`, `realtime.set`, `realtime.delete`, `realtime.sync` | POST | `/api/realtime/<action>` |
@@ -64,7 +64,19 @@ POST gövdesi, `Content-Type: application/json` ile gönderilen JSON parametrele
 
 ### Oturum
 
-`google`, `{ "idToken" }` alır. `register`, `login`, `guest` ve `google`, `{ "token", "player", "expiresAt" }` cevabını verir. `player` `{ "id", "email", "guest" }` biçimindedir; misafir için `email` null'dır; hiç bitmeyen bir oturum için `expiresAt` null'dır. SDK oturumu cihazda saklar ve token'ı her çağrıyla gönderir. `upgrade`, `{ "email", "password" }` ya da `{ "idToken" }` alır ve `{ "player" }` cevabını verir: misafir kendi kimliğini ve token'ını korur. `me`, `{ "player" }` cevabını verir. `not_signed_in` ya da `token_expired` alan bir çağrı cihazdaki oturumu bitirir. `logout` önce oturumu cihazda bitirir, sonra sunucuya bildirir; böylece çevrimdışıyken de çalışır. Kimse oturum açmamışken `me`, sunucuya sormadan `{ "player": null }` cevabını verir.
+`google`, `{ "idToken" }` alır. `register`, `login`, `guest` ve `google`, `{ "token", "player", "expiresAt" }` cevabını verir. `player` `{ "id", "email", "guest", "verified" }` biçimindedir; misafir için `email` null'dır; oyuncu e-postasını kanıtladıysa `verified` true'dur; hiç bitmeyen bir oturum için `expiresAt` null'dır. SDK oturumu cihazda saklar ve token'ı her çağrıyla gönderir. `upgrade`, `{ "email", "password" }` ya da `{ "idToken" }` alır ve `{ "player" }` cevabını verir: misafir kendi kimliğini ve token'ını korur. `me`, `{ "player" }` cevabını verir. `not_signed_in` ya da `token_expired` alan bir çağrı cihazdaki oturumu bitirir. `logout` önce oturumu cihazda bitirir, sonra sunucuya bildirir; böylece çevrimdışıyken de çalışır. Kimse oturum açmamışken `me`, sunucuya sormadan `{ "player": null }` cevabını verir.
+
+Panelde bir e-posta hesabı bağlamış oyunlar için e-postayla gelen kodlar. Şu anda gönderebilecek bir hesap yoksa cevap `mail_off` ile `503`'tür. `locale` e-postanın dilini seçer ve verilmeyebilir. Koddaki harfler boşluksuz sayılır, büyük küçük fark etmez.
+
+| Method | Takes | Answers |
+| --- | --- | --- |
+| `forgot` | `{ "email", "locale" }`, oturumsuz | `{ "ticket" }`, kimsenin kullanmadığı bir e-posta için de aynısı |
+| `reset` | `{ "ticket", "code", "password" }`, oturumsuz | `{}`, oyuncunun bütün oturumları biter |
+| `verify` | `{ "locale" }` | `{ "ticket" }` |
+| `email` | `{ "email", "password", "locale" }` | `{ "ticket", "currentCode" }`; `currentCode` true ise hesabın şu anki adresine de bir kod gitmiştir |
+| `confirm` | `{ "ticket", "code", "currentCode" }`, `verify` ya da `email` sonrasında | `{ "player" }`, bu oturum devam eder; e-posta değiştiyse diğerleri biter |
+
+Yanlış kod `wrong_code` verir. Beş yanlıştan sonra, çok eskidiğinde ya da bir kez kullanıldığında bilet `code_expired` olur.
 
 ### Bir oyunun home'u
 
@@ -228,7 +240,13 @@ Biten çağrıların callback'lerini çağıran thread'de çalıştırır. Kaç 
 Bir modülün herhangi bir metodunu çağırır (örneğin `{"key":"level","value":3}` ile "data.set"). `params` bir JSON nesnesi ya da NULL'dır. Token kendiliğinden gider. Başlatılamazsa 0 döndürür (callback hiç çalışmaz).
 
 #### `ansekai_register`, `ansekai_login`, `ansekai_guest`, `ansekai_upgrade`, `ansekai_google`, `ansekai_upgrade_google`, `ansekai_logout`, `ansekai_me`
-`auth.*` metotları için kısayollar. Register ve login e-posta ile parola alır; guest oyunda misafirlerin açık olmasını gerektirir; upgrade, cihazın misafirine e-posta ve parola verir ve kimliğini ile kayıtlı verisini korur; google, Google ID token'ını alır (oyunda Google açık olmalı ve panelde client ID girilmiş olmalı); upgrade_google yükseltmeyi Google ile yapar; logout sunucuya ulaşılamasa bile oyuncuyu cihazdan kaldırır; me kimin oturum açtığını sorar (kimse yoksa `{"player":null}`).
+`auth.*` metotları için kısayollar. Register ve login e-posta ile parola alır; guest oyunda misafirlerin açık olmasını gerektirir; upgrade, cihazın misafirine e-posta ve parola verir ve kimliğini ile kayıtlı verisini korur; google, Google ID token'ını alır (oyunda Google açık olmalı ve panelde client ID girilmiş olmalı); upgrade_google yükseltmeyi Google ile yapar; logout sunucuya ulaşılamasa bile oyuncuyu cihazdan kaldırır; me kimin oturum açtığını sorar (kimse yoksa `{"player":null}`) ve aldığı oyuncuyu cihazda saklar, böylece başka bir cihazda kanıtlanan e-posta `ansekai_player`'da da görünür.
+
+#### `ansekai_forgot_password`, `ansekai_reset_password`
+Parolasını unutan oyuncu için, oturum gerekmez. Birincisi e-postayı ve bir dil alır, gövdesi `{"ticket"}`'tır; kimsenin kullanmadığı bir e-posta için de cevap aynıdır. İkincisi o bileti, e-postadaki kodu ve yeni parolayı alır. Bununla oyuncunun bütün oturumları biter ve kimse içeri alınmaz, bu yüzden oyun ardından `ansekai_login` çağırır. `language`, "tr" ya da "en-US" gibi bir metindir: "tr" ile başlayan Türkçe, NULL ve geri kalan her şey İngilizce e-posta verir. Hatalar: oyunun panelde gönderebilecek bir e-posta hesabı yokken "mail_off", "wrong_code", beş yanlış koddan sonra ya da bilet çok eskiyse "code_expired".
+
+#### `ansekai_verify_email`, `ansekai_change_email`, `ansekai_confirm_email`
+Oturum açmış oyuncu için. Verify, hesabın e-postasına bir kod yollar, gövdesi `{"ticket"}`'tır. Change, yeni e-postayı, isteyenin kim olduğunu kanıtlayan parolayı ve bir dil alır, gövdesi `{"ticket", "currentCode"}`'dur: yeni adrese bir kod gider, `"currentCode": true` ise hesabın şu anki adresine de ayrı bir kod gitmiştir. Confirm ikisinden birini bilet ve kodla bitirir, `current_code` eski adresin kodu ya da NULL'dır. Gövdesi `verified` değeri true olan `{"player"}`'dır, oturum devam eder ve oturum dinleyicisi `ANSEKAI_UPGRADED` duyar. E-posta değiştiyse oyuncunun diğer bütün oturumları biter.
 
 #### `ansekai_cancel`
 Bir çağrıyı döndürdüğü kimlikle durdurur; callback'i `ansekai_poll` üzerinden "aborted" ile çalışır. Sırada bekleyen hiç gönderilmez. Zaten ağda olan sunucuda çalışmış olabilir; cevabı atılır. Yüklemeler (upload), indirmeler (download) ve sırada bekleme gerçekten durur.
@@ -237,7 +255,7 @@ Bir çağrıyı döndürdüğü kimlikle durdurur; callback'i `ansekai_poll` üz
 Panelin yayımladığı metinleri ve uzaktan yapılandırmayı alır. NULL ya da "" dil varsayılan demektir. Cihaz son sürümü saklar; bu yüzden "değişmedi" durumunda ya da ağ yokken saklanan hatasız döner. Hiçbir şey yayımlanmamışken "no_content" hatası. Hiçbir oyuncunun oturum açmış olması gerekmez.
 
 #### `ansekai_session_reason` (enum)
-`ANSEKAI_SIGNED_IN` = 1, `ANSEKAI_SIGNED_OUT` = 2, `ANSEKAI_SESSION_ENDED` = 3 (sunucu bitirdi, hata "not_signed_in" ya da "token_expired"), `ANSEKAI_UPGRADED` = 4.
+`ANSEKAI_SIGNED_IN` = 1, `ANSEKAI_SIGNED_OUT` = 2, `ANSEKAI_SESSION_ENDED` = 3 (sunucu bitirdi, hata "not_signed_in" ya da "token_expired"), `ANSEKAI_UPGRADED` = 4 (misafir bir e-posta ya da Google hesabı aldı, veya oyuncu e-postasını kanıtladı ya da değiştirdi, oyuncu aynı kalır).
 
 #### `ansekai_session_change` (struct) ve `ansekai_session_callback`
 `reason`, `player` (JSON ya da NULL), `error` (yalnızca SESSION_ENDED için). Callback `void (*)(void *user, const ansekai_session_change *)` biçimindedir.
@@ -367,10 +385,13 @@ NULL'ı ve `storage_path` offset'inden küçük bir struct'ı reddeder (yani en 
 `Client`'ı paylaşılan işaretçinin bir kopyasıyla tutar ve `Client::poll()`'u try/catch içinde çağırır; çalışan callback sayısını döndürür. Oyunun bir callback'inin attığı istisna bu poll'u 0 ile bitirir, arkasındaki callback'ler bir sonrakinde çalışır.
 
 #### `ansekai_call`
-`params` değerini `json::parse(..., allow_exceptions = false)` ile ayrıştırır. NULL bir metodu, ayrıştırılamayan JSON'u ya da nesne olmayan bir JSON'u reddeder. `Session` rolünü metot adına göre seçer: `auth.register`, `auth.login`, `auth.guest`, `auth.google` `Start`; `auth.upgrade` `Upgrade`; `auth.logout` `End`; `auth.me` `Me`; geri kalan her şey `None`. Bu yüzden `auth.login` için genel bir çağrı da oturumu tıpkı `ansekai_login` gibi kaydeder. Sonra `start(...)`.
+`params` değerini `json::parse(..., allow_exceptions = false)` ile ayrıştırır. NULL bir metodu, ayrıştırılamayan JSON'u ya da nesne olmayan bir JSON'u reddeder. `Session` rolünü metot adına göre seçer: `auth.register`, `auth.login`, `auth.guest`, `auth.google` `Start`; `auth.upgrade` ve `auth.confirm` `Upgrade`; `auth.logout` `End`; `auth.me` `Me`; geri kalan her şey `None`. Bu yüzden `auth.login` için genel bir çağrı da oturumu tıpkı `ansekai_login` gibi kaydeder. Sonra `start(...)`.
 
 #### `ansekai_register`, `ansekai_login`, `ansekai_guest`, `ansekai_upgrade`, `ansekai_google`, `ansekai_upgrade_google`, `ansekai_logout`, `ansekai_me`
 Her biri sabit bir metot adı, parametreler (e-posta çağrıları için `account(...)`, Google için `{"idToken": ...}`, guest/logout/me için boş nesne) ve bir oturum rolüyle `start` çağırır: register, login, guest ve google `Start` kullanır; iki upgrade da `Upgrade` kullanır (`ansekai_upgrade_google`, protokole uygun olarak `idToken` ile `auth.upgrade` metodunu kullanır); logout `End`; me `Me`. NULL e-posta, parola ya da token boş metne dönüşür (sunucu bu durumda hata ile cevap verir).
+
+#### `ansekai_forgot_password`, `ansekai_reset_password`, `ansekai_verify_email`, `ansekai_change_email`, `ansekai_confirm_email`
+Her biri kendi metoduyla (`auth.forgot`, `auth.reset`, `auth.verify`, `auth.email`, `auth.confirm`) `start` çağırır. Dil `locale` olarak gider; change parametrelerini `account(...)` ile kurar ve dili ekler. İlk dördü `None` rolünü kullanır, buradaki oturumda hiçbir şeyi değiştirmez. Confirm `Upgrade` kullanır: yükseltmede olduğu gibi oturumdaki oyuncu değişir ve oturum devam eder. Her NULL boş metin olur, bu yüzden NULL dil İngilizce demektir ve NULL `current_code` ikinci bir kod istenmediğini söyler.
 
 #### `ansekai_on_session`
 Oturum dinleyicisini ayarlar ya da temizler. C++ dinleyicisi `SessionChange`'i C struct'ına çevirir (`player` ve `error` boşken NULL) ve C callback'ini çağırır. Dinleyiciyi ayarlarken oluşan istisnalar yutulur (try/catch, daha sonra `ansekai_poll` içinde çalışan oyun callback'ini sarmaz).

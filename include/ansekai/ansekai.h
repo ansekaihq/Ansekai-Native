@@ -121,6 +121,27 @@ ANSEKAI_API uint64_t ansekai_google(ansekai_client *client, const char *id_token
 /* Give the guest of this device a Google account, it keeps its id and everything it saved */
 ANSEKAI_API uint64_t ansekai_upgrade_google(ansekai_client *client, const char *id_token, ansekai_callback callback, void *user);
 
+/*
+ * Mail a code to a player who forgot the password, the body is {"ticket"}. It comes for an email nobody has too, so nobody learns who plays.
+ * language is one like "tr" or "en-US", the mail is in English or Turkish. NULL is English. The error is "mail_off" while the game has no mail account in the panel.
+ */
+ANSEKAI_API uint64_t ansekai_forgot_password(ansekai_client *client, const char *email, const char *language, ansekai_callback callback, void *user);
+
+/* Set a new password with the ticket and the code of the mail. Every session of the player ends, sign in with the new password after it
+   The error is "wrong_code", and "code_expired" after five of them or once the time in the mail is over, the server waits a little longer */
+ANSEKAI_API uint64_t ansekai_reset_password(ansekai_client *client, const char *ticket, const char *code, const char *password, ansekai_callback callback, void *user);
+
+/* Mail a code to the signed in player, the body is {"ticket"} for ansekai_confirm_email */
+ANSEKAI_API uint64_t ansekai_verify_email(ansekai_client *client, const char *language, ansekai_callback callback, void *user);
+
+/* Ask to move the account to another email, the password proves who asks. The body is {"ticket", "currentCode"}
+   With "currentCode": true the address the account has now got a code of its own, ansekai_confirm_email needs both */
+ANSEKAI_API uint64_t ansekai_change_email(ansekai_client *client, const char *email, const char *password, const char *language, ansekai_callback callback, void *user);
+
+/* Finish ansekai_verify_email or ansekai_change_email with the code of the mail, current_code is NULL when nothing asked for it
+   The body is {"player"} and the session goes on, after a change every other session of the player ends */
+ANSEKAI_API uint64_t ansekai_confirm_email(ansekai_client *client, const char *ticket, const char *code, const char *current_code, ansekai_callback callback, void *user);
+
 /* Sign out, the player is gone from this device even when the server can't be reached */
 ANSEKAI_API uint64_t ansekai_logout(ansekai_client *client, ansekai_callback callback, void *user);
 
@@ -142,7 +163,7 @@ typedef enum ansekai_session_reason
     ANSEKAI_SIGNED_IN = 1,     /* register, login or guest gave a session */
     ANSEKAI_SIGNED_OUT = 2,    /* the game logged out, on the device at once */
     ANSEKAI_SESSION_ENDED = 3, /* the server ended it, error says why: "not_signed_in" or "token_expired" */
-    ANSEKAI_UPGRADED = 4       /* the guest got an email or Google and stays the same player */
+    ANSEKAI_UPGRADED = 4       /* the guest got an email or Google, or the player proved or changed the email, and stays the same player */
 } ansekai_session_reason;
 
 typedef struct ansekai_session_change

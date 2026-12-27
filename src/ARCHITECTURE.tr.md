@@ -40,9 +40,21 @@ işçi: run -> locate (GET /api/network/home, bir kez) -> send
    cevap yok: yalnızca hiç bütünüyle gitmediyse ya da kTwice içindeyse yeniden, yoksa connection_lost ya da timeout
    follow: ipucu başlıkları (x-ansekai-protocol, -lane, -browser, -files) -> şerit sonra açılır
    after: oturum değişimi (login, logout, expired) -> Storage + Realtime
+          yalnızca oyuncu değişti (upgrade, confirm, me'den gelen daha yeni bir oyuncu) -> Storage
    finish -> finished_ kuyruğu, sonra modülün istediği yol için istek (own_wish ya da bir açıcı iş parçacığı)
 oyun: ansekai_poll -> cb(user, result)
 ```
+
+E-postayla gelen kod:
+
+```
+ansekai_forgot_password -> auth.forgot (oturumsuz)  <- {"ticket"}
+   oyuncu kodu yazar -> ansekai_reset_password -> auth.reset ; bütün oturumlar biter, oyun ansekai_login çağırır
+ansekai_verify_email / ansekai_change_email -> auth.verify / auth.email (oturumla)  <- {"ticket"} / {"ticket", "currentCode"}
+   oyuncu kodu yazar -> ansekai_confirm_email -> auth.confirm, rolü Upgrade: oyuncu değişir, token kalır, Upgraded olayı
+```
+
+Dil `locale` olarak gider. Biletleri ve kodları sunucu üretir ve kontrol eder, SDK taşır ve ikisini de kaydetmez.
 
 Self linki açmak:
 

@@ -40,9 +40,21 @@ worker: run -> locate (GET /api/network/home, once per start) -> send
    no answer: again only when it never left whole or is in kTwice, else connection_lost or timeout
    follow: hint headers (x-ansekai-protocol, -lane, -browser, -files) -> open a lane later
    after: session change (login, logout, expired) -> Storage + Realtime
+          the player alone changed (upgrade, confirm, a newer one from me) -> Storage
    finish -> finished_ queue, then the wish for the road the module asked for (own_wish or an opener thread)
 game: ansekai_poll -> cb(user, result)
 ```
+
+A code by mail:
+
+```
+ansekai_forgot_password -> auth.forgot (no session)  <- {"ticket"}
+   player types the code -> ansekai_reset_password -> auth.reset ; every session ends, the game calls ansekai_login
+ansekai_verify_email / ansekai_change_email -> auth.verify / auth.email (session)  <- {"ticket"} / {"ticket", "currentCode"}
+   player types the code -> ansekai_confirm_email -> auth.confirm, role Upgrade: the player changes, the token stays, event Upgraded
+```
+
+The language goes along as `locale`. The server makes and checks tickets and codes, the SDK carries them and saves neither.
 
 Opening a Self link:
 
@@ -118,7 +130,7 @@ Tests live in the `native-tests` module ([../tests/ARCHITECTURE.md](../tests/ARC
 ## How to add / change
 
 1. New C function: declare in `ansekai.h` with `ANSEKAI_API`, define in `capi.cpp` (check `client && client->client`, build json, `start(...)`). `exports.map` exports all `ansekai_*`. Add a `CHANGELOG.md` line; ask before bumping a version.
-2. New server method: one line in `kRoutes` in `client.cpp`; a new auth-like method must also be known to `ansekai_call` so the session is saved.
+2. New server method: one line in `kRoutes` in `client.cpp`; a new auth method that changes the session must also be known to `ansekai_call` so the session is saved.
 3. New option: append at the end of `ansekai_options`, default in `ansekai_options_init`, read with `has(...)` in `ansekai_create`, add to `Options`.
 4. New road kind: implement `Road`, open it in `open_lane`, add the name in `exchange` and `send`, decide in `follow`.
 5. New room event or packet: constant in `rooms.hpp` / `wire.hpp`, handle in `Room::event` / `Room::bytes`, change the server and the Web SDK, edit `PROTOCOL.md` first.

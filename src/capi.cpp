@@ -227,7 +227,7 @@ uint64_t ansekai_call(ansekai_client *client, const char *method, const char *pa
 
         // The calls of auth change the session, they take the same road as their own functions
         Session session = name == "auth.register" || name == "auth.login" || name == "auth.guest" || name == "auth.google" ? Session::Start
-                          : name == "auth.upgrade"                                                                        ? Session::Upgrade
+                          : name == "auth.upgrade" || name == "auth.confirm"                                              ? Session::Upgrade
                           : name == "auth.logout"                                                                         ? Session::End
                           : name == "auth.me"                                                                             ? Session::Me
                                                                                                                           : Session::None;
@@ -264,6 +264,36 @@ uint64_t ansekai_google(ansekai_client *client, const char *id_token, ansekai_ca
 uint64_t ansekai_upgrade_google(ansekai_client *client, const char *id_token, ansekai_callback callback, void *user)
 {
     return start(client, "auth.upgrade", json{{"idToken", id_token ? id_token : ""}}, Session::Upgrade, callback, user);
+}
+
+uint64_t ansekai_forgot_password(ansekai_client *client, const char *email, const char *language, ansekai_callback callback, void *user)
+{
+    return start(client, "auth.forgot", json{{"email", email ? email : ""}, {"locale", language ? language : ""}}, Session::None, callback, user);
+}
+
+uint64_t ansekai_reset_password(ansekai_client *client, const char *ticket, const char *code, const char *password, ansekai_callback callback, void *user)
+{
+    return start(client, "auth.reset", json{{"ticket", ticket ? ticket : ""}, {"code", code ? code : ""}, {"password", password ? password : ""}}, Session::None, callback, user);
+}
+
+uint64_t ansekai_verify_email(ansekai_client *client, const char *language, ansekai_callback callback, void *user)
+{
+    return start(client, "auth.verify", json{{"locale", language ? language : ""}}, Session::None, callback, user);
+}
+
+uint64_t ansekai_change_email(ansekai_client *client, const char *email, const char *password, const char *language, ansekai_callback callback, void *user)
+{
+    json body = account(email, password);
+
+    body["locale"] = language ? language : "";
+
+    return start(client, "auth.email", std::move(body), Session::None, callback, user);
+}
+
+uint64_t ansekai_confirm_email(ansekai_client *client, const char *ticket, const char *code, const char *current_code, ansekai_callback callback, void *user)
+{
+    // The player of the session changes and the session goes on, like after an upgrade
+    return start(client, "auth.confirm", json{{"ticket", ticket ? ticket : ""}, {"code", code ? code : ""}, {"currentCode", current_code ? current_code : ""}}, Session::Upgrade, callback, user);
 }
 
 uint64_t ansekai_logout(ansekai_client *client, ansekai_callback callback, void *user)
