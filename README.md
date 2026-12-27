@@ -57,7 +57,7 @@ Google sign in takes the ID token the game got from the Google SDK of its platfo
 
 ### A forgotten password and the email
 
-These calls send a code by mail. The game connects its own mail account on the Mail page of the panel, without one that can send they end with `mail_off`.
+These calls send a code by mail. The game connects its own mail account in its settings in the panel, without one that can send they end with `mail_off`.
 
 | Call | Does |
 | --- | --- |
